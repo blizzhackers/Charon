@@ -732,3 +732,80 @@ in the field, nearly all script time: the Blood Moor's exploration patch choice 
 `opening_clear` (`explore: Blood Moor patch ... (16.4 ms)`, a synchronous search over 79,000
 cells) and fights in the Tower's cellars (a cast with a deferred detour). Runs at wall-clock
 pace part after a few frames, so these are two samples of the same code, not paired ticks.
+
+### 8.8 The two registered windows (m0-sol-3 condition 2; written before any capture was compared)
+
+The window capture (`work/yarb/capture.lua`, `run.ps1 -Capture`, off by default) is installed by
+the harness around either script from outside its decision code, and records the same events for
+both: lib/action receipts (made, asked, proved or cancelled, reset), every `act` and `town`
+request (binding, arguments, return, machine state, lib/intent label, and the chain of shared
+library frames between the binding and the driver), the creation of every native job (route,
+level route, explore, safe spot, arrival field, retreat) and every call of its methods (step,
+result, observation, sample, info, project, close), numbered by creation order within the game,
+the machine's transitions, the trade wire (`game.trade_trace`), the players count and its
+acknowledgement, and one row for every tick inside a window, empty or not (area, town, state
+before and after, the pending receipts held in the machine's data, the combat target and plan,
+the players count). The windows are chosen by rule while the run plays:
+
+- **W1, the opening crossing and its first pack.** From the first tick in the Blood Moor to the
+  tick on which every monster of the first pack is dead or gone. The first pack is every live
+  hostile within 20 subtiles of her at the first attack request (`act.cast`, `act.cast_at`)
+  inside the window. At least 10 and at most 30 game seconds.
+- **W2, a recovery after the Den through a reset into the next game.** From the tick of the
+  first machine transition into `save_exit` or `dead` after the client's Den record first reads
+  completed and not reward-pending, to the first tick of a later game outside town. At least 10
+  and at most 30 game seconds. When it closes the run ends (`captured`).
+
+`work/yarb/capture-parity.py` compares the two drivers' windows row for row and reports
+identical or the first difference. The one normalisation: a mover's `owner` label is its
+creation site, so a site in the driver reads `owner=driver`. It also checks that the players
+count was acknowledged before each game's first field movement request and lists W2's leave
+requests with who sent them. Sends after the client's duplicate suppression are observed only
+for trades (`wire` rows); for other requests the sender's window (0x478350) is modelled.
+
+### 8.9 The remaining M0 conditions (m0-sol-3, m0-neon-1; 2026-11-23)
+
+**Driver-path fixtures** (`tests/script_pilot_paths.lua`, run inside the pilot fixture block after
+the dispatcher cases; both drivers, compared request for request and transition for transition):
+
+| case | the path | planted fault (`work/m0-mutants/mutate.py`) |
+|---|---|---|
+| fact 3 room fill | `activate_waypoint` with the real `lib/roomsetup`: one step out, a newly shown room turns her back, the click only once the client holds the waypoint | the state takes a pending fill for a finished one (`fact3d`, `fact3dp`) |
+| fact 5 stall clock | `travel` with a real `lib/move` trip: no trip request while the fight holds the tick, the first admitted request after it arms the clock, unchanged resends, the stall exactly 1,500 ms after that first request | the trip is ticked before the fight (`fact5d`, `fact5dp`) |
+| fact 6 combat hold / route replaced | the trip's break request carried across a fight and proved by the barrel's mode; a replaced route retires it and the late break is not credited | the state drops the object request when a fight takes the tick (`fact6d`, `fact6dp`) |
+| fact 9 separate ticks / retired visit | the `town` state ticking the real `lib/services` visit: the item alone moves no money, the answer and the item prove it, the answered gold stands until the stat agrees, the same shelf item waits out the window; in the next game an answer to the retired visit's request neither funds nor proves the new purchase | the state retires a visit with a purchase outstanding (`fact9d`, `fact9dp`) |
+| fact 2 old-epoch reply | a reply applied in the new game before its request is no proof; the reply to the request is | the baseline is taken when the script loads (`fact2r`, `fact2rp`) |
+| teardown, area change | the trip's pending route job is released by C4 on her first tick in the new area, never stepped or read again, and the new area's search is followed | C4 removed (`teardown`, `teardownp`) |
+| reset, retired crossing | a crossing retired by the chicken is not credited when, in the next game, she stands where it would have taken her | none: no code carries a receipt across the Lua state |
+
+`tests/script_host.cpp` (after the `on_game_end` case): a native explore job left pending through
+`ScriptHost::Load`: the reload closes the old state, its handle is collected and its capture
+released, and the new state finds no handle and the one-job gate free. Not planted (the fault
+would be in `framework/script_host.cpp`, which is frozen).
+
+Fact 2's late reply across a reset: the revision cannot tell a reply that lands after the new
+game's request from the request's own. The case above covers the order that can be driven (the
+old reply applied before the new request); the order after it is not established impossible here.
+
+**Harness** (`work/yarb`): the command recorder now wraps every sending binding of `act` (all of
+`script_actions.cpp` but `ready` and `equip_action`; `interact_now` added) and of `town` (every
+binding of `script_town.cpp` that sends; `mercenary_unequip` added). Neither addition is called by
+either script. `observed-profile.csv` has a row for every call of the wrapper (`path`: `script`,
+`harness`, `not_ready`, `leaving`), `total_ms` from the wrapper's first statement and `tail_ms` for
+what the previous row cost to write. Every worker start is pinned: a fresh character at P1, a
+checkpoint at the count its capture ended with (`players.txt`, from `result.txt` `players`), and
+`launch-state.json` records the save hash, seed, build, script, until, pacing, capture and the
+pinned count. `start.txt` holds the store keys the harness set in the new process and, for each
+game's first tick, the character and the players count in force. `train-pool.ps1 -TargetFPS 25`
+plays a plan at normal pacing.
+
+**Results (2026-11-23).** Capture (`train-m0c.csv`, `capold`/`cappilot`, seeds 147114, 163655,
+894843, 385377): both windows identical row for row on all four seeds. W1 had 494–751 ticks (W1
+on 894843 closed at its 30 s cap), W2 238–424, with 1 leave request (the driver's `save_exit`) and
+the count acknowledged in its own frame before each game's first field move. Corrected-harness
+parity (`train-m0c.csv`, `old1`/`old2`/`pilot`, the 12 seeds, all at P1): every table identical,
+old1 against old2 and old1 against pilot, but for player mode 7/8 frame rows. old1 against old2: 26
+rows on 346702 (games 6, 9) and 32 on 968764 (game 8). old1 against pilot: 1,391 on 346702 (games
+3–6, 9, 11) and 32 on 968764. No other column differed on those frames or later. Clone check
+(`train-m0clone.csv`): see `work/yarb/clone-check.py`. Timing (`train-m0time2.csv`): see
+`work/yarb/timing.py`.

@@ -3901,6 +3901,54 @@ int main() {
         assert(!host.CallGlobal("on_game_end"));
     }
     {
+        // A native job left pending across a script reload, through the host's own lifecycle
+        // (m0-sol-3, "job or receipt teardown"): Load() closes the old Lua state, which collects
+        // the job's handle and releases its native work and the one-job gate, and the new state
+        // starts with no handle through which the old job could publish. Only the store crosses.
+        using F = ExploreFixtureSource;
+        using Jobs = ScriptMap::ExploreJobs<F,SafeSpotFixtureClock>;
+        WriteFile(root + L"\\game\\job.lua",
+            "assert(job_kept == nil, 'a global survived the reload')\n"
+            "context(1,12,77,2,0,0,100); grid('open')\n"
+            "function tick(frame)\n"
+            "  if frame == 1 then\n"
+            "    job_kept = assert(begin{})\n"
+            "    assert(job_kept:step(0) == 'running')\n"
+            "    local again, why = begin{}\n"
+            "    assert(again == nil and why == 'busy', 'one job at a time')\n"
+            "    store.set('reload.pending', true)\n"
+            "  elseif frame == 2 then\n"
+            "    assert(store.get('reload.pending') and job_kept == nil, 'the new state holds no handle of the old job')\n"
+            "    local fresh, why = begin{}\n"
+            "    assert(fresh, 'the gate was released with the old job: ' .. tostring(why))\n"
+            "    store.set('reload.fresh', (fresh:step(0)))\n"
+            "    fresh:close()\n"
+            "  end\n"
+            "end\n");
+        Script::SharedStore().erase("reload.pending");
+        Script::SharedStore().erase("reload.fresh");
+        Script::ScriptHost host = MakeHost(root + L"\\game\\job.lua");
+        host.AddModule([](lua_State* L) {
+            Jobs::Register(L);
+            lua_register(L,"begin",Script::Bind<Jobs::Begin>);
+            lua_register(L,"context",Script::Bind<ExploreFixtureState>);
+            lua_register(L,"grid",Script::Bind<ExploreFixtureGrid>);
+        });
+        assert(host.Load());
+        host.Tick(1, 0);
+        assert(host.Running());
+        const std::weak_ptr<const ScriptMap::GridSnapshot> pending = F::last;
+        F::slot.reset();
+        assert(!pending.expired() && "the pending job holds its capture");
+        assert(host.Load() && host.Running()); // the reload: a new Lua state
+        assert(pending.expired() && "the reload released the old job's native work");
+        host.Tick(2, 16);
+        assert(host.Running() && "the new state ran its tick");
+        assert(std::get<std::string>(Script::SharedStore()["reload.fresh"]) == "running");
+        host.Unload();
+        F::slot.reset();
+    }
+    {
         WriteFile(root + L"\\game\\ffi.lua", "local ffi = require 'ffi'\nassert(ffi.sizeof('int') == 4)\n");
         Script::ScriptHost host = MakeHost(root + L"\\game\\ffi.lua");
         host.SetAllowFFI(true);

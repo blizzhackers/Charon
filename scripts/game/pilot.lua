@@ -20,7 +20,10 @@ local P = require('pilot.state').new()
 for _, name in ipairs({ 'rules', 'scope', 'adapter', 'requests', 'hooks', 'objective', 'machine', 'supervisor', 'trail', 'upkeep' }) do
   require('pilot.' .. name)(P)
 end
-local capture = require('pilot.capture').install(P)
+-- The pilot's own recorder is opt-in (store key `pilot.capture`): its wrappers cost about
+-- half a millisecond a tick, and the harness records requests from outside on its own.
+local capture = require('pilot.capture')
+capture = store.get('pilot.capture') and capture.install(P) or capture.off()
 local ADAPTER, SUPERVISOR, UPKEEP, SCOPE, bot = P.ADAPTER, P.SUPERVISOR, P.UPKEEP, P.SCOPE, P.bot
 
 local function control(frame, ms)

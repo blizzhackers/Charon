@@ -348,4 +348,5 @@ end
 
 print = real_print
 dofile('tests/script_pilot_dispatch.lua')
+dofile('tests/script_pilot_paths.lua')
 print('pilot M0 fixtures passed')

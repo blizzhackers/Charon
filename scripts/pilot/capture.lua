@@ -270,6 +270,10 @@ function capture.replay(ticks)
   return replayer
 end
 
+-- No recorder: what game/pilot.lua runs when `pilot.capture` is not set in the store.
+local OFF = { begin_tick = function() end, end_tick = function() end, epoch = function() end }
+function capture.off() return OFF end
+
 -- The pilot's own recorder: requests and receipts only (no reads), the last 250 ticks.
 function capture.install(P)
   local recorder = capture.new({ owner = function() return P.bot and P.bot.state end })

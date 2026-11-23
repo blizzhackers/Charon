@@ -145,7 +145,7 @@ do
   local order, first_reserve, recorder = {}, 'unset', nil
   local before_globals
   local W = PW.run('scripts/game/pilot.lua', { area = PW.COLD_PLAINS, frames = 6,
-    store = { ['act1.build'] = 'level12', ['act1.Diff.waypoints_read'] = true },
+    store = { ['act1.build'] = 'level12', ['act1.Diff.waypoints_read'] = true, ['pilot.capture'] = true },
     setup = function()
       before_globals = {}
       for k in pairs(_G) do before_globals[k] = true end
@@ -208,6 +208,17 @@ do
   local binding = 0
   for _, line in ipairs(W.requests) do if not line:find(' trip.to ', 1, true) then binding = binding + 1 end end
   assert(recorder and #recorder:requests() == binding, 'capture: the pilot records every request it sent')
+end
+do -- opt-in: without `pilot.capture` the pilot installs no recorder around the bindings
+  local installed = false
+  PW.run('scripts/game/pilot.lua', { area = PW.COLD_PLAINS, frames = 2,
+    store = { ['act1.build'] = 'level12', ['act1.Diff.waypoints_read'] = true },
+    setup = function()
+      local cap = require('pilot.capture')
+      local install = cap.install
+      cap.install = function(P) installed = true; return install(P) end
+    end })
+  assert(not installed, 'capture: the recorder is opt-in')
 end
 
 real_print('pilot unit checks passed')

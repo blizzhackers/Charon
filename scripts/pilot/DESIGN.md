@@ -359,14 +359,20 @@ campaign amortised 0.5 ms; background quanta up to an 8 ms soft cap. Gate: 99th 
 dense packs. A deterministic replay cannot satisfy this gate. The incumbent's and the pilot's
 figures are both reported before either track starts.
 
-Open, for the maintainer: Neon attributes the earlier misses to the unoptimised DLL and proposes
-compiling the hook-free numeric code (path finding, fields, the scorer, rollouts, bolt paths) as a
-separately optimised static library, leaving hooks and bindings as they are. That touches the
-ground rule that optimisation stays off for the DLL. It is not assumed. The local path, field and
-policy tests are themselves built unoptimised today (only the OpenGL tests are optimised), so a
-separate benchmark slice, outside the adapter work, builds the pure path, field and scorer code
-optimised and compares it with the DLL's build; the result goes to the maintainer with the
-proposal.
+The numeric library (decided 2026-11-23). Neon attributed the earlier misses to the unoptimised
+DLL and proposed compiling the hook-free numeric code as a separately optimised static library,
+leaving hooks and bindings as they are. That touches the ground rule that optimisation stays off
+for the DLL, so it was measured first: the eleven pure files (path finding, navigation fields, the
+scorer, rollout, race, projection, the damage and melee models, bolt paths) built with per-file
+optimisation ran 1.7 to 7.5 times faster on 28 workloads with bit-identical results in every one,
+and the unoptimised figures matched the live DLL's recorded costs. The maintainer left the
+decision to the orchestrating agent ("I'll leave those up to you"), who adopted it: a static
+library of those eleven files, optimised for speed per file with frame pointers kept, the same
+floating-point and runtime settings as the DLL, no whole-program optimisation, and no change to
+hooks, bindings or link options; the Debug build stays unoptimised. It lands after M0's gate
+closes and before either track is scored, so that both scripts race on one DLL, with the parity
+set replayed and the timing measured again on the new build. It does not touch the binding glue,
+Lua, capture, allocation or logging, which several of the worst recorded ticks were.
 
 ## 6. M0: skeleton, adapter parity, replay
 
@@ -417,7 +423,8 @@ the harness notes):
   in track E's first slice, with a refreshed baseline.
 - *The hire and the tome of identify.* The old script hires a Rogue at level 8 and keeps a tome,
   so the pilot at parity does both; section 1's scope lock is read as forbidding new work on
-  them, not their presence at parity. Whether they stay is the maintainer's decision, and track
+  them, not their presence at parity. The maintainer left the decision to the orchestrating agent (2026-11-23), who keeps both as
+  inherited behaviour with no new work on them; track
   E's trial of deferring optional spending measures what they cost.
 
 ## 7. After M0
