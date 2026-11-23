@@ -11,6 +11,7 @@
 local fsm = require 'lib.fsm'
 local move = require 'lib.move'
 local world = require 'lib.world'
+local supplies = require 'lib.supplies'
 
 local TOWN, BLOOD_MOOR = 1, 2
 local SIGHT = 22            -- engage hostiles within this many subtiles
@@ -82,12 +83,17 @@ local function choose_attack(me)
 end
 
 local function drink_if_needed(me)
-  if life_fraction(me) >= POTION_AT or now() - last_potion < 1500 then return end
-  local slot = world.belt_slot('rv') or world.belt_slot('hp')
-  if slot then
-    act.use_belt(slot)
-    last_potion = now()
+  while supplies.poll(me,'belt')=='done' do end
+  supplies.poll(me,'health')
+  if life_fraction(me)>=POTION_AT or now()-last_potion<1500 then return end
+  local chosen
+  for _,item in ipairs(game.items()) do
+    local kind=world.potion_kind(item.code)
+    if item.location=='belt' and (kind=='rv' or kind=='hp') and supplies.available(item,me)
+      and (not chosen or kind=='rv' and world.potion_kind(chosen.code)~='rv'
+        or kind==world.potion_kind(chosen.code) and item.grid_x<chosen.grid_x) then chosen=item end
   end
+  if chosen and supplies.use(me,chosen,'health') then last_potion=now() end
 end
 
 local function hostiles_near(me, radius)
@@ -359,6 +365,7 @@ bot = fsm.new('start', {
 function tick()
   if not game.ready() then return end
   local me = game.me()
+  supplies.upkeep(me)
   if not me.alive then
     if not bot:is('dead') then bot:go('dead', 'died') end
   elseif not bot:is('done') and not bot:is('failed') then

@@ -148,3 +148,8 @@ std::string Narrow(const std::wstring& text);
 std::wstring Widen(const std::string& text);
 
 }
+
+namespace Scripting {
+// Existing script lifecycle identity; zero while loading/leaving/outside a game.
+uint64_t CurrentGameId();
+}

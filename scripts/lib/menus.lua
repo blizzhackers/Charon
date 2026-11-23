@@ -97,6 +97,25 @@ function menus.creator(class)
           local portrait = menus.find(controls, function(c) return c.role == 'class' and c.class == class end)
           if portrait and menus.click(portrait, class) then return 'settle', 'picked ' .. class end
         elseif screen == 'create_name' then
+          -- The class the game will create is the one it holds selected
+          -- (0x70CB80, ClickOnClassCreate 0x433BF0) and wrote into the new
+          -- character's settings: not the portrait that was clicked. A click
+          -- that landed on another portrait made a necromancer of a run meant
+          -- for a sorceress (2026-11-21), which then played the whole episode.
+          -- Until both say the class wanted, the right portrait is clicked again.
+          local wanted
+          for i, name in ipairs(CLASSES) do if name == class then wanted = i - 1 end end
+          local state = oog.create_state()
+          if state.selected_class ~= wanted or state.class_id ~= wanted then
+            local portrait = menus.find(controls, function(c) return c.role == 'class' and c.class == class end)
+            for _, c in ipairs(controls) do
+              if c.role == 'class' and (c.anim_state == 2 or c.anim_state == 4) then return end
+            end
+            print(string.format('create: %s selected (settings %s), not %s; choosing again',
+              tostring(CLASSES[(state.selected_class or -1) + 1]), tostring(state.class_id), class))
+            if portrait and menus.click(portrait, class) then return 'settle', 'picked ' .. class .. ' again' end
+            return
+          end
           local edit, ok = menus.by_role(controls, 'name'), menus.by_role(controls, 'create_ok')
           if not edit or not edit.active then return end
           name = name or names.random_character_name()

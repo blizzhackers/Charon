@@ -25,11 +25,22 @@ int Forged(lua_State* L) {
     return 1;
 }
 
+int ForgedMelee(lua_State* L) {
+    assert(lua_type(L, 1) == LUA_TUSERDATA);
+    const size_t bytes = lua_objlen(L, 1);
+    void* destination = lua_newuserdata(L, bytes);
+    std::memcpy(destination, lua_touserdata(L, 1), bytes);
+    assert(lua_getmetatable(L, 1));
+    lua_setmetatable(L, -2);
+    return 1;
+}
+
 void RunScript(const char* path) {
     lua_State* L = luaL_newstate();
     assert(L);
     luaL_openlibs(L);
     for (const auto& install : Script::ModulesFor(Script::InGame)) install(L);
+    lua_register(L, "forged_melee", ForgedMelee);
     const int status = luaL_dofile(L, path);
     if (status) fprintf(stderr, "%s: %s\n", path, lua_tostring(L, -1));
     assert(status == 0);
@@ -74,6 +85,11 @@ int main() {
             return {w1 = array(768), b1 = array(32), w2 = array(32), b2 = 4}
         end
         local function rejects(fn) assert(not pcall(fn)) end
+        local registry = debug.getregistry()
+        local metatable = registry['charon.policy.model']
+        registry['charon.policy.model'] = false
+        assert(not pcall(policy.compile, weights()))
+        registry['charon.policy.model'] = metatable
         local w = weights()
         w.w1[1], w.w1[2], w.b1[1], w.w2[1] = 2, -1, -0.5, 3
         local inputs, hidden
@@ -188,7 +204,12 @@ int main() {
     printf("policy.rank 64 candidates: %.1f us average (256 calls)\n", microseconds);
     lua_close(L);
     RunScript(CHARON_SOURCE_DIR "/tests/script_combat_weights.lua");
+    RunScript(CHARON_SOURCE_DIR "/tests/script_residual.lua");
+    RunScript(CHARON_SOURCE_DIR "/tests/script_stance.lua");
     RunScript(CHARON_SOURCE_DIR "/tests/script_neural_combat.lua");
     RunScript(CHARON_SOURCE_DIR "/tests/script_strategy.lua");
+    RunScript(CHARON_SOURCE_DIR "/tests/script_melee_policy.lua");
+    RunScript(CHARON_SOURCE_DIR "/tests/script_rollout_policy.lua");
+    RunScript(CHARON_SOURCE_DIR "/tests/script_combat_forecast.lua");
     puts("neural policy native and Lua binding checks passed");
 }

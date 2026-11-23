@@ -213,6 +213,42 @@ function gear.compare(a, b, skip)
   return 0
 end
 
+-- A hireling's gear, item against item: each of a Rogue's slots (a bow, a
+-- body armour, a helm) holds one thing, so what goes on is weighed against
+-- what comes off and nothing else. The order is the one above with attack
+-- speed in the place of cast rate (the maintainer, 2026-11-15: "when gearing
+-- use the same priority for her except substitute faster attack speed in
+-- for the faster cast rate"), less the lines a hireling has no use for:
+--   damage    the weapon's own blow (the larger of its one- and two-handed
+--             averages, as for `melee` above),
+--   skills    levels to all skills (her arrows are skills),
+--   speed     increased attack speed,
+--   life      life,
+--   resist    the average of the four resistances and damage reduced,
+--   recovery  faster hit recovery,
+--   defense
+-- What her strength and dexterity do for her is not reckoned.
+gear.HIRELING_ORDER = { 'damage', 'skills', 'speed', 'life', 'resist', 'recovery', 'defense' }
+local ATTACK_RATE = 93 -- ItemStatCost.txt: item_fasterattackrate
+function gear.hireling_figures(item)
+  if not item then return { damage = 0, skills = 0, speed = 0, life = 0, resist = 0, recovery = 0, defense = 0 } end
+  local function stat(id, layer) return game.stat('item', item.id, id, layer) or 0 end
+  local one, two = (stat(STAT.min_damage) + stat(STAT.max_damage)) / 2, (stat(STAT.two_min) + stat(STAT.two_max)) / 2
+  local resist = stat(STAT.damage_resist)
+  for _, name in ipairs(RESISTS) do resist = resist + stat(STAT[name]) end
+  return { damage = math.max(one, two), skills = stat(STAT.all_skills), speed = stat(ATTACK_RATE),
+    life = stat(STAT.life) / 256, resist = resist / (#RESISTS + 1), recovery = stat(STAT.recovery),
+    defense = stat(STAT.defense) }
+end
+-- 1 when figures `a` are the better for her, -1 when `b` are, 0 when they are the same; and the deciding line.
+function gear.hireling_compare(a, b)
+  for _, name in ipairs(gear.HIRELING_ORDER) do
+    local x, y = a[name] or 0, b[name] or 0
+    if math.abs(x - y) > SAME * math.max(1, math.abs(x), math.abs(y)) then return x > y and 1 or -1, name end
+  end
+  return 0
+end
+
 -- What she wears, by body location.
 function gear.worn()
   local worn = {}
@@ -280,8 +316,16 @@ function gear:scales(me)
         local against = found and found.figures or best and best.figures or now
         if gear.compare(figures, against, skip) > 0 then
           local _, gain = gear.compare(figures, now, skip)
-          found = { item = item, slot = slot, removes = off, gain = gain, figures = figures,
-            was = gain and now[gain], becomes = gain and figures[gain] }
+          -- Only a gain in her attack may cost her the blow of the weapon in
+          -- her hand (the maintainer, 2026-11-15: "we can't let a defense
+          -- pick drop our damage, just to be safe"). A caster's weapon is
+          -- not weighed for its blow, so to these scales a plain staff was
+          -- worth nothing: a Buckler took its place in the Den for its
+          -- defence, and she had nothing to club with for the rest of the act.
+          if gain == 'damage' or (figures.melee or 0) >= (now.melee or 0) then
+            found = { item = item, slot = slot, removes = off, gain = gain, figures = figures,
+              was = gain and now[gain], becomes = gain and figures[gain] }
+          end
         end
       end
     end

@@ -25,25 +25,31 @@ namespace FrameWait {
         return unsigned(period) < IdleMs ? unsigned(period) : IdleMs;
     }
 
-    // The clock for the client's duplicate-request window. The sender
-    // (NET_D2GS_CLIENT_Send, 0x478350) drops a request identical to the one
-    // before it within 200 ms of GetTickCount, 50 ms for skill and attack
-    // requests: five frames and one at the stock 40 ms. Left on real time, a
-    // single player game asked to run at 5 ms a frame would hold a repeated
-    // request for 35 frames, 1.4 seconds of game time, and a character whose
-    // step was interrupted stands still for it. So in single player this
-    // clock runs as fast as the game is asked to: 40 of its milliseconds a
-    // frame. Elsewhere it is real time.
+    // The duplicate sender (0x478350) uses 200 ms, or 50 ms for skills.
+    // Active single player uses exactly 40 ms per client frame, as scripts do:
+    // scaling coarse GetTickCount by the target rate can suppress a request
+    // even after six script frames. Menus, loading and multiplayer use real time.
+    // Observe on every game/menu loop too, so transitions do not need a packet.
     struct SenderClock {
-        double value = 0;
-        unsigned last = 0;
-        bool started = false;
-        unsigned Read(unsigned real, bool singlePlayer, int period) {
-            if (!started) { started = true; last = real; value = real; }
-            const unsigned elapsed = real - last; // unsigned: survives the tick count wrapping
-            last = real;
-            value += singlePlayer && period > 0 ? elapsed * 40.0 / period : double(elapsed);
-            return unsigned(static_cast<unsigned long long>(value));
+        unsigned value = 0, lastReal = 0, lastFrame = 0;
+        bool started = false, lastMode = false;
+        unsigned Read(unsigned real, bool activeSinglePlayer, unsigned frame) {
+            if (!started) {
+                started = true;
+                value = real;
+            }
+            else {
+                const unsigned elapsed = real - lastReal;
+                const unsigned frames = frame - lastFrame;
+                // Small unsigned deltas include frame wrap; a backward reset
+                // rebases on real time, without treating it as billions of frames.
+                value += activeSinglePlayer && lastMode && frames < 0x80000000u
+                    ? frames * 40u : elapsed;
+            }
+            lastReal = real;
+            lastFrame = frame;
+            lastMode = activeSinglePlayer;
+            return value; // DWORD arithmetic wraps like GetTickCount
         }
     };
 }

@@ -12,6 +12,30 @@
 extern HINSTANCE hInst;
 extern HWND hwndSettings;
 extern wchar_t saveDir[512];
+// A launch option from the command line or, failing that, the environment (dllmain.cpp).
+std::wstring CharonOption(const wchar_t* flag, const wchar_t* variable);
+// A script drives this game (-oogscript): nobody plays it with mouse or keyboard.
+// It then never takes the focus, never moves the cursor and takes no mouse input,
+// so it cannot disturb what the user is doing in other windows (dllmain.cpp).
+bool ScriptDriven();
+// A game nobody watches (-headless 1 or CHARON_HEADLESS): the renderer draws nothing,
+// and the window starts minimized and inactive, on the taskbar to be closed
+// (Headless.cpp, OpenGL.cpp).
+bool Headless();
+// A training run that must replay exactly (-deterministic 1 or CHARON_DETERMINISTIC):
+// planning is cut short by work done, not time taken, and the game's own frame
+// clocks count frames, not milliseconds (Scripting.cpp, GameLoop.cpp; dllmain.cpp).
+bool Deterministic();
+// Server frames run so far in a deterministic run (GameLoop.cpp), for checking replay.
+unsigned DeterministicServerFrames();
+// How many times play has begun on the game-paced clock (GameLoop.cpp, ReadSenderClock).
+unsigned DeterministicClockEntries();
+// The seed the latest single player game was made with (GameLoop.cpp, _seedNextGame).
+DWORD DeterministicGameSeed();
+// The clock the game itself reads: GetTickCount, or in a deterministic run the
+// game-paced clock its own reads are given (GameLoop.cpp). Charon's timers that act on
+// the game (NPC speech dismissal, the map reveal) use it.
+DWORD GameTickCount();
 extern wchar_t settingsPath[512];
 // A script drives the menus (-oogscript): nobody is watching the startup
 // videos, so they are not played.

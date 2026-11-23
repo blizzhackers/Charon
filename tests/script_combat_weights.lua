@@ -1,10 +1,10 @@
--- The authored combat-v4 tensors: named scenarios, then a differential check
+-- The authored combat-v5 tensors: named scenarios, then a differential check
 -- against an independent scalar statement of the same equations.
 package.path='scripts/?.lua;'..package.path
 local backend=dofile('tests/policy_reference.lua')
 local weights=require 'lib.combat_weights'
 local inputs,hidden=#weights.features,#weights.b1
-assert(weights.version=='combat-v4' and inputs==18 and hidden==25
+assert(weights.version=='combat-v5' and inputs==19 and hidden==27
   and #weights.w1==inputs*hidden and #weights.w2==hidden)
 local model=backend.compile(weights)
 local indices={}
@@ -100,9 +100,16 @@ for _,intent in ipairs{0,1} do
     {nova=1,tempo=.1,finish=.02,lethality_after=.5,mana_cost=.09,time=.55,target_chill=1,kite_intent=intent},
     {move=1,tempo=.3,lethality_after=.2,time=.7,target_chill=1,kite_intent=intent}},intent==1 and 1 or 2)
 end
+-- Frost Nova as the maintainer uses it: to stay and cast, not to leave.
+chooses('a chill that takes a real share of what she stands in is cast ahead of a volley', {
+  {tempo=1,finish=.3,lethality_after=.2,mana_cost=.1,time=.55,engaged=1},
+  {nova=1,tempo=.15,finish=.05,lethality_after=.12,relief=.08,mana_cost=.2,time=.55,engaged=1}},2)
+chooses('what does next to nothing to her is not chilled', {
+  {tempo=1,finish=.3,lethality_after=.05,mana_cost=.1,time=.55,engaged=1},
+  {nova=1,tempo=.15,finish=.05,lethality_after=.03,relief=.02,mana_cost=.2,time=.55,engaged=1}},1)
 chooses('an elite or resurrector breaks a tie between equal attacks', {
   {tempo=1,finish=.5,time=.55}, {tempo=1,finish=.5,time=.55,target_priority=1}},2)
--- Independent scalar statement of combat-v4.
+-- Independent scalar statement of combat-v5.
 local function relu(x) return math.max(0,x) end
 local function scalar(x)
   return 6*x.tempo+2*x.finish+2*x.progress-14*x.missile_after
@@ -111,6 +118,7 @@ local function scalar(x)
     -14*relu(x.lethality_after-.6*x.outlast-.4)-1.5*relu(x.wait+x.engaged-1)
     -3*relu(x.mana_cost-.35*x.mana+.1)-12*relu(.5-x.mana-x.thrift)
     +24*relu(x.nova+x.target_chill+x.kite_intent-x.missile_after-2)
+    +110*relu(x.relief-.03)
 end
 local rows,named={},{}
 for a=1,64 do

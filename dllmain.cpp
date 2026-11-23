@@ -8,11 +8,60 @@
 #include "headers/remote.h"
 #include "headers/hook.h"
 #include <shlobj.h>
+#include <shellapi.h>
+#include <string>
 #include <iostream>
 
 HINSTANCE hInst = nullptr;
 wchar_t saveDir[512] = { 0 };
 bool unattendedSession = false;
+
+// A launch option: the value after `flag` on the command line, else the environment
+// variable `variable`, else empty. Both, because the game halts on an argument string
+// longer than 255 characters (INI_ParseCommandLineArg, 0x405745, line 0x103): a harness
+// that launches with long script paths passes its options in the environment instead.
+std::wstring CharonOption(const wchar_t* flag, const wchar_t* variable) {
+    std::wstring value;
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    for (int c = 0; argv && c + 1 < argc; c++) {
+        if (!_wcsicmp(argv[c], flag)) { value = argv[c + 1]; break; }
+    }
+    if (argv) LocalFree(argv);
+    if (value.empty() && variable) {
+        // Any length (a folder can be longer than MAX_PATH): the size first, then the value.
+        const DWORD size = GetEnvironmentVariableW(variable, nullptr, 0);
+        if (size) {
+            std::wstring buffer(size, L'\0');
+            const DWORD length = GetEnvironmentVariableW(variable, &buffer[0], size);
+            if (length && length < size) value = buffer.substr(0, length);
+        }
+    }
+    return value;
+}
+
+namespace {
+// An on/off option: on when given a value other than 0 (`-headless 1`, CHARON_HEADLESS=1).
+bool SwitchOption(const wchar_t* flag, const wchar_t* variable) {
+    const std::wstring value = CharonOption(flag, variable);
+    return !value.empty() && value != L"0";
+}
+}
+
+bool Deterministic() {
+    static const bool on = SwitchOption(L"-deterministic", L"CHARON_DETERMINISTIC");
+    return on;
+}
+
+bool Headless() {
+    static const bool on = SwitchOption(L"-headless", L"CHARON_HEADLESS");
+    return on;
+}
+
+bool ScriptDriven() {
+    static const bool driven = !CharonOption(L"-oogscript", nullptr).empty();
+    return driven;
+}
 
 namespace {
 bool initialized = false;
@@ -28,8 +77,13 @@ void InitializeCharon() {
         return;
     }
     initialized = true;
+    // -charondir <folder> (or CHARON_DIR): this process's settings and lua.log live
+    // there, not in %APPDATA%\Charon (for several games at once, each with its own).
+    const std::wstring charonDir = CharonOption(L"-charondir", L"CHARON_DIR");
     PWSTR roamingAppDataPath = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &roamingAppDataPath))) {
+    if (!charonDir.empty() && charonDir.size() < _countof(saveDir)) {
+        wcscpy_s(saveDir, charonDir.c_str());
+    } else if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &roamingAppDataPath))) {
         swprintf_s(saveDir, L"%ws\\Charon", roamingAppDataPath);
     } else {
         const DWORD length = GetModuleFileNameW(hInst, saveDir, _countof(saveDir));

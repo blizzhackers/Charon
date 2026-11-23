@@ -1,3 +1,4 @@
+#include "headers/common.h"
 #include "headers/opengl_game.h"
 #include "headers/opengl_movie_messages.h"
 #include "headers/remote.h"
@@ -108,8 +109,9 @@ void PlayMovie(const char* filename, int audio, void* frameCallback) {
     if (!filename) { Device::Fail("Null cutscene filename"); return; }
     if (videoPlaying || !Renderable()) return;
     // With a script at the menus the logos and cinematics play to nobody:
-    // they were twenty-five seconds of every launch.
-    if (unattendedSession) return;
+    // they were twenty-five seconds of every launch. A headless game shows nothing
+    // either, and presenting a frame would restore its minimized window.
+    if (unattendedSession || Headless()) return;
     Movie movie;
     videoPlaying = true; movie.started = true; cancelBink = false;
     binkSetSoundSystem(binkSoundSystem,0);
@@ -241,7 +243,8 @@ void __fastcall CloseSmacker(void* context) {
 void __fastcall PlayerSmacker(void* context) {
     if (!context) { Device::Fail("Null Smacker context"); return; }
     try {
-        if (Mode(context)=='p') { if (Renderable()) DrawSmack(context,470,60); return; }
+        // Headless: the clip advances and closes as ever, and is not drawn.
+        if (Mode(context)=='p') { if (Renderable() && !Headless()) DrawSmack(context,470,60); return; }
         if (Mode(context)!='s') return;
         void* codec=Read<void*>(context,0);
         if (!codec) return;
@@ -258,7 +261,7 @@ void __fastcall PlayerSmacker(void* context) {
             if (!last) smackNextFrame(codec);
             SetSmackPalette(static_cast<const std::uint8_t*>(codec)+0x6c,3);
         }
-        if (Renderable()) {
+        if (Renderable() && !Headless()) {
             DrawSmack(context,width,height);
             // Original PlayerSmacker falls through to this second static-size
             // draw even for a streaming frame (0x50e867..79).

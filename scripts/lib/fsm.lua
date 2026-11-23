@@ -13,6 +13,12 @@
 --
 -- A state's tick returns nothing to stay, or the next state's name plus an
 -- optional reason (logged with the transition). Elapsed time is in milliseconds.
+--
+-- A machine made with `repeats = { limit = 12, ms = 30000 }` notices the same
+-- step taken over and over: the same transition for the same reason `limit`
+-- times within `ms`. It then sets `machine.repeated = { from, to, reason,
+-- count }` for its owner to act on (and clear). Nothing that was tried and
+-- did not work should go on being tried.
 
 local fsm = {}
 fsm.__index = fsm
@@ -23,6 +29,8 @@ function fsm.new(initial, states, options)
     states = states,
     name = options and options.name or 'fsm',
     quiet = options and options.quiet or false,
+    repeats = options and options.repeats or nil,
+    steps = {},
     data = {},
   }, fsm)
   machine:go(initial)
@@ -34,6 +42,19 @@ function fsm:go(state, reason)
   assert(target, self.name .. ': unknown state ' .. tostring(state))
   local previous = self.state
   if previous and self.states[previous].exit then self.states[previous].exit(self, state) end
+  local watch = self.repeats
+  if watch and previous and reason then
+    local key, t = previous .. '>' .. state .. ':' .. reason, charon.now()
+    local seen = self.steps[key]
+    if not seen or t - seen.since > watch.ms or t < seen.since then
+      seen = { since = t, count = 0 }
+      self.steps[key] = seen
+    end
+    seen.count = seen.count + 1
+    if seen.count == watch.limit then
+      self.repeated = { from = previous, to = state, reason = reason, count = seen.count }
+    end
+  end
   self.state = state
   self.entered = charon.now()
   self.ticks = 0

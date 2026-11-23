@@ -12,14 +12,32 @@
 #define NOMINMAX
 #include "headers/common.h"
 #include "headers/pathfinding.h"
+#include "headers/navigation_fields.h"
+#include "headers/arrival_capture.h"
+#include "headers/arrival_source.h"
+#include "headers/arrival_retreat.h"
+#include "headers/arrival_retreat_job.h"
+#include "headers/arrival_projection.h"
+#include "headers/level_path.h"
+#include "headers/level_path_observation.h"
+#include "headers/safe_spot_job.h"
+#include "headers/script_explore_job.h"
 #include "headers/script_collision.h"
+#include "headers/script_map_cache.h"
+#include "headers/script_map_exits.h"
+#include "headers/script_missile_line.h"
 #include "headers/remote.h"
 #include "headers/script_game.h"
 #include "headers/script_host.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <map>
 #include <memory>
+#include <cstring>
+#include <limits>
+#include <new>
+#include <type_traits>
 
 namespace ScriptMap {
 
@@ -27,7 +45,11 @@ using namespace Game;
 
 namespace {
 
-const int Clearance = 1;
+// A deterministic run (WorkDeadline::IgnoreWallTime) reports no measured time to a
+// script: another number is another string and another allocation, and with them the
+// collector's timing and the finalizers that close native jobs.
+double Measured(double ms) { return WorkDeadline::IgnoreWallTime ? 0.0 : ms; }
+
 const int DefaultStep = 15;
 const int DoorRadius = 2;
 // Collision a closed door adds (0x806, 0x804 or 0x400), within BlockMask.
@@ -36,48 +58,16 @@ const uint16_t ObjectBit = 0x0400; // the collision an object adds
 // Live collision that stops the player: the static mask plus monster occupancy
 // (0x0100). Missing or unloaded rooms answer 0x27, which counts as blocked.
 const uint32_t LiveMask = BlockMask | 0x0100;
+const uint32_t ArrivalLiveMask = StaticMask | ActorMask;
 // Live collision that stops missiles (walls); unloaded rooms answer 0x27 and block.
 const uint32_t MissileMask = 0x0004;
 
-struct RoomInfo {
-    int x, y, width, height; // subtiles
-};
+MapCache cache;
+ExploreCoverage coverage;
 
-struct PresetInfo {
-    uint32_t type;
-    int classId;
-    int x, y;
-};
-
-struct DoorInfo {
-    int classId;
-    int x, y;
-};
-
-struct ExitInfo {
-    int level;
-    int x, y;
-    bool warp; // tile warp (stairs, cave entrance) rather than an open border
-};
-
-struct LevelInfo {
-    int id = 0;
-    int x = 0, y = 0, width = 0, height = 0;
-    std::vector<RoomInfo> rooms;
-    std::vector<PresetInfo> presets;
-    std::vector<ExitInfo> exits;
-    std::vector<DoorInfo> doors;
-    Pathing::Grid raw; // impassable cells before clearance inflation
-    std::vector<uint8_t> doorOnly; // cell blocked only by door/object collision
-};
-
-struct Cache {
-    void* act = nullptr;
-    std::map<int, std::unique_ptr<LevelInfo>> levels;
-    std::vector<int> gridLevels, tightLevels;
-    Pathing::Grid grid;  // with a one-cell margin around obstacles
-    Pathing::Grid tight; // exact, for narrow doorways and gates
-} cache;
+// Process-wide epoch. Evicting a slot for a different level key does not change
+// the collision those older snapshots describe.
+uint64_t mapRevision = 0;
 
 // The player's own level is authoritative; its DRLG (+0x1B4) lists the act's
 // levels and points back to the act (+0x46C) that AddRoomData expects.
@@ -96,11 +86,12 @@ void* PlayerAct(Unit* player) {
     return drlg ? *reinterpret_cast<void**>(static_cast<uint8_t*>(drlg) + 0x46C) : nullptr;
 }
 
-void ResetIfActChanged(Unit* player) {
-    if (cache.act != PlayerAct(player)) {
-        cache = Cache();
-        cache.act = PlayerAct(player);
-    }
+void ResetIfContextChanged(Unit* player) {
+    void* act = PlayerAct(player);
+    const uint64_t gameId = Scripting::CurrentGameId();
+    cache.SetContext(mapRevision,act,gameId);
+    if (cache.GoalGrid()) cache.CheckGoalContext(gameId,player->guid,UnitLevelId(player));
+    coverage.SetContext(act,gameId);
 }
 
 // Rows in the initialized Levels.txt table; generating a level outside it
@@ -124,20 +115,15 @@ Level* FindLevel(Unit* player, int id) {
     return level;
 }
 
-void CopyCollision(LevelInfo& info, Room1* room, Unit* player) {
+void CopyCollision(LevelInfo& info, Room1* room) {
     const CollisionGrid* collision = room ? room->collision : nullptr;
     if (!collision || !collision->cells || collision->width <= 0 || collision->height <= 0) return;
-    double playerX, playerY;
-    Position(player, playerX, playerY);
-    const int ownX = (int)std::floor(playerX), ownY = (int)std::floor(playerY);
-    const bool ownLevel = info.id == UnitLevelId(player);
     for (int cy = 0; cy < collision->height; ++cy) {
         for (int cx = 0; cx < collision->width; ++cx) {
             const int x = collision->x + cx, y = collision->y + cy;
             if (!info.raw.Contains(x, y)) continue;
             const size_t index = info.raw.Index(x, y);
-            const uint16_t bits = SnapshotCollision(collision->cells[size_t(cy) * collision->width + cx],
-                ownLevel && x == ownX && y == ownY);
+            const uint16_t bits = StaticCollision(collision->cells[size_t(cy) * collision->width + cx]);
             info.raw.blocked[index] = bits ? 1 : 0;
             info.doorOnly[index] = bits && !(bits & ~DoorBits) ? 1 : 0;
             info.raw.level[index] = (uint16_t)info.id;
@@ -162,30 +148,29 @@ void OpenDoorways(LevelInfo& info) {
 
 // Object collision as the room has it now, into a snapshot taken earlier:
 // cells an object has come to block, and cells that only an object blocked
-// and no longer does. Walls and the rest are left as copied. True on a change.
-bool CopyObjects(LevelInfo& info, Room1* room) {
+// and no longer does. Walls and the rest are left as copied. Record the prior
+// bits once, since near rooms can overlap and OpenDoorways can undo changes.
+void CopyObjects(LevelInfo& info, Room1* room, std::map<size_t, uint8_t>& previous) {
     const CollisionGrid* collision = room ? room->collision : nullptr;
-    if (!collision || !collision->cells || collision->width <= 0 || collision->height <= 0) return false;
-    bool changed = false;
+    if (!collision || !collision->cells || collision->width <= 0 || collision->height <= 0) return;
     for (int cy = 0; cy < collision->height; ++cy) {
         for (int cx = 0; cx < collision->width; ++cx) {
             const int x = collision->x + cx, y = collision->y + cy;
             if (info.raw.LevelAt(x, y) != info.id) continue;
             const size_t index = info.raw.Index(x, y);
-            const uint16_t bits = collision->cells[size_t(cy) * collision->width + cx] & BlockMask;
+            const uint16_t bits = StaticCollision(collision->cells[size_t(cy) * collision->width + cx]);
             if ((bits & ObjectBit) && !info.raw.blocked[index]) {
+                previous.try_emplace(index, uint8_t(0));
                 info.raw.blocked[index] = 1;
                 info.doorOnly[index] = !(bits & ~DoorBits) ? 1 : 0;
-                changed = true;
             }
             else if (!bits && info.raw.blocked[index] && info.doorOnly[index]) {
+                previous.try_emplace(index, uint8_t(1));
                 info.raw.blocked[index] = 0;
                 info.doorOnly[index] = 0;
-                changed = true;
             }
         }
     }
-    return changed;
 }
 
 void CopyRoomData(LevelInfo& info, Room2* room) {
@@ -196,102 +181,103 @@ void CopyRoomData(LevelInfo& info, Room2* room) {
             const uint8_t* txt = GetObjectsTxt(preset->classId);
             if (txt && txt[0x13A]) info.doors.push_back({ preset->classId, originX + preset->localX, originY + preset->localY });
         }
-        if (preset->type != UnitType::Warp) continue;
-        for (RoomTile* tile = room->tiles; tile; tile = tile->next) {
-            if (!tile->lvlWarp || *tile->lvlWarp != preset->classId) continue;
-            if (!tile->destination || !tile->destination->level) continue;
-            info.exits.push_back({ tile->destination->level->id, originX + preset->localX, originY + preset->localY, true });
-        }
     }
 }
 
-LevelInfo& LoadLevel(Unit* player, int id) {
-    ResetIfActChanged(player);
-    auto found = cache.levels.find(id);
-    if (found != cache.levels.end()) return *found->second;
-
-    Level* level = FindLevel(player, id);
-    auto info = std::make_unique<LevelInfo>();
-    info->id = id;
+RoomInfo ReadLevelBounds(const Level& level, std::vector<RoomInfo>* rooms = nullptr) {
     int minX = INT_MAX, minY = INT_MAX, maxX = INT_MIN, maxY = INT_MIN;
-    for (Room2* room = level->firstRoom; room; room = room->next) {
+    for (const Room2* room = level.firstRoom; room; room = room->next) {
         minX = std::min(minX, room->tileX * 5);
         minY = std::min(minY, room->tileY * 5);
         maxX = std::max(maxX, (room->tileX + room->tileWidth) * 5);
         maxY = std::max(maxY, (room->tileY + room->tileHeight) * 5);
-        info->rooms.push_back({ room->tileX * 5, room->tileY * 5, room->tileWidth * 5, room->tileHeight * 5 });
+        if (rooms) rooms->push_back({room->tileX * 5, room->tileY * 5, room->tileWidth * 5, room->tileHeight * 5});
     }
     if (minX >= maxX || minY >= maxY || (int64_t)(maxX - minX) * (maxY - minY) > 16 * 1024 * 1024) {
         throw Script::Error("level bounds are invalid");
     }
-    info->x = minX;
-    info->y = minY;
-    info->width = maxX - minX;
-    info->height = maxY - minY;
-    info->raw.Reset(minX, minY, info->width, info->height);
+    return {minX,minY,maxX - minX,maxY - minY};
+}
+
+void EnsureRoomData(Room2& room, void* act, int id) {
+    if (!room.room1) AddRoomData(act,id,room.tileX,room.tileY,nullptr);
+}
+
+LevelInfo& LoadLevel(Unit* player, int id, int64_t* loadTicks = nullptr) {
+    ResetIfContextChanged(player);
+    auto found = cache.levels.find(id);
+    if (found != cache.levels.end()) return *found->second;
+
+    LARGE_INTEGER started{};
+    if (loadTicks) QueryPerformanceCounter(&started);
+    Level* level = FindLevel(player, id);
+    auto info = std::make_unique<LevelInfo>();
+    info->id = id;
+    const auto bounds = ReadLevelBounds(*level,&info->rooms);
+    info->x = bounds.x;
+    info->y = bounds.y;
+    info->width = bounds.width;
+    info->height = bounds.height;
+    info->raw.Reset(bounds.x,bounds.y,bounds.width,bounds.height);
     info->doorOnly.assign(info->raw.blocked.size(), 0);
 
     void* act = PlayerAct(player);
-    std::vector<int> adjacent;
+    // Keep the first exit view, even if incomplete, for the raw cache epoch.
+    const bool captureExits = !cache.CachedExits(id);
+    LevelExitCapture exits(id);
     for (Room2* room = level->firstRoom; room; room = room->next) {
-        if (!room->room1) AddRoomData(act, id, room->tileX, room->tileY, nullptr);
-        CopyCollision(*info, room->room1, player);
-        CopyRoomData(*info, room);
-        for (int i = 0; i < room->nearCount && room->nearRooms; ++i) {
-            Room2* neighbour = room->nearRooms[i];
-            if (neighbour && neighbour->level && neighbour->level->id != id) adjacent.push_back(neighbour->level->id);
-        }
+        EnsureRoomData(*room,act,id);
+        CopyCollision(*info, room->room1);
+        CopyRoomData(*info,room);
+        if (captureExits) exits.AddRoom(*room);
     }
     OpenDoorways(*info);
-    std::sort(adjacent.begin(), adjacent.end());
-    adjacent.erase(std::unique(adjacent.begin(), adjacent.end()), adjacent.end());
-    for (int other : adjacent) {
-        const bool known = std::any_of(info->exits.begin(), info->exits.end(), [other](const ExitInfo& e) { return e.level == other; });
-        if (!known) info->exits.push_back({ other, 0, 0, false });
+    std::optional<ExitSnapshot> topology;
+    if (captureExits) topology.emplace(std::move(exits).Finish());
+    LevelInfo& result = cache.PublishLevel(std::move(info),std::move(topology));
+    if (loadTicks) {
+        LARGE_INTEGER finished{};
+        QueryPerformanceCounter(&finished);
+        *loadTicks += finished.QuadPart-started.QuadPart;
     }
-    LevelInfo& result = *info;
-    cache.levels[id] = std::move(info);
     return result;
+}
+
+const std::vector<ExitInfo>& ExitsFor(Unit* player, int id) {
+    if (const auto* cached = cache.CachedExits(id)) return cached->rows;
+    const Level* level = FindLevel(player,id);
+    ReadLevelBounds(*level); // Keep the cold layout admission check before activation.
+    void* act = PlayerAct(player);
+    LevelExitCapture exits(id);
+    for (Room2* room = level->firstRoom; room; room = room->next) {
+        EnsureRoomData(*room,act,id);
+        exits.AddRoom(*room);
+    }
+    return cache.PublishExits(id,std::move(exits).Finish()).rows;
+}
+
+void SortLevelIds(std::vector<int>& ids) {
+    std::sort(ids.begin(),ids.end());
+    ids.erase(std::unique(ids.begin(),ids.end()),ids.end());
 }
 
 // Union of the given levels' snapshots, cached by level set. Normally inflated
 // by a one-cell margin; `exact` skips the margin, for passages (gates, narrow
 // doorways) that the margin would close.
+// Hold the returned owner for a deferred job. Grids contain only copied tiles.
+// Before publishing a live result, refresh collision, match mapRevision, and
+// revalidate the captured actor/game/area. Matching the current slot is irrelevant.
+std::shared_ptr<const GridSnapshot> GridSnapshotFor(Unit* player, std::vector<int> ids, bool exact = false) {
+    SortLevelIds(ids);
+    ResetIfContextChanged(player);
+    if (auto cached = cache.CachedGrid(ids,exact,mapRevision)) return cached;
+    for (int id : ids) LoadLevel(player,id);
+    return cache.CompleteGrid(ids,exact,mapRevision);
+}
+
+// Synchronous borrow only, through the next replacement/reset/Lua allocation.
 const Pathing::Grid& GridFor(Unit* player, std::vector<int> ids, bool exact = false) {
-    std::sort(ids.begin(), ids.end());
-    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-    ResetIfActChanged(player);
-    Pathing::Grid& cached = exact ? cache.tight : cache.grid;
-    std::vector<int>& cachedLevels = exact ? cache.tightLevels : cache.gridLevels;
-    if (ids == cachedLevels && !cached.blocked.empty()) return cached;
-    std::vector<LevelInfo*> infos;
-    int minX = INT_MAX, minY = INT_MAX, maxX = INT_MIN, maxY = INT_MIN;
-    for (int id : ids) {
-        LevelInfo& info = LoadLevel(player, id);
-        infos.push_back(&info);
-        minX = std::min(minX, info.x);
-        minY = std::min(minY, info.y);
-        maxX = std::max(maxX, info.x + info.width);
-        maxY = std::max(maxY, info.y + info.height);
-    }
-    if ((int64_t)(maxX - minX) * (maxY - minY) > 32 * 1024 * 1024) throw Script::Error("combined levels are too large");
-    Pathing::Grid grid;
-    grid.Reset(minX, minY, maxX - minX, maxY - minY);
-    for (LevelInfo* info : infos) {
-        for (int y = info->y; y < info->y + info->height; ++y) {
-            for (int x = info->x; x < info->x + info->width; ++x) {
-                const size_t from = info->raw.Index(x, y);
-                if (!info->raw.level[from]) continue;
-                const size_t to = grid.Index(x, y);
-                grid.blocked[to] = info->raw.blocked[from];
-                grid.level[to] = info->raw.level[from];
-            }
-        }
-    }
-    if (!exact) grid.Inflate(Clearance);
-    cached = std::move(grid);
-    cachedLevels = ids;
-    return cached;
+    return *GridSnapshotFor(player, std::move(ids), exact)->grid;
 }
 
 // A level is copied with the rooms the map module activated itself, and the
@@ -302,30 +288,44 @@ const Pathing::Grid& GridFor(Unit* player, std::vector<int> ids, bool exact = fa
 // copy, steps led into torch stands in the Den: accepted, and not walked.
 const uint32_t RefreshFrames = 8;
 void RefreshNear(Unit* player) {
+    ResetIfContextChanged(player);
     static uint32_t last = 0;
     const uint32_t frame = *ClientFrame;
     if (frame - last < RefreshFrames) return;
     last = frame;
-    ResetIfActChanged(player);
     const auto found = cache.levels.find(UnitLevelId(player));
     Room1* here = UnitRoom(player);
     if (found == cache.levels.end() || !here) return;
     LevelInfo& info = *found->second;
-    bool changed = CopyObjects(info, here);
-    for (int i = 0; i < here->nearCount && here->nearRooms; ++i) {
-        Room1* beside = here->nearRooms[i];
-        if (beside && beside != here) changed = CopyObjects(info, beside) || changed;
+    std::map<size_t, uint8_t> previous;
+    try {
+        CopyObjects(info, here, previous);
+        for (int i = 0; i < here->nearCount && here->nearRooms; ++i) {
+            Room1* beside = here->nearRooms[i];
+            if (beside && beside != here) CopyObjects(info, beside, previous);
+        }
+    } catch (...) {
+        // A failed allocation in the change list must not leave half a refresh
+        // behind a current revision.
+        cache.Reset(mapRevision,cache.act,cache.gameId);
+        coverage.Invalidate();
+        throw;
     }
-    if (!changed) return;
+    if (previous.empty()) return;
     OpenDoorways(info);
-    cache.gridLevels.clear();
-    cache.tightLevels.clear();
+    for (const auto& [cell, blocked] : previous) {
+        if (info.raw.blocked[cell] != blocked) {
+            cache.InvalidateMergedGrids(mapRevision);
+            break;
+        }
+    }
 }
 
-Unit* RequirePlayer() {
+Unit* RequirePlayer(bool refreshCollision = true) {
     Unit* player = Player();
     if (!player || !UnitLevelId(player)) throw Script::Error("not in game");
-    RefreshNear(player);
+    if (refreshCollision) RefreshNear(player);
+    else ResetIfContextChanged(player);
     return player;
 }
 
@@ -362,6 +362,11 @@ Pathing::Point PlayerCell(Unit* player) {
     return { (int)std::floor(x), (int)std::floor(y) };
 }
 
+bool MapPlayerActor(Unit* player) {
+    return player && player->type == UnitType::Player && player->path &&
+        static_cast<const DynamicPath*>(player->path)->owner == player;
+}
+
 // Pushes waypoints (excluding the start) or nil + reason.
 // {avoid = {{x=, y=, radius=}, ...}}: ground to keep off when another way exists.
 std::vector<Pathing::Zone> OptionAvoid(lua_State* L, int index) {
@@ -386,191 +391,141 @@ std::vector<Pathing::Zone> OptionAvoid(lua_State* L, int index) {
     return zones;
 }
 
-// A way around the zones is taken when it is not much longer than the way
-// through: a pack is not worth a walk around the whole level. The search is
-// bounded as well, because a zone that closes the only passage would
-// otherwise flood every cell on this side of it within the tick.
-const size_t DetourExpansions = 150000;
-bool WorthDetour(size_t detour, size_t direct) { return detour <= direct * 2 + 60; }
-
-// `padded` is given for a path found by FindPathSqueezing on the exact `grid`.
-int PushPath(lua_State* L, const Pathing::Grid& grid, Pathing::Point start, std::vector<Pathing::Point> cells, int step,
-    const Pathing::Grid* padded = nullptr) {
-    if (cells.empty()) {
-        lua_pushnil(L);
-        lua_pushstring(L, "no path");
-        return 2;
-    }
-    const std::vector<Pathing::Point> waypoints = padded ? Pathing::SimplifySqueezing(grid, *padded, cells, step)
-        : Pathing::Simplify(grid, cells, step);
-    lua_createtable(L, (int)waypoints.size(), 0);
-    int index = 0;
-    for (size_t i = 1; i < waypoints.size(); ++i) {
-        lua_createtable(L, 0, 2);
-        Script::SetField(L, "x", waypoints[i].x);
-        Script::SetField(L, "y", waypoints[i].y);
-        lua_rawseti(L, -2, ++index);
-    }
-    Script::SetField(L, "length", (int)cells.size());
-    (void)start;
-    return 1;
-}
-
-const Pathing::Grid* DepartureGrid(lua_State* L, Unit* player, const Pathing::Grid& exact, Pathing::Point actual, Pathing::Grid& departure) {
-    if (exact.Passable(actual.x, actual.y)) return &exact;
+int DepartureCollision(Unit* player, Pathing::Point actual) {
     Room1* room = UnitRoom(player);
-    const uint32_t collision = room ? CheckCollision(room, actual.x, actual.y, 0xFFFF) : 0xFFFF;
-    // Native PATH_RemoveUnitCollision (0x649560 -> 0x64EC10) clears the player's
-    // 0x80 footprint and 0x1000 center before searching; retain every other blocker.
-    if (collision & (BlockMask & ~0x1000)) return nullptr;
-    departure = exact;
-    if (!Pathing::OpenMovementStart(departure, actual)) return nullptr;
-    if (auto host = Script::HostFor(L)) host->Log("map: departing blocked cell (" + std::to_string(actual.x)
-        + "," + std::to_string(actual.y) + "), live collision="
-        + std::to_string(collision));
-    return &departure;
+    return room ? int(CheckCollision(room, actual.x, actual.y, 0xFFFF)) : -1;
 }
 
-// The margin can cover the cell we stand in (a stair landing beside a wall)
-// while open ground lies next to it. Then only that cell is opened and the
-// margin kept for the rest of the way. Planned on the exact grid instead, the
-// whole route hugged the walls: from the stairs of one Tower cellar its first
-// step led into a corner the game would not walk her into, the request was
-// accepted and nothing moved, and the descent was given up in every game.
-bool MarginDeparture(const Pathing::Grid& padded, Pathing::Point actual, Pathing::Grid& opened) {
-    if (padded.Passable(actual.x, actual.y)) return false;
-    opened = padded;
-    return Pathing::OpenMovementStart(opened, actual);
+void LogDeparture(Script::ScriptHost* host, Pathing::Point actual, int collision) {
+    if (host) host->Log("map: departing blocked cell (" + std::to_string(actual.x)
+        + "," + std::to_string(actual.y) + "), live collision=" + std::to_string(collision));
 }
 
-int BlockedMovementStart(lua_State* L, Unit* player, Pathing::Point actual) {
-    Room1* room = UnitRoom(player);
+int PushBlockedMovementStart(lua_State* L, Pathing::Point actual, int collision) {
     lua_pushnil(L);
     lua_pushfstring(L, "player cannot leave cell (%d,%d), live collision=%d", actual.x, actual.y,
-        room ? (int)CheckCollision(room, actual.x, actual.y, 0xFFFF) : -1);
+        collision);
     return 2;
 }
 
-// map.path(x, y [, {step=, levels={...}, avoid={{x=,y=,radius=},...}}]) -> waypoints [, true when it goes around every zone] | nil, reason
-int MapPath(lua_State* L) {
-    Unit* player = RequirePlayer();
-    const Pathing::Point target = { (int)std::floor(Script::ArgNumber(L, 1)), (int)std::floor(Script::ArgNumber(L, 2)) };
-    const int step = std::max(2, OptionInt(L, 3, "step", DefaultStep));
-    std::vector<int> levels = OptionLevels(L, 3);
-    levels.push_back(UnitLevelId(player));
-    const Pathing::Grid& grid = GridFor(player, levels);
-    if (grid.LevelAt(target.x, target.y) == 0) {
+// The levels that share open ground with the player's and lie within
+// BorderReach subtiles of her: a path near a border is planned over both
+// sides of it. A road can run along a border, most of its width on the far
+// side: on one map the road out of the Rogue Encampment was a single column
+// of the Blood Moor between its walls (the rest of it the town's), every
+// route north was planned up that column, and the game walked none of them.
+const int BorderReach = 40;
+void AddBorderLevels(Unit* player, std::vector<int>& levels, int64_t* loadTicks) {
+    const Pathing::Point at = PlayerCell(player);
+    const LevelInfo& here = LoadLevel(player,UnitLevelId(player),loadTicks);
+    for (const ExitInfo& exit : cache.Exits(here.id)) {
+        if (exit.warp) continue;
+        const LevelInfo& other = LoadLevel(player,exit.level,loadTicks);
+        if (at.x >= other.x - BorderReach && at.x < other.x + other.width + BorderReach
+            && at.y >= other.y - BorderReach && at.y < other.y + other.height + BorderReach) {
+            levels.push_back(exit.level);
+        }
+    }
+}
+
+std::vector<int> CaptureRouteLevels(Unit* player, int here, RouteGoal& target, std::vector<int> levels,
+    int64_t* loadTicks = nullptr) {
+    if (target.level) {
+        levels = {here,*target.level};
+        SortLevelIds(levels);
+        for (int id : levels) LoadLevel(player,id,loadTicks);
+        const auto& info = LoadLevel(player,*target.level,loadTicks);
+        target.hint = LevelPathHint(info.x,info.y,info.width,info.height);
+        return levels;
+    }
+    levels.push_back(here);
+    AddBorderLevels(player,levels,loadTicks);
+    SortLevelIds(levels);
+    bool covered = false;
+    if (auto snapshot = cache.CachedGrid(levels,false,mapRevision)) covered = snapshot->grid->LevelAt(target.hint.x,target.hint.y) != 0;
+    else {
+        // Zero labels never overwrite a tile, and padding changes only
+        // collision. Coverage needs no preliminary union or padding.
+        for (int id : levels) {
+            const auto& raw = LoadLevel(player,id,loadTicks).raw;
+            covered = covered || raw.LevelAt(target.hint.x,target.hint.y) != 0;
+        }
+    }
+    if (!covered) {
         // Include the target's level when it is a known neighbour.
-        const LevelInfo& here = LoadLevel(player, UnitLevelId(player));
-        for (const ExitInfo& exit : here.exits) {
-            const LevelInfo& other = LoadLevel(player, exit.level);
-            if (other.raw.LevelAt(target.x, target.y)) {
+        for (const ExitInfo& exit : cache.Exits(LoadLevel(player,here,loadTicks).id)) {
+            const LevelInfo& other = LoadLevel(player,exit.level,loadTicks);
+            if (other.raw.LevelAt(target.hint.x,target.hint.y)) {
                 levels.push_back(exit.level);
+                SortLevelIds(levels);
                 break;
             }
         }
     }
-    const Pathing::Grid& full = GridFor(player, levels);
-    const Pathing::Point actual = PlayerCell(player);
-    Pathing::Point start, goal;
-    std::vector<Pathing::Point> cells;
-    if (Pathing::MovementStart(full, actual, start) && Pathing::NearestPassable(full, target, 6, goal))
-        cells = Pathing::FindPath(full, start, goal);
-    const std::vector<Pathing::Zone> avoid = OptionAvoid(L, 3);
-    if (!cells.empty() && !avoid.empty()) {
-        Pathing::Grid around = full;
-        if (Pathing::BlockZones(around, avoid, start, &goal)) {
-            const std::vector<Pathing::Point> detour = Pathing::FindPath(around, start, goal, DetourExpansions);
-            if (!detour.empty() && WorthDetour(detour.size(), cells.size())) {
-                PushPath(L, around, start, detour, step);
-                lua_pushboolean(L, 1);
-                return 2;
-            }
-        }
-    }
-    if (cells.empty()) {
-        Pathing::Grid opened;
-        if (MarginDeparture(full, actual, opened) && Pathing::NearestPassable(opened, target, 6, goal)) {
-            cells = Pathing::FindPath(opened, actual, goal);
-            if (!cells.empty()) return PushPath(L, opened, actual, cells, step);
-        }
-        // The margin can close a narrow passage.
-        const Pathing::Grid& exact = GridFor(player, levels, true);
-        Pathing::Grid departure;
-        const Pathing::Grid* movement = DepartureGrid(L, player, exact, actual, departure);
-        if (!movement) return BlockedMovementStart(L, player, actual);
-        Pathing::Point tightGoal;
-        if (!Pathing::NearestPassable(*movement, target, 6, tightGoal)) {
-            lua_pushnil(L);
-            lua_pushstring(L, "target is not walkable");
-            return 2;
-        }
-        cells = Pathing::FindPathSqueezing(*movement, full, actual,
-            [tightGoal](int x, int y) { return x == tightGoal.x && y == tightGoal.y; }, tightGoal);
-        return PushPath(L, *movement, actual, cells, step, &full);
-    }
-    return PushPath(L, full, start, cells, step);
+    return levels;
 }
 
-// map.path_to_level(levelId [, {step=, avoid=}]) -> waypoints ending inside the level [, true] | nil, reason
+// Caller supplies the same-key exact snapshot at the padded epoch.
+// Only blocked starts need a live collision check.
+void PrepareRouteExact(Unit* player, const GridSnapshot& exact, Pathing::Point start, LevelRoute& route,
+    int& collision, Script::ScriptHost* host = nullptr) {
+    if (!exact.grid->Passable(start.x,start.y)) collision = DepartureCollision(player,start);
+    // Native PATH_RemoveUnitCollision (0x649560 -> 0x64EC10) clears the player's
+    // 0x80 footprint and 0x1000 center before searching; retain every other blocker.
+    if (route.PrepareExact(exact.grid,!(collision & StaticMask))) LogDeparture(host,start,collision);
+}
+
+int SynchronousPath(lua_State* L, RouteGoal target, int optionsIndex) {
+    RejectSyncGoalReuse(L,optionsIndex);
+    const int step = std::max(2, OptionInt(L, optionsIndex, "step", DefaultStep));
+    Pathing::Point actual;
+    std::vector<Pathing::Point> waypoints;
+    RouteValues values;
+    int collision = 0;
+    bool detour = false, blockedStart = false, unwalkableTarget = false;
+    {
+        auto levels = target.level ? std::vector<int>{} : OptionLevels(L,optionsIndex);
+        auto avoid = OptionAvoid(L,optionsIndex);
+        auto* host = Script::HostFor(L);
+        Unit* player = RequirePlayer();
+        const auto padded = GridSnapshotFor(player,CaptureRouteLevels(player,UnitLevelId(player),target,std::move(levels)));
+        actual = PlayerCell(player);
+        LevelRoute route(padded->grid,actual,target,std::move(avoid));
+        while (route.State() == LevelRouteStatus::Running) {
+            if (route.NextPhase() == LevelRoutePhase::PrepareExact) {
+                const auto exact = GridSnapshotFor(player,padded->levels,true);
+                if (exact->revision != padded->revision)
+                    throw Script::Error("path collision changed during capture");
+                PrepareRouteExact(player,*exact,actual,route,collision,host);
+            } else route.Advance(65536);
+        }
+        if (route.State() == LevelRouteStatus::Found) {
+            waypoints = SimplifyLevelRoute(route.ResultGrid(),route.Cells(),step,route.SqueezeMargin());
+            values = DescribeRoute(waypoints,route.Cells().size());
+            detour = route.Detour();
+        }
+        blockedStart = route.BlockedStart();
+        unwalkableTarget = route.UnwalkableTarget();
+    }
+    if (blockedStart) return PushBlockedMovementStart(L,actual,collision);
+    if (waypoints.empty()) {
+        lua_pushnil(L);
+        lua_pushstring(L,unwalkableTarget ? "target is not walkable" : "no path");
+        return 2;
+    }
+    PushRoute(L,values,waypoints.data());
+    if (!detour) return 1;
+    lua_pushboolean(L,1);
+    return 2;
+}
+
+// The legacy synchronous bindings keep their option parsers and return values.
+int MapPath(lua_State* L) {
+    return SynchronousPath(L,{ReadPathPoint(L),std::nullopt},3);
+}
+
 int MapPathToLevel(lua_State* L) {
-    Unit* player = RequirePlayer();
-    const int target = Script::ArgInt(L, 1);
-    const int step = std::max(2, OptionInt(L, 2, "step", DefaultStep));
-    const int here = UnitLevelId(player);
-    const Pathing::Grid& grid = GridFor(player, { here, target });
-    const LevelInfo& info = LoadLevel(player, target);
-    const Pathing::Point actual = PlayerCell(player);
-    Pathing::Point start;
-    // Aim a few cells past the border so the player is clearly inside.
-    const Pathing::Point hint = { info.x + info.width / 2, info.y + info.height / 2 };
-    auto inside = [&grid, target](int x, int y) {
-        for (int dy = -3; dy <= 3; ++dy) {
-            for (int dx = -3; dx <= 3; ++dx) {
-                if (grid.LevelAt(x + dx, y + dy) != target) return false;
-            }
-        }
-        return true;
-    };
-    std::vector<Pathing::Point> cells;
-    if (Pathing::MovementStart(grid, actual, start)) cells = Pathing::FindPath(grid, start, inside, hint);
-    const std::vector<Pathing::Zone> avoid = OptionAvoid(L, 2);
-    if (!cells.empty() && !avoid.empty()) {
-        Pathing::Grid around = grid;
-        if (Pathing::BlockZones(around, avoid, start, &cells.back())) {
-            const std::vector<Pathing::Point> detour = Pathing::FindPath(around, start, inside, hint, DetourExpansions);
-            if (!detour.empty() && WorthDetour(detour.size(), cells.size())) {
-                PushPath(L, around, start, detour, step);
-                lua_pushboolean(L, 1);
-                return 2;
-            }
-        }
-    }
-    if (cells.empty()) {
-        Pathing::Grid opened;
-        if (MarginDeparture(grid, actual, opened)) {
-            cells = Pathing::FindPath(opened, actual, inside, hint);
-            if (!cells.empty()) return PushPath(L, opened, actual, cells, step);
-        }
-        // The margin can close narrow passages (gates): try the exact grid.
-        const Pathing::Grid& exact = GridFor(player, { here, target }, true);
-        Pathing::Grid departure;
-        const Pathing::Grid* movement = DepartureGrid(L, player, exact, actual, departure);
-        if (movement) {
-            auto insideExact = [movement, target](int x, int y) {
-                for (int dy = -3; dy <= 3; ++dy) {
-                    for (int dx = -3; dx <= 3; ++dx) {
-                        if (movement->LevelAt(x + dx, y + dy) != target) return false;
-                    }
-                }
-                return movement->Passable(x, y);
-            };
-            cells = Pathing::FindPathSqueezing(*movement, grid, actual, insideExact, hint);
-            return PushPath(L, *movement, actual, cells, step, &grid);
-        }
-        return BlockedMovementStart(L, player, actual);
-    }
-    return PushPath(L, grid, start, cells, step);
+    return SynchronousPath(L,{{},Script::ArgInt(L,1)},2);
 }
 
 int MapWalkable(lua_State* L) {
@@ -585,36 +540,12 @@ int MapLineClear(lua_State* L) {
     Unit* player = RequirePlayer();
     const Pathing::Point a = { (int)std::floor(Script::ArgNumber(L, 1)), (int)std::floor(Script::ArgNumber(L, 2)) };
     const Pathing::Point b = { (int)std::floor(Script::ArgNumber(L, 3)), (int)std::floor(Script::ArgNumber(L, 4)) };
-    const Pathing::Grid& grid = GridFor(player, { UnitLevelId(player) });
+    // With a true fifth argument, on the collision as it is: the margin
+    // kept from walls for walking closes the line to anything beside one.
+    const bool exact = lua_toboolean(L, 5) != 0;
+    const Pathing::Grid& grid = GridFor(player, { UnitLevelId(player) }, exact);
     lua_pushboolean(L, Pathing::LineClear(grid, a, b));
     return 1;
-}
-
-double RawNumber(lua_State* L, int index, const char* key, double fallback) {
-    Script::RawField(L, index, key);
-    const double value = lua_isnumber(L, -1) ? lua_tonumber(L, -1) : fallback;
-    lua_pop(L, 1);
-    return value;
-}
-
-std::vector<Pathing::GroundHazard> ReadGroundHazards(lua_State* L, int index) {
-    if (lua_type(L, index) != LUA_TTABLE) throw Script::Error("hazards must be a table");
-    const size_t count = lua_objlen(L, index);
-    if (count > 128) throw Script::Error("at most 128 ground hazards are supported");
-    std::vector<Pathing::GroundHazard> hazards;
-    for (size_t i = 1; i <= count; ++i) {
-        lua_rawgeti(L, index, (int)i);
-        if (lua_type(L, -1) != LUA_TTABLE) throw Script::Error("ground hazard must be a table");
-        const double x = RawNumber(L, -1, "x", NAN), y = RawNumber(L, -1, "y", NAN);
-        const double size = RawNumber(L, -1, "size", NAN);
-        if (!std::isfinite(x) || !std::isfinite(y) || std::abs(x) > 65535 || std::abs(y) > 65535)
-            throw Script::Error("ground hazard coordinates must be finite world coordinates");
-        if (!std::isfinite(size) || size < 1 || size > 3 || size != std::floor(size))
-            throw Script::Error("ground hazard size must be 1, 2 or 3");
-        hazards.push_back({ x, y, (int)size });
-        lua_pop(L, 1);
-    }
-    return hazards;
 }
 
 // map.hazard_clear(x1, y1, x2, y2, hazards) -> bool, including both endpoints.
@@ -625,9 +556,43 @@ int MapHazardClear(lua_State* L) {
         if (!std::isfinite(points[i]) || std::abs(points[i]) > 65535)
             throw Script::Error("ground hazard coordinates must be finite world coordinates");
     }
-    const auto hazards = ReadGroundHazards(L, 5);
+    std::vector<Pathing::GroundHazard> hazards;
+    ReadGroundHazards(L,5,[&](const auto& hazard) { hazards.push_back(hazard); });
     lua_pushboolean(L, Pathing::GroundHazardClear(hazards, points[0], points[1], points[2], points[3]));
     return 1;
+}
+
+void CaptureSafeSpot(const SafeSpotInput& input, FrozenSafeSpot& output, FrozenSafeSpot* aimed = nullptr) {
+    Unit* player = RequirePlayer();
+    Room1* room = UnitRoom(player);
+    const auto& grid = GridFor(player,{UnitLevelId(player)});
+    const auto center = PlayerCell(player);
+    std::optional<MissileCellCache> missileCache;
+    auto options = MakeSafeSpotOptions(input);
+    if (room) {
+        options.liveBlocked = [room](int x, int y) { return CheckCollision(room,x,y,LiveMask) != 0; };
+        if (options.risk && options.volley.damage > 0 && !options.targets.empty()) {
+            // 0x64CB30 reads this room or its loaded neighbour. An unresolved
+            // cell returns 0x27, which is blocked just as on the uncached path.
+            auto* cached = &missileCache.emplace(center,options.radius);
+            options.sight = [room,cached](Pathing::Point from, Pathing::Point to) {
+                return MissileLine(from,to,[&](int x, int y) {
+                    return cached->BlockedAt(x,y,[room](int cx, int cy) {
+                        return CheckCollision(room,cx,cy,MissileMask) != 0;
+                    });
+                });
+            };
+        }
+    }
+    const auto threats = MakeSafeSpotThreats(input);
+    if (aimed) {
+        const auto spots = Pathing::FindSafeSpotPair(grid,center,threats,options);
+        FreezeSafeSpot(spots.targetless,center,options.radius,options.risk,output);
+        FreezeSafeSpot(spots.aimed,center,options.radius,options.risk,*aimed);
+    } else {
+        const auto spot = Pathing::FindSafeSpot(grid,center,threats,options);
+        FreezeSafeSpot(spot,center,options.radius,options.risk,output);
+    }
 }
 
 // map.safe_spot{ threats = { {x=, y=, weight=}, ... } [, target = {x=, y=}] [, range=7]
@@ -639,110 +604,91 @@ int MapHazardClear(lua_State* L) {
 //      path = { {x, y}, ... } }; found is false when no safer spot is reachable.
 // Danger fades from each threat; cells beside a threat count as occupied and
 // routes avoid passing near threats. See Pathing::FindSafeSpot.
+// With risk = true cells are rated by the life she would lose: each threat
+// then gives rate (share of her life a second in contact) and optionally
+// full and reach, each missile may give hit and each hazard rate; pace,
+// horizon and life_weight are options; the result also has risk_here,
+// risk_there and loss_there, as shares of her life.
+// With volley = {damage, seconds, range, spread, near, from, fall, least,
+// pack_share, pack_reach, fan_cos} and targets = {{x, y, life}, ...} as well,
+// the spot is where to cast from (Pathing::FindSafeSpot's trade): life is
+// what she may spend (a share of what she has), casts what her mana pays
+// for, safety the factor on what a cast costs; the result then has traded,
+// won, and dealt_, cost_ and trade_ here and there.
 int MapSafeSpot(lua_State* L) {
-    Unit* player = RequirePlayer();
-    if (lua_type(L, 1) != LUA_TTABLE) throw Script::Error("bad argument #1 (table expected)");
-    Pathing::SafeSpotOptions options;
-    options.radius = (int)RawNumber(L, 1, "radius", options.radius);
-    options.occupied = RawNumber(L, 1, "occupied", options.occupied);
-    options.reach = RawNumber(L, 1, "reach", options.reach);
-    options.range = RawNumber(L, 1, "range", options.range);
-    options.rangeWeight = RawNumber(L, 1, "range_weight", options.rangeWeight);
-    options.lead = RawNumber(L, 1, "lead", options.lead);
-    options.clearance = (int)RawNumber(L, 1, "clearance", options.clearance);
-    if (options.radius < 2 || options.radius > 40) throw Script::Error("radius must be 2..40");
-    if (!std::isfinite(options.rangeWeight) || options.rangeWeight < 0 || options.rangeWeight > 4)
-        throw Script::Error("range_weight must be finite and 0..4");
-    Script::RawField(L, 1, "heading");
-    if (!lua_isnil(L, -1)) {
-        if (lua_type(L, -1) != LUA_TTABLE) throw Script::Error("heading must be a table with finite numeric x and y");
-        auto component = [&](const char* key) {
-            Script::RawField(L, -1, key);
-            if (lua_type(L, -1) != LUA_TNUMBER || !std::isfinite(lua_tonumber(L, -1)))
-                throw Script::Error("heading must be a table with finite numeric x and y");
-            const double value = lua_tonumber(L, -1);
-            lua_pop(L, 1);
-            return value;
-        };
-        options.headingX = component("x");
-        options.headingY = component("y");
-    }
-    lua_pop(L, 1);
-    options.headingWeight = RawNumber(L, 1, "heading_weight", options.headingWeight);
-    if (!std::isfinite(options.headingWeight) || options.headingWeight < 0 || options.headingWeight > 1)
-        throw Script::Error("heading_weight must be finite and 0..1");
-    Script::RawField(L, 1, "target");
-    if (lua_type(L, -1) == LUA_TTABLE) {
-        options.hasTarget = true;
-        options.targetX = RawNumber(L, -1, "x", 0);
-        options.targetY = RawNumber(L, -1, "y", 0);
-    }
-    lua_pop(L, 1);
-    std::vector<Pathing::Threat> threats;
-    Script::RawField(L, 1, "threats");
-    if (lua_type(L, -1) == LUA_TTABLE) {
-        const int count = (int)lua_objlen(L, -1);
-        for (int i = 1; i <= count && i <= 256; ++i) {
-            lua_rawgeti(L, -1, i);
-            if (lua_type(L, -1) == LUA_TTABLE) {
-                threats.push_back({ RawNumber(L, -1, "x", 0), RawNumber(L, -1, "y", 0), RawNumber(L, -1, "weight", 1) });
-            }
-            lua_pop(L, 1);
-        }
-    }
-    lua_pop(L, 1);
-    Script::RawField(L, 1, "missiles");
-    if (lua_type(L, -1) == LUA_TTABLE) {
-        const int count = (int)lua_objlen(L, -1);
-        if (count > 64) throw Script::Error("at most 64 missile lanes are supported");
-        for (int i = 1; i <= count; ++i) {
-            lua_rawgeti(L, -1, i);
-            if (lua_type(L, -1) != LUA_TTABLE) throw Script::Error("missile lane must be a table");
-            const Pathing::Missile missile = { RawNumber(L, -1, "x", NAN), RawNumber(L, -1, "y", NAN),
-                RawNumber(L, -1, "to_x", NAN), RawNumber(L, -1, "to_y", NAN) };
-            if (!std::isfinite(missile.x) || !std::isfinite(missile.y) || !std::isfinite(missile.toX) || !std::isfinite(missile.toY)
-                || std::abs(missile.x) > 65535 || std::abs(missile.y) > 65535
-                || std::abs(missile.toX) > 65535 || std::abs(missile.toY) > 65535)
-                throw Script::Error("missile coordinates must be finite world coordinates");
-            options.missiles.push_back(missile);
-            lua_pop(L, 1);
-        }
-    }
-    lua_pop(L, 1);
-    Script::RawField(L, 1, "hazards");
-    if (!lua_isnil(L, -1)) options.hazards = ReadGroundHazards(L, -1);
-    lua_pop(L, 1);
-    // The snapshot holds walls and objects as they were; the game's live
-    // collision also has monster footprints and doors as they are now.
-    Room1* room = UnitRoom(player);
-    if (room) {
-        options.liveBlocked = [room](int x, int y) { return CheckCollision(room, x, y, LiveMask) != 0; };
-    }
-    const Pathing::Grid& grid = GridFor(player, { UnitLevelId(player) });
-    const Pathing::SafeSpot spot = Pathing::FindSafeSpot(grid, PlayerCell(player), threats, options);
-    lua_createtable(L, 0, 7);
-    Script::SetField(L, "found", spot.found);
-    Script::SetField(L, "danger_here", spot.dangerHere);
-    Script::SetField(L, "missile_here", spot.missileHere);
-    Script::SetField(L, "hazard_here", spot.hazardHere);
-    Script::SetField(L, "open_sectors", spot.openSectors);
-    if (spot.found) {
-        Script::SetField(L, "x", spot.spot.x);
-        Script::SetField(L, "y", spot.spot.y);
-        Script::SetField(L, "danger_there", spot.dangerThere);
-        Script::SetField(L, "missile_there", spot.missileThere);
-        Script::SetField(L, "hazard_there", spot.hazardThere);
-    }
-    lua_createtable(L, (int)spot.path.size(), 0);
-    for (size_t i = 1; i < spot.path.size(); ++i) {
-        lua_createtable(L, 0, 2);
-        Script::SetField(L, "x", spot.path[i].x);
-        Script::SetField(L, "y", spot.path[i].y);
-        lua_rawseti(L, -2, (int)i);
-    }
-    lua_setfield(L, -2, "path");
-    return 1;
+    const auto options = ReadSafeSpotInput(L);
+    FrozenSafeSpot result;
+    CaptureSafeSpot(options,result);
+    return PushSafeSpot(L,result);
 }
+
+int MapSafeSpotPair(lua_State* L) {
+    const auto options = ReadSafeSpotInput(L);
+    if (!options.hasTarget || (options.risk && options.volley.damage > 0 && options.targetCount != 0))
+        throw Script::Error("safe spot pair requires a single aim without volley scoring");
+    FrozenSafeSpot escape, aimed;
+    CaptureSafeSpot(options,escape,&aimed);
+    PushSafeSpot(L,escape);
+    PushSafeSpot(L,aimed);
+    return 2;
+}
+
+struct NativeSafeSpotSource {
+    static std::shared_ptr<const Pathing::Grid> CaptureWarm(SafeSpotProvenance& capture,
+        Pathing::SafeSpotOptions& options, Unit* player, uint64_t gameId) {
+        capture.context = {gameId,mapRevision,player->guid,*ClientFrame,UnitLevelId(player)};
+        auto grid = WarmSafeSpotGrid(cache.grid,capture.context);
+        if (!grid) return {};
+        Room1* room = UnitRoom(player);
+        if (!room) throw Script::Error("safe spot player room unavailable");
+        capture.anchor = PlayerCell(player);
+        // The evaluator or search constructor consumes this before returning to Lua.
+        options.liveBlocked = [room](int x, int y) { return CheckCollision(room,x,y,LiveMask) != 0; };
+        return grid;
+    }
+
+    static std::shared_ptr<const Pathing::Grid> Capture(SafeSpotProvenance& capture, Pathing::SafeSpotOptions& options) {
+        const uint64_t gameId = Scripting::CurrentGameId();
+        if (!gameId || LeavingGame()) throw Script::Error("not in game");
+        Unit* player = RequirePlayer();
+        if (!MapPlayerActor(player)) throw Script::Error("safe spot player identity unavailable");
+        return CaptureWarm(capture,options,player,gameId);
+    }
+
+    static const char* CaptureLeg(SafeSpotProvenance& capture, Pathing::SafeSpotOptions& options,
+        std::shared_ptr<const Pathing::Grid>& grid) {
+        const uint64_t gameId = Scripting::CurrentGameId();
+        if (!gameId || LeavingGame()) return "not_in_game";
+        Unit* player = Player();
+        if (!MapPlayerActor(player) || !UnitLevelId(player)) return "identity_unavailable";
+        // A short validation never scans or refreshes whole rooms.
+        if (cache.gameId != gameId || cache.act != PlayerAct(player)) return "grid_cold";
+        grid = CaptureWarm(capture,options,player,gameId);
+        return grid ? nullptr : "grid_cold";
+    }
+
+    static Unit* CurrentActor(const SafeSpotContext& captured) {
+        if (Scripting::CurrentGameId() != captured.gameId || LeavingGame()) return nullptr;
+        Unit* player = Player();
+        return MapPlayerActor(player) && player->guid == captured.playerId && UnitLevelId(player) == captured.area
+            ? player : nullptr;
+    }
+
+    static bool LegCurrent(const SafeSpotProvenance& capture) {
+        Unit* player = CurrentActor(capture.context);
+        return player && *ClientFrame == capture.context.frame && mapRevision == capture.context.revision &&
+            PlayerCell(player) == capture.anchor;
+    }
+
+    static SafeSpotContext Current(const SafeSpotContext& captured) {
+        Unit* player = CurrentActor(captured);
+        if (!player) return {};
+        RefreshNear(player);
+        return {captured.gameId,mapRevision,player->guid,*ClientFrame,captured.area};
+    }
+};
+
+using NativeSafeSpotJobs = SafeSpotJobs<NativeSafeSpotSource>;
 
 // map.line_of_sight(x1, y1, x2, y2) -> bool: whether a missile can fly between
 // two units, from the game's live collision (missile barrier bit 0x0004; walls
@@ -754,28 +700,7 @@ int MapLineOfSight(lua_State* L) {
     const Pathing::Point b = { (int)std::floor(Script::ArgNumber(L, 3)), (int)std::floor(Script::ArgNumber(L, 4)) };
     Room1* room = UnitRoom(player);
     if (!room) throw Script::Error("player has no room");
-    int x = a.x, y = a.y;
-    const int dx = std::abs(b.x - a.x), dy = std::abs(b.y - a.y);
-    const int sx = b.x > a.x ? 1 : -1, sy = b.y > a.y ? 1 : -1;
-    int error = dx - dy;
-    bool clear = true;
-    for (int steps = 0; (x != b.x || y != b.y) && steps < 256; ++steps) {
-        const int e2 = 2 * error;
-        if (e2 > -dy) {
-            error -= dy;
-            x += sx;
-        }
-        if (e2 < dx) {
-            error += dx;
-            y += sy;
-        }
-        if (x == b.x && y == b.y) break;
-        if (CheckCollision(room, x, y, MissileMask)) {
-            clear = false;
-            break;
-        }
-    }
-    lua_pushboolean(L, clear);
+    lua_pushboolean(L, MissileLine(a,b,[room](int x, int y) { return CheckCollision(room,x,y,MissileMask) != 0; }));
     return 1;
 }
 
@@ -784,22 +709,37 @@ int MapLineOfSight(lua_State* L) {
 int MapRooms(lua_State* L) {
     Unit* player = RequirePlayer();
     const int id = OptLevel(L, 1, player);
-    const LevelInfo& info = LoadLevel(player, id);
-    const Pathing::Grid& grid = GridFor(player, { id });
-    lua_createtable(L, (int)info.rooms.size(), 0);
-    int index = 0;
-    for (const RoomInfo& room : info.rooms) {
+    const size_t count = LoadLevel(player, id).rooms.size();
+    struct RoomRow { RoomInfo room; Pathing::Point center; bool hasCenter; };
+    if (count > SIZE_MAX / sizeof(RoomRow)) throw Script::Error("room list is too large");
+    auto* rows = static_cast<RoomRow*>(lua_newuserdata(L, count * sizeof(RoomRow)));
+    {
+        // A finalizer during scratch allocation can evict or reset the cache.
+        player = RequirePlayer();
+        const LevelInfo& info = LoadLevel(player, id);
+        const Pathing::Grid& grid = GridFor(player, { id });
+        if (info.rooms.size() != count) throw Script::Error("room layout changed during capture");
+        for (size_t i = 0; i < count; ++i) {
+            auto& row = *new (rows + i) RoomRow{info.rooms[i], {}, false};
+            const RoomInfo& room = row.room;
+            row.hasCenter = Pathing::NearestPassable(grid, { room.x + room.width / 2, room.y + room.height / 2 },
+                std::max(room.width, room.height) / 2, row.center);
+        }
+    }
+    lua_createtable(L, (int)count, 0);
+    for (size_t i = 0; i < count; ++i) {
+        const RoomRow& row = rows[i];
+        const RoomInfo& room = row.room;
         lua_createtable(L, 0, 6);
         Script::SetField(L, "x", room.x);
         Script::SetField(L, "y", room.y);
         Script::SetField(L, "width", room.width);
         Script::SetField(L, "height", room.height);
-        Pathing::Point center;
-        if (Pathing::NearestPassable(grid, { room.x + room.width / 2, room.y + room.height / 2 }, std::max(room.width, room.height) / 2, center)) {
-            Script::SetField(L, "center_x", center.x);
-            Script::SetField(L, "center_y", center.y);
+        if (row.hasCenter) {
+            Script::SetField(L, "center_x", row.center.x);
+            Script::SetField(L, "center_y", row.center.y);
         }
-        lua_rawseti(L, -2, ++index);
+        lua_rawseti(L, -2, (int)i + 1);
     }
     return 1;
 }
@@ -823,11 +763,29 @@ int MapPresets(lua_State* L) {
 
 // map.exits([levelId]) -> { {level=, kind='warp'|'border', x=, y=}, ... }
 int MapExits(lua_State* L) {
-    Unit* player = RequirePlayer();
-    const LevelInfo& info = LoadLevel(player, OptLevel(L, 1, player));
-    lua_createtable(L, (int)info.exits.size(), 0);
-    int index = 0;
-    for (const ExitInfo& exit : info.exits) {
+    int id;
+    size_t count;
+    {
+        // Leave collision refresh to bindings that read collision.
+        Unit* player = RequirePlayer(false);
+        id = OptLevel(L,1,player);
+        count = ExitsFor(player,id).size();
+    }
+    if (count > INT_MAX || count > SIZE_MAX / sizeof(ExitInfo)) throw Script::Error("exit list is too large");
+    if (count == 0) {
+        lua_newtable(L);
+        return 1;
+    }
+    auto* rows = static_cast<ExitInfo*>(lua_newuserdata(L,count * sizeof(ExitInfo)));
+    {
+        // Scratch allocation may run a finalizer that invalidates or reloads the map.
+        const auto& exits = ExitsFor(RequirePlayer(false),id);
+        if (exits.size() != count) throw Script::Error("level exits changed during capture");
+        std::uninitialized_copy(exits.begin(),exits.end(),rows);
+    }
+    lua_createtable(L,(int)count,0);
+    for (size_t index = 0; index < count; ++index) {
+        const ExitInfo& exit = rows[index];
         lua_createtable(L, 0, 4);
         Script::SetField(L, "level", exit.level);
         Script::SetField(L, "kind", exit.warp ? "warp" : "border");
@@ -835,7 +793,7 @@ int MapExits(lua_State* L) {
             Script::SetField(L, "x", exit.x);
             Script::SetField(L, "y", exit.y);
         }
-        lua_rawseti(L, -2, ++index);
+        lua_rawseti(L,-2,int(index + 1));
     }
     return 1;
 }
@@ -893,26 +851,132 @@ int MapCurrentRoom(lua_State* L) {
     return 1;
 }
 
-// Exploration coverage per level: cells the player has had in sight. Kept apart
-// from the layout cache so map.invalidate() (doors opened) does not forget it.
-struct Coverage {
-    void* act = nullptr;
-    std::map<int, std::vector<uint8_t>> seen; // level id -> cells of LevelInfo::raw
-} coverage;
+// map.room_state(x, y) -> how the client holds the room of the player's level
+// that contains that subtile, or nil: who refers to it (`refs`, `status`: see
+// Room2), whether its data is live, whether it is the player's room or next to
+// it, and the units the client has in it, by type. For telling why something
+// the map lists is not among the client's units.
+int MapRoomState(lua_State* L) {
+    Unit* player = RequirePlayer();
+    const int x = (int)std::floor(Script::ArgNumber(L, 1)), y = (int)std::floor(Script::ArgNumber(L, 2));
+    Level* level = PlayerLevel(player);
+    if (!level) return 0;
+    Room2* found = nullptr;
+    int guard = 0;
+    for (Room2* room = level->firstRoom; room && guard < 8192; room = room->next, ++guard) {
+        if (x >= room->tileX * 5 && x < (room->tileX + room->tileWidth) * 5
+            && y >= room->tileY * 5 && y < (room->tileY + room->tileHeight) * 5) {
+            found = room;
+            break;
+        }
+    }
+    if (!found) return 0;
+    lua_newtable(L);
+    Script::SetField(L, "x", found->tileX * 5);
+    Script::SetField(L, "y", found->tileY * 5);
+    Script::SetField(L, "width", found->tileWidth * 5);
+    Script::SetField(L, "height", found->tileHeight * 5);
+    Script::SetField(L, "tile_x", found->tileX);
+    Script::SetField(L, "tile_y", found->tileY);
+    Script::SetField(L, "level", level->id);
+    Script::SetField(L, "status", (int)found->status);
+    Script::SetField(L, "flags", (double)found->flags);
+    Script::SetField(L, "live", found->room1 != nullptr);
+    lua_createtable(L, 4, 0);
+    for (int i = 0; i < 4; ++i) {
+        lua_pushinteger(L, found->refs[i]);
+        lua_rawseti(L, -2, i + 1);
+    }
+    lua_setfield(L, -2, "refs");
+    Room1* own = UnitRoom(player);
+    bool beside = own && own == found->room1;
+    for (int i = 0; own && !beside && own->nearRooms && i < own->nearCount; ++i) beside = own->nearRooms[i] == found->room1;
+    Script::SetField(L, "near", beside && found->room1 != nullptr);
+    int counts[UnitTypeCount] = {};
+    guard = 0;
+    for (Unit* unit = found->room1 ? found->room1->firstUnit : nullptr; unit && guard < 4096; unit = unit->roomNext, ++guard) {
+        if (unit->type < UnitTypeCount) ++counts[unit->type];
+    }
+    static const char* types[UnitTypeCount] = { "player", "monster", "object", "missile", "item", "warp" };
+    lua_createtable(L, 0, UnitTypeCount);
+    for (uint32_t type = 0; type < UnitTypeCount; ++type) Script::SetField(L, types[type], counts[type]);
+    lua_setfield(L, -2, "units");
+    return 1;
+}
 
-std::vector<uint8_t>& SeenFor(Unit* player, const LevelInfo& info) {
-    if (coverage.act != PlayerAct(player)) coverage = Coverage{ PlayerAct(player), {} };
-    std::vector<uint8_t>& seen = coverage.seen[info.id];
-    if (seen.size() != info.raw.blocked.size()) seen.assign(info.raw.blocked.size(), 0);
-    return seen;
+// map.rooms_shown([levelId]) -> how many rooms of that level the server has shown the client in this game.
+int MapRoomsShown(lua_State* L) {
+    Unit* player = RequirePlayer();
+    const int id = OptLevel(L, 1, player);
+    int count = 0;
+    for (uint64_t key : ShownRooms) if (int(key >> 32) == id) ++count;
+    lua_pushinteger(L, count);
+    return 1;
+}
+
+// map.fresh_room() -> the nearest room of the player's level, other than her
+// own, that has a neighbour the server has not shown the client in this game:
+// stepping into it makes the server make that neighbour. { x=, y=, width=,
+// height= } of the room, center_x= and center_y= a walkable subtile in it,
+// neighbour_x= and neighbour_y= the corner of the room not yet shown. Nil
+// when there is none. (What it is for: lib/roomsetup.)
+int MapFreshRoom(lua_State* L) {
+    Unit* player = RequirePlayer();
+    Level* level = PlayerLevel(player);
+    if (!level) return 0;
+    const int id = level->id;
+    LoadLevel(player, id); // every room of the level has been set up once, so each knows its neighbours
+    const Pathing::Grid& grid = GridFor(player, { id });
+    double playerX, playerY;
+    Position(player, playerX, playerY);
+    Room1* own = UnitRoom(player);
+    Room2* best = nullptr;
+    Room2* bestUnseen = nullptr;
+    Pathing::Point bestPoint = {};
+    double bestDistance = 0;
+    int guard = 0;
+    for (Room2* room = level->firstRoom; room && guard < 8192; room = room->next, ++guard) {
+        if (own && room->room1 == own) continue;
+        Room2* unseen = nullptr;
+        for (int i = 0; room->nearRooms && i < room->nearCount && !unseen; ++i) {
+            Room2* other = room->nearRooms[i];
+            if (!other || other == room || !other->level || other->level->id != id) continue;
+            if (!ShownRooms.count(RoomKey(id, other->tileX, other->tileY))) unseen = other;
+        }
+        if (!unseen) continue;
+        const int width = room->tileWidth * 5, height = room->tileHeight * 5;
+        Pathing::Point point;
+        if (!Pathing::NearestPassable(grid, { room->tileX * 5 + width / 2, room->tileY * 5 + height / 2 }, std::max(width, height) / 2, point)) continue;
+        const double distance = std::hypot(point.x - playerX, point.y - playerY);
+        if (!best || distance < bestDistance) {
+            best = room;
+            bestUnseen = unseen;
+            bestPoint = point;
+            bestDistance = distance;
+        }
+    }
+    if (!best) return 0;
+    lua_createtable(L, 0, 8);
+    Script::SetField(L, "x", best->tileX * 5);
+    Script::SetField(L, "y", best->tileY * 5);
+    Script::SetField(L, "width", best->tileWidth * 5);
+    Script::SetField(L, "height", best->tileHeight * 5);
+    Script::SetField(L, "center_x", bestPoint.x);
+    Script::SetField(L, "center_y", bestPoint.y);
+    Script::SetField(L, "neighbour_x", bestUnseen->tileX * 5);
+    Script::SetField(L, "neighbour_y", bestUnseen->tileY * 5);
+    return 1;
+}
+
+ExploreLevelCoverage& SeenFor(const LevelInfo& info) {
+    return coverage.For(info.id,info.raw.blocked.size());
 }
 
 // map.explore_reset([levelId]): forget what has been seen in a level.
 int MapExploreReset(lua_State* L) {
     Unit* player = RequirePlayer();
     const LevelInfo& info = LoadLevel(player, OptLevel(L, 1, player));
-    std::vector<uint8_t>& seen = SeenFor(player, info);
-    std::fill(seen.begin(), seen.end(), uint8_t(0));
+    coverage.Reset(SeenFor(info));
     return 0;
 }
 
@@ -924,16 +988,22 @@ int MapExploreMark(lua_State* L) {
     const int radius = Script::ArgInt(L, 3);
     if (radius < 1 || radius > 40) throw Script::Error("radius must be 1..40");
     const LevelInfo& info = LoadLevel(player, UnitLevelId(player));
-    std::vector<uint8_t>& seen = SeenFor(player, info);
+    auto& level = SeenFor(info);
+    auto& seen = level.seen;
+    bool changed = false;
     for (int y = from.y - radius; y <= from.y + radius; ++y) {
         for (int x = from.x - radius; x <= from.x + radius; ++x) {
             if (!info.raw.Contains(x, y) || (x - from.x) * (x - from.x) + (y - from.y) * (y - from.y) > radius * radius) continue;
             const size_t index = info.raw.Index(x, y);
             if (seen[index]) continue;
             // Walls stop sight; a blocked cell itself counts as seen when visible.
-            if (Pathing::LineClear(info.raw, from, { x, y }) || info.raw.blocked[index]) seen[index] = 1;
+            if (Pathing::LineClear(info.raw, from, { x, y }) || info.raw.blocked[index]) {
+                seen[index] = 1;
+                changed = true;
+            }
         }
     }
+    if (changed) coverage.Changed(level);
     return 0;
 }
 
@@ -945,7 +1015,8 @@ int MapExploreMark(lua_State* L) {
 int MapExploreMarkRooms(lua_State* L) {
     Unit* player = RequirePlayer();
     const LevelInfo& info = LoadLevel(player, UnitLevelId(player));
-    std::vector<uint8_t>& seen = SeenFor(player, info);
+    auto& level = SeenFor(info);
+    auto& seen = level.seen;
     int marked = 0;
     auto mark = [&](const Room1* room) {
         if (!room || room->width <= 0 || room->height <= 0 || room->width > 400 || room->height > 400) return;
@@ -961,6 +1032,7 @@ int MapExploreMarkRooms(lua_State* L) {
         mark(here);
         for (int i = 0; i < here->nearCount && here->nearRooms; ++i) mark(here->nearRooms[i]);
     }
+    if (marked) coverage.Changed(level);
     lua_pushinteger(L, marked);
     return 1;
 }
@@ -975,7 +1047,7 @@ int MapExploreNext(lua_State* L) {
     const int minimum = Script::OptInt(L, 1, 6);
     const int id = UnitLevelId(player);
     const LevelInfo& info = LoadLevel(player, id);
-    const std::vector<uint8_t>& seen = SeenFor(player, info);
+    const auto& seen = SeenFor(info).seen;
     const Pathing::Grid& grid = GridFor(player, { id }, true);
     int total = 0, unseen = 0;
     for (size_t i = 0; i < info.raw.blocked.size(); ++i) {
@@ -1013,70 +1085,50 @@ int MapExploreNext(lua_State* L) {
 //                    exclude={{x,y},...}, heading_x=0, heading_y=0}
 // Always returns coverage and found; one flood chooses a monster or unseen patch.
 int MapExploreChoose(lua_State* L) {
-    Unit* player = RequirePlayer();
-    if (lua_type(L, 1) != LUA_TTABLE) throw Script::Error("bad argument #1 (table expected)");
-    auto number = [&](int table, const char* key, double fallback, double low, double high, bool integer = false) {
-        Script::RawField(L, table, key);
-        const double value = lua_isnil(L, -1) ? fallback : Script::ArgNumber(L, -1);
-        lua_pop(L, 1);
-        if (!std::isfinite(value) || value < low || value > high || (integer && value != std::floor(value)))
-            throw Script::Error(std::string(key) + " is outside the supported range");
-        return value;
-    };
-    Pathing::ExploreOptions options;
-    options.minimum = (int)number(1, "minimum", 24, 1, 1600, true);
-    options.cell = (int)number(1, "cell", 12, 4, 40, true);
-    options.headingX = number(1, "heading_x", 0, -65535, 65535);
-    options.headingY = number(1, "heading_y", 0, -65535, 65535);
-    auto readPoints = [&](const char* key, int limit, bool targets) {
-        Script::RawField(L, 1, key);
-        if (!lua_isnil(L, -1)) {
-            if (lua_type(L, -1) != LUA_TTABLE) throw Script::Error(std::string(key) + " must be a table");
-            const size_t count = lua_objlen(L, -1);
-            if (count > size_t(limit)) throw Script::Error(std::string(key) + " has too many entries");
-            for (size_t i = 1; i <= count; ++i) {
-                lua_rawgeti(L, -1, (int)i);
-                if (lua_type(L, -1) != LUA_TTABLE) throw Script::Error("exploration point must be a table");
-                const Pathing::Point point = {
-                    (int)std::floor(number(-1, "x", NAN, -65535, 65535)),
-                    (int)std::floor(number(-1, "y", NAN, -65535, 65535)) };
-                if (targets) options.targets.push_back({ (uint32_t)number(-1, "id", NAN, 0, UINT32_MAX, true), point });
-                else options.exclude.push_back(point);
-                lua_pop(L, 1);
-            }
-        }
-        lua_pop(L, 1);
-    };
-    readPoints("targets", 512, true);
-    readPoints("exclude", 64, false);
-    LARGE_INTEGER before, after, frequency;
-    QueryPerformanceCounter(&before);
-    const int id = UnitLevelId(player);
-    const LevelInfo& info = LoadLevel(player, id);
-    const std::vector<uint8_t>& seen = SeenFor(player, info);
-    const Pathing::Grid& grid = GridFor(player, { id }, true);
-    // GridFor with one level preserves its raw grid bounds and indexing.
-    Pathing::Point start;
+    if (!lua_checkstack(L,12)) throw Script::Error("exploration choice: insufficient Lua stack");
+    const auto input = ReadExploreInput(L);
     Pathing::ExploreChoice choice;
-    if (Pathing::NearestPassable(grid, PlayerCell(player), 4, start))
-        choice = Pathing::ChooseExploration(grid, start, (uint16_t)id, seen, options);
-    QueryPerformanceCounter(&after);
-    QueryPerformanceFrequency(&frequency);
-    lua_createtable(L, 0, 10);
-    Script::SetField(L, "found", choice.found);
-    Script::SetField(L, "unseen", choice.unseen);
-    Script::SetField(L, "total", choice.total);
-    Script::SetField(L, "gain", choice.gain);
-    Script::SetField(L, "steps", choice.steps);
-    Script::SetField(L, "elapsed_ms", double(after.QuadPart - before.QuadPart) * 1000.0 / double(frequency.QuadPart));
-    if (choice.found) {
-        Script::SetField(L, "kind", choice.monster ? "monster" : "patch");
-        if (choice.monster) Script::SetField(L, "id", double(choice.id));
-        Script::SetField(L, "x", choice.point.x);
-        Script::SetField(L, "y", choice.point.y);
+    double elapsedMs;
+    {
+        Unit* player = RequirePlayer();
+        const auto options = MakeExploreOptions(input);
+        const auto began = std::chrono::steady_clock::now();
+        const int id = UnitLevelId(player);
+        const auto grid = GridSnapshotFor(player,{id},true);
+        const auto& seen = SeenFor(LoadLevel(player,id)).seen;
+        // An exact single-level union retains the raw grid's indexing.
+        Pathing::Point start;
+        if (Pathing::NearestPassable(*grid->grid,PlayerCell(player),4,start))
+            choice = Pathing::ChooseExploration(*grid->grid,start,uint16_t(id),seen,options);
+        elapsedMs = Measured(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count());
     }
-    return 1;
+    return PushExploreChoice(L,choice,elapsedMs);
 }
+
+struct NativeExploreSource {
+    static const char* Capture(ExploreCapture& capture) {
+        const uint64_t gameId = Scripting::CurrentGameId();
+        if (!gameId || LeavingGame()) return "not_in_game";
+        Unit* player = Player();
+        if (!MapPlayerActor(player) || !UnitLevelId(player)) return "identity_unavailable";
+        RefreshNear(player);
+        const int id = UnitLevelId(player);
+        capture.grid = GridSnapshotFor(player,{id},true);
+        const auto& level = SeenFor(LoadLevel(player,id));
+        capture.context = {{gameId,mapRevision,player->guid,id,PlayerCell(player)},level.revision,*ClientFrame};
+        capture.seen = level.seen;
+        return nullptr;
+    }
+
+    static ExploreContext Current(const LevelPathAnchor& saved) {
+        Unit* player = NativeSafeSpotSource::CurrentActor({saved.gameId,saved.revision,saved.playerId,0,saved.area});
+        if (!player) return {};
+        RefreshNear(player);
+        return {{saved.gameId,mapRevision,player->guid,saved.area,PlayerCell(player)},coverage.Revision(saved.area),*ClientFrame};
+    }
+};
+
+using NativeExploreJobs = ExploreJobs<NativeExploreSource>;
 
 // map.explore_plan([cell]) -> { {x, y}, ... }, milliseconds: a sweep of the
 // player's level from where the player stands (Pathing::PlanCoverage with
@@ -1101,7 +1153,7 @@ int MapExplorePlan(lua_State* L) {
         Script::SetField(L, "y", tour[i].y);
         lua_rawseti(L, -2, (int)i + 1);
     }
-    lua_pushnumber(L, double(after.QuadPart - before.QuadPart) * 1000.0 / double(frequency.QuadPart));
+    lua_pushnumber(L, Measured(double(after.QuadPart - before.QuadPart) * 1000.0 / double(frequency.QuadPart)));
     return 2;
 }
 
@@ -1110,15 +1162,757 @@ int MapExploreSeen(lua_State* L) {
     Unit* player = RequirePlayer();
     const int x = (int)std::floor(Script::ArgNumber(L, 1)), y = (int)std::floor(Script::ArgNumber(L, 2));
     const LevelInfo& info = LoadLevel(player, UnitLevelId(player));
-    const std::vector<uint8_t>& seen = SeenFor(player, info);
+    const auto& seen = SeenFor(info).seen;
     lua_pushboolean(L, info.raw.Contains(x, y) && seen[info.raw.Index(x, y)] != 0);
     return 1;
 }
 
 int MapInvalidate(lua_State* L) {
-    cache = Cache();
-    (void)L;
+    const bool full = lua_isnoneornil(L,1);
+    InvalidateMapCache(L,cache,mapRevision);
+    if (full) coverage.Invalidate();
     return 0;
+}
+
+const char* ArrivalMetatable = "charon.map.arrival_field";
+
+struct ArrivalSnapshot : ArrivalSearches {
+    std::vector<ArrivalSourceDetails> sourceDetails;
+    uint64_t gameId = 0, revision = 0;
+    bool assumedPace = false;
+    uint32_t frame = 0, playerId = 0;
+    int level = 0;
+    LARGE_INTEGER frequency = {};
+    double constructionMs = 0, captureMs = 0, lastStepMs = 0, totalStepMs = 0;
+};
+
+struct ArrivalHandle {
+    uintptr_t identity;
+    ArrivalSnapshot* snapshot;
+};
+
+struct ArrivalRejection {
+    int sourceIndex = 0;
+    Pathing::ArrivalSource source;
+    ArrivalSourceDetails details;
+    Pathing::Point center, origin;
+    uint32_t frame = 0, playerId = 0;
+    int level = 0, width = 0, height = 0;
+    bool inside = false, cachedKnown = false, cachedBlocked = false, ownCenter = false;
+    uint16_t liveBits = 0, staticBits = 0;
+};
+
+double ArrivalElapsed(LARGE_INTEGER before, LARGE_INTEGER frequency) {
+    LARGE_INTEGER after;
+    QueryPerformanceCounter(&after);
+    return Measured(double(after.QuadPart-before.QuadPart)*1000.0/double(frequency.QuadPart));
+}
+
+ArrivalHandle& RequireArrivalHandle(lua_State* L) {
+    if (lua_type(L,1) != LUA_TUSERDATA || lua_objlen(L,1) != sizeof(ArrivalHandle) || !lua_getmetatable(L,1))
+        throw Script::Error("expected arrival field");
+    luaL_getmetatable(L,ArrivalMetatable);
+    const bool matches = lua_rawequal(L,-1,-2) != 0;
+    lua_pop(L,2);
+    void* memory = lua_touserdata(L,1);
+    uintptr_t identity = 0;
+    std::memcpy(&identity,memory,sizeof(identity));
+    if (!matches || identity != reinterpret_cast<uintptr_t>(memory)) throw Script::Error("invalid arrival field");
+    return *static_cast<ArrivalHandle*>(memory);
+}
+
+ArrivalSnapshot& RequireArrival(lua_State* L) {
+    auto* snapshot = RequireArrivalHandle(L).snapshot;
+    if (!snapshot) throw Script::Error("arrival field is closed");
+    return *snapshot;
+}
+
+struct NativeArrivalRetreatSource {
+    static ArrivalRetreatView Field(lua_State* L) {
+        const auto& field = RequireArrival(L);
+        if (field.failed) throw Script::Error("arrival field search failed");
+        if (!field.Complete()) throw Script::Error("arrival field is not complete");
+        return {field.capture.collision,field.capture.occupied,field.Deadlines(),
+            {{field.gameId,field.revision,field.playerId,field.frame,field.level},field.center},
+            field.playerSpeed,ArrivalScope(field.contactRequested,field.assumedPace)};
+    }
+
+    static SafeSpotContext Current(const SafeSpotContext& saved) { return NativeSafeSpotSource::Current(saved); }
+};
+using NativeRetreatJobs = ArrivalRetreatJobs<NativeArrivalRetreatSource>;
+
+int ArrivalClose(lua_State* L) {
+    auto& handle = RequireArrivalHandle(L);
+    LARGE_INTEGER before, frequency;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&before);
+    auto* snapshot = handle.snapshot;
+    handle.snapshot = nullptr;
+    delete snapshot;
+    lua_pushnumber(L,ArrivalElapsed(before,frequency));
+    return 1;
+}
+
+const char* LevelPathMetatable = "charon.map.level_path";
+
+struct LevelPathJob {
+    std::vector<int> levels;
+    RouteGoal target;
+    std::vector<Pathing::Zone> avoid;
+    std::shared_ptr<const GridSnapshot> exact;
+    std::optional<LevelRoute> route;
+    LevelPathAnchor anchor;
+    uint32_t captureFrame;
+    int spacing, avoidCount;
+    bool reuseGoal, reverseSelected = false, goalReused = false;
+    bool stale = false, failed = false;
+    const char* staleWhy = nullptr; // the anchor component that changed first
+    std::string owner;
+
+    LevelPathJob(std::vector<int> levels, LevelPathAnchor anchor, uint32_t frame, RouteGoal target,
+        const LevelPathOptions& options)
+        : levels(std::move(levels)), target(target), avoid(options.zones.begin(),options.zones.begin()+options.count),
+          anchor(anchor), captureFrame(frame), spacing(options.spacing), avoidCount(options.avoidCount),
+          reuseGoal(options.reuseGoal), owner(options.owner.data()) {
+        auto padded = reuseGoal ? cache.PinnedGoalGrid(anchor,this->levels,target.hint) : nullptr;
+        if (!padded) padded = cache.BeginGridMerge(this->levels,false,anchor.revision);
+        if (padded) StartRoute(padded);
+    }
+
+    LevelRouteStatus State() const { return route ? route->State() : LevelRouteStatus::Running; }
+
+    void StartRoute(const std::shared_ptr<const GridSnapshot>& padded) {
+        auto reverse = reuseGoal && !target.level && avoid.empty()
+            ? cache.BorrowGoalSearch(anchor,padded,target.hint,goalReused) : nullptr;
+        reverseSelected = bool(reverse);
+        route.emplace(padded->grid,anchor.start,target,std::move(avoid),RouteExpansions,DetourExpansions,std::move(reverse));
+    }
+
+    std::shared_ptr<const GridSnapshot> MergeGrid(bool raw, size_t budget, WorkDeadline::Token deadline, int& spent) {
+        if (anchor.revision != mapRevision) throw Script::Error("map collision changed during merge");
+        return cache.AdvanceGridMerge(levels,raw,anchor.revision,[&](auto& merge, const auto& grids) {
+            spent = int(AdvanceLevelPathMerge(merge,grids,budget,deadline));
+        });
+    }
+
+    void Advance(Unit* player, size_t budget, WorkDeadline::Token deadline, int& spent, const char*& phase) {
+        if (!route) {
+            phase = "merge_padded";
+            if (auto padded = MergeGrid(false,budget,deadline,spent)) StartRoute(padded);
+        } else if (route->NextPhase() == LevelRoutePhase::PrepareExact) {
+            if (!exact) exact = cache.CachedGrid(levels,true,mapRevision);
+            if (!exact) {
+                phase = "merge_exact";
+                exact = MergeGrid(true,budget,deadline,spent);
+            } else {
+                phase = LevelPathPhase(LevelRoutePhase::PrepareExact);
+                int collision = 0;
+                PrepareRouteExact(player,*exact,anchor.start,*route,collision);
+                exact.reset();
+            }
+        } else {
+            phase = LevelPathPhase(route->NextPhase());
+            spent = int(route->AdvanceWithin(budget,deadline));
+        }
+    }
+};
+
+struct LevelPathHandle {
+    uintptr_t identity;
+    LevelPathJob* job;
+};
+
+LevelPathJob* activeLevelPath = nullptr;
+LevelPathFrameGate levelPathFrame;
+
+LevelPathHandle& RequireLevelPathHandle(lua_State* L) {
+    if (lua_type(L,1) != LUA_TUSERDATA || lua_objlen(L,1) != sizeof(LevelPathHandle) || !lua_getmetatable(L,1))
+        throw Script::Error("expected level path job");
+    luaL_getmetatable(L,LevelPathMetatable);
+    const bool matches = lua_rawequal(L,-1,-2) != 0;
+    lua_pop(L,2);
+    void* memory = lua_touserdata(L,1);
+    uintptr_t identity = 0;
+    std::memcpy(&identity,memory,sizeof(identity));
+    if (!matches || identity != reinterpret_cast<uintptr_t>(memory)) throw Script::Error("invalid level path job");
+    return *static_cast<LevelPathHandle*>(memory);
+}
+
+const char* LevelPathProblem(LevelPathJob* job, Unit** current = nullptr) {
+    if (!job) return "closed";
+    if (job->stale) return "stale";
+    if (job->failed) return "failed";
+    const uint64_t gameId = Scripting::CurrentGameId();
+    Unit* player = gameId == job->anchor.gameId && !LeavingGame() ? Player() : nullptr;
+    if (MapPlayerActor(player)) {
+        const int area = UnitLevelId(player);
+        if (area == job->anchor.area && player->guid == job->anchor.playerId) {
+            RefreshNear(player);
+            const LevelPathAnchor now = {gameId,mapRevision,player->guid,area,PlayerCell(player)};
+            if (CheckLevelPathAnchor(job->anchor,now,job->stale)) {
+                if (current) *current = player;
+                return nullptr;
+            }
+            if (!job->staleWhy) job->staleWhy = now.revision != job->anchor.revision ? "collision" : "moved";
+        }
+    }
+    if (!job->staleWhy) job->staleWhy = "player";
+    job->stale = true;
+    return "stale";
+}
+
+int PushLevelPathUnavailable(lua_State* L, const char* status) {
+    lua_pushnil(L);
+    lua_pushstring(L,status);
+    return 2;
+}
+
+int BeginPathJob(lua_State* L, RouteGoal target, const LevelPathOptions& options) {
+    if (activeLevelPath) return PushLevelPathUnavailable(L,"busy");
+    auto* handle = new (lua_newuserdata(L,sizeof(LevelPathHandle))) LevelPathHandle{};
+    handle->identity = reinterpret_cast<uintptr_t>(handle);
+    luaL_getmetatable(L,LevelPathMetatable);
+    lua_setmetatable(L,-2);
+    // Scratch allocation may have run a finalizer that opened another job.
+    if (activeLevelPath) return PushLevelPathUnavailable(L,"busy");
+    LARGE_INTEGER before, frequency;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&before);
+    int64_t loadTicks = 0;
+    {
+        const uint64_t gameId = Scripting::CurrentGameId();
+        if (!gameId || LeavingGame()) throw Script::Error("not in game");
+        Unit* player = RequirePlayer();
+        if (!MapPlayerActor(player)) throw Script::Error("level path player identity unavailable");
+        const int here = UnitLevelId(player);
+        std::vector<int> levels;
+        if (options.levelCount) levels.assign(options.levels,options.levels+options.levelCount);
+        levels = CaptureRouteLevels(player,here,target,std::move(levels),&loadTicks);
+        const LevelPathAnchor anchor = {gameId,mapRevision,player->guid,here,PlayerCell(player)};
+        handle->job = new LevelPathJob(std::move(levels),anchor,*ClientFrame,target,options);
+        activeLevelPath = handle->job;
+    }
+    lua_pushnumber(L,ArrivalElapsed(before,frequency));
+    lua_pushnumber(L,Measured(1000.0 * loadTicks / frequency.QuadPart));
+    return 3;
+}
+
+int MapBeginPath(lua_State* L) {
+    const auto target = ReadPathPoint(L);
+    const auto options = ReadLevelPathOptions(L,DefaultStep,RouteOptionsKind::AsyncPoint);
+    return BeginPathJob(L,{target,std::nullopt},options);
+}
+
+// map.route_job_holder() -> nil, or { owner, frame, game, state } of the one route job open
+// (begin_path and begin_level_path share the slot and answer 'busy' while it is held).
+int MapRouteJobHolder(lua_State* L) {
+    const LevelPathJob* job = activeLevelPath;
+    if (!job) return 0;
+    const char* state = job->stale ? "stale" : job->failed ? "failed"
+        : job->State() == LevelRouteStatus::Running ? "running" : "finished";
+    lua_createtable(L, 0, 4);
+    Script::SetField(L, "owner", job->owner);
+    Script::SetField(L, "frame", double(job->captureFrame));
+    Script::SetField(L, "game", double(job->anchor.gameId));
+    Script::SetField(L, "state", state);
+    return 1;
+}
+
+int MapBeginLevelPath(lua_State* L) {
+    const int target = Script::ArgInt(L,1);
+    const auto options = ReadLevelPathOptions(L,DefaultStep);
+    return BeginPathJob(L,{{},target},options);
+}
+
+int LevelPathStep(lua_State* L) {
+    const auto began = std::chrono::steady_clock::now();
+    const size_t budget = ReadLevelPathWork(L);
+    const WorkDeadline::WallBudget<> allowance{began,ReadLevelPathMaxMs(L)};
+    const auto deadline = allowance.Native();
+    const char* status;
+    const char* phase = nullptr;
+    int spent = 0;
+    {
+        auto* job = RequireLevelPathHandle(L).job;
+        Unit* player = nullptr;
+        status = LevelPathProblem(job,&player);
+        if (!status) {
+            if (job->State() == LevelRouteStatus::Running &&
+                levelPathFrame.Take(job->anchor.gameId,*ClientFrame,budget,deadline)) {
+                try {
+                    job->Advance(player,budget,deadline,spent,phase);
+                } catch (...) {
+                    if (job->route && job->route->NextPhase() == LevelRoutePhase::Reverse) cache.DropGoalSearch();
+                    job->failed = true;
+                    throw;
+                }
+            }
+            status = LevelPathStatus(job->State());
+        }
+    }
+    const char* staleWhy = nullptr;
+    if (auto* job = RequireLevelPathHandle(L).job) staleWhy = job->staleWhy;
+    const double elapsed = Measured(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count());
+    lua_pushstring(L,status);
+    lua_pushinteger(L,spent);
+    lua_pushnumber(L,elapsed);
+    if (phase) lua_pushstring(L,phase);
+    else lua_pushnil(L);
+    if (staleWhy) lua_pushstring(L,staleWhy);
+    else lua_pushnil(L);
+    return 5;
+}
+
+const char* LevelPathResultProblem(LevelPathJob* job) {
+    if (const char* problem = LevelPathProblem(job)) return problem;
+    const auto status = job->State();
+    return status == LevelRouteStatus::Found ? nullptr : LevelPathStatus(status);
+}
+
+int LevelPathResult(lua_State* L) {
+    if (!lua_checkstack(L,12)) throw Script::Error("level path result: insufficient Lua stack");
+    size_t capacity = 0;
+    const char* problem;
+    {
+        auto* job = RequireLevelPathHandle(L).job;
+        problem = LevelPathResultProblem(job);
+        if (!problem) capacity = job->route->Cells().size();
+    }
+    if (problem) return PushLevelPathUnavailable(L,problem);
+    LARGE_INTEGER before, frequency;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&before);
+    // Simplification cannot add waypoints. The raw length bounds this scratch,
+    // and no C++ owner or reference to the job crosses the allocation.
+    auto* points = static_cast<Pathing::Point*>(lua_newuserdata(L,capacity * sizeof(Pathing::Point)));
+    RouteValues values;
+    bool detour = false;
+    {
+        auto* job = RequireLevelPathHandle(L).job;
+        problem = LevelPathResultProblem(job);
+        if (!problem) {
+            const auto& route = *job->route;
+            values = FreezeLevelRoute(route.ResultGrid(),route.Cells(),job->spacing,points,capacity,route.SqueezeMargin());
+            detour = route.Detour();
+        }
+    }
+    if (problem) return PushLevelPathUnavailable(L,problem);
+    const double prepareMs = ArrivalElapsed(before,frequency);
+    QueryPerformanceCounter(&before);
+    PushRoute(L,values,points);
+    const double serializeMs = ArrivalElapsed(before,frequency);
+    // Allocating the result table can itself run a finalizer that resets the
+    // map or closes this job. Check again before handing Lua the route.
+    problem = LevelPathResultProblem(RequireLevelPathHandle(L).job);
+    if (problem) {
+        lua_pop(L,1);
+        return PushLevelPathUnavailable(L,problem);
+    }
+    lua_pushnumber(L,prepareMs);
+    lua_pushnumber(L,serializeMs);
+    lua_pushboolean(L,detour);
+    return 4;
+}
+
+int LevelPathObservation(lua_State* L) {
+    return ObserveLevelPath(L,[](lua_State* state) -> std::optional<LevelPathObservationView> {
+        const auto* job = RequireLevelPathHandle(state).job;
+        if (!job) return std::nullopt;
+        return LevelPathObservationView{job->anchor,job->target,job->captureFrame,job->avoidCount,job->levels,
+            job->route ? &job->route->PaddedGrid() : nullptr,job->reverseSelected,job->goalReused};
+    });
+}
+
+int LevelPathClose(lua_State* L) {
+    auto& handle = RequireLevelPathHandle(L);
+    if (handle.job) {
+        auto* job = handle.job;
+        handle.job = nullptr;
+        activeLevelPath = nullptr;
+        delete job;
+    }
+    return 0;
+}
+
+double ArrivalNumber(lua_State* L, int table, const char* key, bool integer = false) {
+    Script::RawField(L,table,key);
+    const double value = integer ? double(Script::ArgInt(L,-1)) : Script::ArgNumber(L,-1);
+    lua_pop(L,1);
+    if (!std::isfinite(value)) throw Script::Error(std::string(key)+" must be finite");
+    return value;
+}
+
+bool ReadActorFootprint(Unit* unit, ActorFootprint& footprint) {
+    if (!unit || (unit->type != UnitType::Player && unit->type != UnitType::Monster) || !unit->path) return false;
+    if (AdmitActorFootprint(unit->type,unit->mode) != ActorFootprintAdmission::Current) return false;
+    const auto* path = static_cast<const DynamicPath*>(unit->path);
+    if (path->owner != unit || path->collisionFlag > UINT16_MAX || (path->collisionFlag & StaticMask)) return false;
+    footprint = {int(path->x >> 16),int(path->y >> 16),path->collisionPattern,uint16_t(path->collisionFlag)};
+    return SupportedFootprint(footprint);
+}
+
+// Only actors whose footprint can overlap the removed local footprint are
+// needed: all other live occupancy, including reservations, stays untouched.
+bool OverlappingActors(Unit* player, Pathing::Point center, std::vector<ActorFootprint>& actors) {
+    size_t visited = 0;
+    for (uint32_t type : {UnitType::Player,UnitType::Monster}) {
+        for (int bucket = 0; bucket < 128; ++bucket) {
+            for (Unit* unit = SyncedUnits[type][bucket]; unit; unit = unit->hashNext) {
+                if (++visited > 4096) return false; // Reject incomplete enumeration, never truncate.
+                if (unit->type != type) return false;
+                if (unit == player || unit->act != player->act || !unit->path) continue;
+                const auto* path = static_cast<const DynamicPath*>(unit->path);
+                const int64_t dx = int64_t(path->x >> 16)-center.x, dy = int64_t(path->y >> 16)-center.y;
+                if (dx < -2 || dx > 2 || dy < -2 || dy > 2) continue;
+                const auto admission = AdmitActorFootprint(unit->type,unit->mode);
+                if (admission == ActorFootprintAdmission::Corpse) continue;
+                if (admission == ActorFootprintAdmission::Unavailable) return false;
+                ActorFootprint footprint;
+                if (!ReadActorFootprint(unit,footprint)) return false;
+                actors.push_back(footprint);
+            }
+        }
+    }
+    return true;
+}
+
+// No Lua calls here: a finalizer can invalidate layouts or close other fields.
+const char* InitializeArrival(ArrivalSnapshot& snapshot, int radius, double speed, ArrivalRejection& rejection) {
+    Unit* player = Player();
+    if (!player || !UnitLevelId(player)) throw Script::Error("not in game");
+    const int level = UnitLevelId(player);
+    RefreshNear(player);
+    const auto found = cache.levels.find(level);
+    if (found == cache.levels.end()) {
+        return "layout unavailable";
+    }
+    Room1* room = UnitRoom(player);
+    if (!room) throw Script::Error("player room unavailable");
+    snapshot.frame = *ClientFrame;
+    snapshot.gameId = Scripting::CurrentGameId();
+    snapshot.revision = mapRevision;
+    snapshot.level = level;
+    snapshot.playerId = player->guid;
+    snapshot.playerSpeed = speed;
+    if (snapshot.contactRequested) snapshot.playerSizeX = 2; // GetUnitSizeX 0x620528: all player classes.
+    snapshot.center = PlayerCell(player);
+    ActorFootprint own;
+    if (!ReadActorFootprint(player,own)) return "own actor footprint unavailable";
+    if (own.x != snapshot.center.x || own.y != snapshot.center.y) return "own actor position unavailable";
+    std::vector<ActorFootprint> others;
+    if (!OverlappingActors(player,snapshot.center,others)) return "overlapping actor footprints unavailable";
+    LARGE_INTEGER captureStart;
+    QueryPerformanceCounter(&captureStart);
+    snapshot.capture = CaptureArrivalGrid(found->second->raw,snapshot.center,radius,uint16_t(level),own,others,
+        [room](int x,int y) { return CheckCollision(room,x,y,ArrivalLiveMask); });
+    snapshot.captureMs = ArrivalElapsed(captureStart,snapshot.frequency);
+    const auto& grid = snapshot.capture.collision;
+    snapshot.sources.reserve(snapshot.sourceDetails.size());
+    for (size_t sourceIndex = 0; sourceIndex < snapshot.sourceDetails.size(); ++sourceIndex) {
+        auto& details = snapshot.sourceDetails[sourceIndex];
+        const char* sourceReason = nullptr;
+        if (details.fromId) {
+            Unit* unit = FindUnit(UnitType::Monster,details.id);
+            const int sourceArea = unit && unit->type == UnitType::Monster ? UnitLevelId(unit) : 0;
+            sourceReason = CaptureOrdinaryIdentity(unit,player->act,level,sourceArea,details,
+                [unit](int& type,int& classId,int& mode) {
+                    ResolveAnimationTransform(unit,&type,&classId,&mode,__FILE__,__LINE__);
+                });
+            if (!sourceReason) {
+                const uint8_t* row = MonStatsRow(details.classId);
+                if (!row) sourceReason = "monster_class_unavailable";
+                else if (!details.assumedPace) {
+                    details.baseVelocity = reinterpret_cast<const MonStatsMovement*>(row)->velocity;
+                    details.raw96 = GetUnitStatRaw(unit,96,0);
+                    details.current67 = GetUnitStat(unit,67,0);
+                    // GetStepsOfMissileMovement 0x44DB10: MOV EAX,[0x7A04C4]; RET.
+                    details.stepScale = *reinterpret_cast<const int32_t*>(0x7A04C4);
+                    sourceReason = CalculateOrdinaryPace(details);
+                }
+            }
+            if (!sourceReason && snapshot.contactRequested)
+                sourceReason = CaptureOrdinaryGeometry(GetMonStats2Geometry(details.classId),details);
+        }
+        const auto& source = details.source;
+        const bool inside = details.positionAvailable && grid.Contains(source.x,source.y);
+        if (sourceReason || !inside || grid.blocked[grid.Index(source.x,source.y)]) {
+            rejection.sourceIndex = int(sourceIndex)+1;
+            rejection.source = source;
+            rejection.details = details;
+            rejection.center = snapshot.center;
+            rejection.origin = {grid.originX,grid.originY};
+            rejection.frame = snapshot.frame;
+            rejection.playerId = snapshot.playerId;
+            rejection.level = snapshot.level;
+            rejection.width = grid.width;
+            rejection.height = grid.height;
+            rejection.inside = inside;
+            const auto& cached = found->second->raw;
+            rejection.cachedKnown = details.positionAvailable && cached.Contains(source.x,source.y) && cached.LevelAt(source.x,source.y) == level;
+            rejection.cachedBlocked = rejection.cachedKnown && cached.blocked[cached.Index(source.x,source.y)] != 0;
+            rejection.ownCenter = details.positionAvailable && source.x == snapshot.center.x && source.y == snapshot.center.y;
+            if (rejection.inside) rejection.liveBits = snapshot.capture.liveBits[grid.Index(source.x,source.y)];
+            rejection.staticBits = StaticCollision(rejection.liveBits);
+            return sourceReason ? sourceReason : "monster source outside snapshot or statically blocked";
+        }
+        snapshot.sources.push_back(source);
+    }
+    if (snapshot.contactRequested) {
+        snapshot.contactSources.reserve(snapshot.sourceDetails.size());
+        for (const auto& details : snapshot.sourceDetails)
+            snapshot.contactSources.push_back({details.source.x,details.source.y,details.source.speed,details.sizeX,details.resolvedRange});
+    }
+    snapshot.ValidateInputs();
+    return nullptr;
+}
+
+// Only owned POD is read here; table allocation may run map.invalidate finalizers.
+void PushArrivalRejection(lua_State* L, const ArrivalRejection& rejection) {
+    lua_createtable(L,0,24);
+    Script::SetField(L,"source_index",rejection.sourceIndex);
+    Script::SetField(L,"position_available",rejection.details.positionAvailable);
+    if (rejection.details.fromId) {
+        Script::SetField(L,"id",rejection.details.id);
+        Script::SetField(L,"conditional",!rejection.details.assumedPace);
+        if (rejection.details.assumedPace) Script::SetField(L,"assumed_speed",rejection.details.source.speed);
+        if (rejection.details.identityAvailable) {
+            Script::SetField(L,"class_id",rejection.details.classId);
+            Script::SetField(L,"mode",rejection.details.mode);
+        }
+    }
+    if (rejection.details.resolvedRange != -1) {
+        Script::SetField(L,"size_x",rejection.details.sizeX);
+        Script::SetField(L,"resolved_range",rejection.details.resolvedRange);
+    }
+    Script::SetField(L,"x",rejection.source.x);
+    Script::SetField(L,"y",rejection.source.y);
+    Script::SetField(L,"speed",rejection.source.speed);
+    Script::SetField(L,"frame",rejection.frame);
+    Script::SetField(L,"player_id",rejection.playerId);
+    Script::SetField(L,"level",rejection.level);
+    Script::SetField(L,"center_x",rejection.center.x);
+    Script::SetField(L,"center_y",rejection.center.y);
+    Script::SetField(L,"origin_x",rejection.origin.x);
+    Script::SetField(L,"origin_y",rejection.origin.y);
+    Script::SetField(L,"width",rejection.width);
+    Script::SetField(L,"height",rejection.height);
+    Script::SetField(L,"inside_snapshot",rejection.inside);
+    Script::SetField(L,"cached_known",rejection.cachedKnown);
+    Script::SetField(L,"static_cached",rejection.cachedBlocked);
+    Script::SetField(L,"live_queried",rejection.inside && rejection.cachedKnown);
+    Script::SetField(L,"live_bits",unsigned(rejection.liveBits));
+    Script::SetField(L,"static_bits",unsigned(rejection.staticBits));
+    Script::SetField(L,"own_center",rejection.ownCenter);
+    Script::SetField(L,"provided_sources_complete",false);
+    Script::SetField(L,"bounded",true);
+}
+
+int MapArrivalField(lua_State* L) {
+    LARGE_INTEGER before;
+    QueryPerformanceCounter(&before);
+    if (lua_type(L,1) != LUA_TTABLE) throw Script::Error("arrival_field expects options");
+    const int radius = int(ArrivalNumber(L,1,"radius",true));
+    const double speed = ArrivalNumber(L,1,"speed");
+    const bool contact = ReadArrivalContact(L,1);
+    if (radius < 1 || radius > 40 || speed <= 0) throw Script::Error("arrival_field requires radius 1..40 and speed > 0");
+    // Anchor ownership before parsing; acquire native/cache references afterwards.
+    auto* handle = static_cast<ArrivalHandle*>(lua_newuserdata(L,sizeof(ArrivalHandle)));
+    handle->identity = reinterpret_cast<uintptr_t>(handle);
+    handle->snapshot = nullptr;
+    luaL_getmetatable(L,ArrivalMetatable);
+    lua_setmetatable(L,-2);
+    handle->snapshot = new ArrivalSnapshot;
+    handle->snapshot->contactRequested = contact;
+    QueryPerformanceFrequency(&handle->snapshot->frequency);
+    Script::RawField(L,1,"monsters");
+    const int count = ArrivalSourceCount(L,-1);
+    for (int i = 1; i <= count; ++i) {
+        lua_rawgeti(L,-1,i);
+        const auto source = ReadArrivalSource(L,-1,contact);
+        handle->snapshot->assumedPace |= source.assumedPace;
+        handle->snapshot->sourceDetails.push_back(source);
+        lua_pop(L,1);
+    }
+    lua_pop(L,1);
+    ArrivalRejection rejection;
+    const char* unavailable = InitializeArrival(*handle->snapshot,radius,speed,rejection);
+    if (unavailable) {
+        delete handle->snapshot;
+        handle->snapshot = nullptr;
+        lua_pushnil(L);
+        lua_pushstring(L,unavailable);
+        if (rejection.sourceIndex) {
+            PushArrivalRejection(L,rejection);
+            return 3;
+        }
+        return 2;
+    }
+    handle->snapshot->constructionMs = ArrivalElapsed(before,handle->snapshot->frequency);
+    return 1;
+}
+
+int ArrivalRetreat(lua_State* L) {
+    if (!lua_checkstack(L,12)) throw Script::Error("arrival retreat: insufficient Lua stack");
+    auto* input = new (lua_newuserdata(L,sizeof(ArrivalRetreatInput))) ArrivalRetreatInput;
+    ReadArrivalRetreat(L,2,*input);
+    auto* output = new (lua_newuserdata(L,sizeof(ArrivalRetreatOutput))) ArrivalRetreatOutput;
+    {
+        // Parsing and scratch allocation may close the field. Acquire it afterwards;
+        // no Lua calls while native references and the solver's owning vectors exist.
+        const auto& snapshot = RequireArrival(L);
+        if (snapshot.failed) throw Script::Error("arrival field search failed");
+        if (!snapshot.Complete()) throw Script::Error("arrival field is not complete");
+        ComputeArrivalRetreat(snapshot.capture.collision,snapshot.capture.occupied,
+            snapshot.Deadlines(),snapshot.playerSpeed,snapshot.center,*input,*output,snapshot.contactRequested,snapshot.assumedPace);
+        output->frame = snapshot.frame;
+        output->playerId = snapshot.playerId;
+        output->level = snapshot.level;
+    }
+    return PushArrivalRetreat(L,*output);
+}
+
+int ArrivalStep(lua_State* L) {
+    auto& snapshot = RequireArrival(L);
+    if (snapshot.failed) throw Script::Error("arrival field search failed");
+    LARGE_INTEGER before;
+    QueryPerformanceCounter(&before);
+    try {
+        // QPC is a soft scheduling budget: allocation and each chunk can overrun.
+        // A deterministic run counts work instead (WorkDeadline::IgnoreWallTime): what a
+        // step finishes, and so what the script allocates after it, must not depend on
+        // the machine's speed. 16 chunks are 1,024 units, about what a millisecond did.
+        const int DeterministicChunks = 16;
+        int chunks = 0;
+        while (!snapshot.Complete()) {
+            snapshot.Advance(64);
+            if (WorkDeadline::IgnoreWallTime ? ++chunks >= DeterministicChunks
+                : ArrivalElapsed(before,snapshot.frequency) >= 1.0) break;
+        }
+    } catch (...) {
+        snapshot.failed = true;
+        snapshot.lastStepMs = ArrivalElapsed(before,snapshot.frequency);
+        snapshot.totalStepMs += snapshot.lastStepMs;
+        throw;
+    }
+    snapshot.lastStepMs = ArrivalElapsed(before,snapshot.frequency);
+    snapshot.totalStepMs += snapshot.lastStepMs;
+    lua_pushboolean(L,snapshot.Complete());
+    return 1;
+}
+
+int ArrivalSample(lua_State* L) {
+    struct Values { double player, monster, clearance; uint32_t component; bool contactRequested; double contact; const char* scope; } values;
+    {
+        const auto& snapshot = RequireArrival(L);
+        if (!snapshot.Complete()) throw Script::Error("arrival field is not complete");
+        const int x = Script::ArgInt(L,2), y = Script::ArgInt(L,3);
+        const auto& grid = snapshot.capture.collision;
+        if (!grid.Contains(x,y)) throw Script::Error("sample is outside arrival snapshot");
+        const size_t i = grid.Index(x,y);
+        const auto& fields = snapshot.geometry->Result();
+        values = {snapshot.player->Result()[i],snapshot.monsters->Result()[i],fields.wallClearance[i],fields.component[i],
+            snapshot.contactRequested,snapshot.contactRequested ? snapshot.contacts->Result()[i] : 0,
+            ArrivalScope(snapshot.contactRequested,snapshot.assumedPace)};
+    }
+    // Lua allocation may collect another finalizer that closes this field.
+    lua_createtable(L,0,8);
+    Script::SetField(L,"player_seconds",values.player);
+    Script::SetField(L,"monster_seconds",values.monster);
+    if (values.contactRequested) Script::SetField(L,"contact_seconds",values.contact);
+    Script::SetField(L,"wall_clearance",values.clearance);
+    Script::SetField(L,"component",values.component);
+    Script::SetField(L,"bounded",true);
+    Script::SetField(L,"within_snapshot",true);
+    Script::SetField(L,"scope",values.scope);
+    return 1;
+}
+
+int ArrivalInfo(lua_State* L) {
+    struct Values {
+        uint32_t frame, playerId;
+        int level, centerX, centerY, originX, originY, width, height, count;
+        bool complete, failed, contactRequested;
+        const char* scope;
+        int playerSizeX;
+        Pathing::ContactArrivalWork contactWork;
+        double construction, capture, lastStep, totalStep;
+    } values;
+    ArrivalSourceDetails sources[128];
+    {
+        const auto& snapshot = RequireArrival(L);
+        const auto& grid = snapshot.capture.collision;
+        values = {snapshot.frame,snapshot.playerId,snapshot.level,snapshot.center.x,snapshot.center.y,
+            grid.originX,grid.originY,grid.width,grid.height,int(snapshot.sources.size()),snapshot.Complete(),snapshot.failed,
+            snapshot.contactRequested,ArrivalScope(snapshot.contactRequested,snapshot.assumedPace),snapshot.playerSizeX,
+            snapshot.ContactWork(),
+            snapshot.constructionMs,snapshot.captureMs,snapshot.lastStepMs,snapshot.totalStepMs};
+        std::copy(snapshot.sourceDetails.begin(),snapshot.sourceDetails.end(),sources);
+    }
+    lua_createtable(L,0,18);
+    Script::SetField(L,"frame",values.frame);
+    Script::SetField(L,"level",values.level);
+    Script::SetField(L,"player_id",values.playerId);
+    Script::SetField(L,"center_x",values.centerX);
+    Script::SetField(L,"center_y",values.centerY);
+    Script::SetField(L,"origin_x",values.originX);
+    Script::SetField(L,"origin_y",values.originY);
+    Script::SetField(L,"width",values.width);
+    Script::SetField(L,"height",values.height);
+    Script::SetField(L,"monster_count",values.count);
+    Script::SetField(L,"complete",values.complete);
+    Script::SetField(L,"failed",values.failed);
+    Script::SetField(L,"contact",values.contactRequested);
+    Script::SetField(L,"scope",values.scope);
+    if (values.contactRequested) {
+        Script::SetField(L,"player_size_x",values.playerSizeX);
+        PushContactWork(L,values.contactWork);
+        lua_setfield(L,-2,"contact_work");
+    }
+    Script::SetField(L,"bounded",true);
+    Script::SetField(L,"provided_sources_complete",true);
+    Script::SetField(L,"construction_ms",values.construction);
+    Script::SetField(L,"capture_ms",values.capture);
+    Script::SetField(L,"last_step_ms",values.lastStep);
+    Script::SetField(L,"total_step_ms",values.totalStep);
+    lua_createtable(L,values.count,0);
+    for (int i = 0; i < values.count; ++i) {
+        PushArrivalSource(L,sources[i]);
+        lua_rawseti(L,-2,i+1);
+    }
+    lua_setfield(L,-2,"sources");
+    return 1;
+}
+
+int ArrivalProject(lua_State* L) {
+    const auto began = std::chrono::steady_clock::now();
+    if (!lua_checkstack(L,16)) throw Script::Error("arrival projection: insufficient Lua stack");
+    auto* input = new (lua_newuserdata(L,sizeof(ProjectionInput))) ProjectionInput;
+    ReadProjection(L,*input);
+    const ProjectionWallBudget<> budget{began,input->maxMs};
+    const auto deadline = budget.Native();
+    auto* output = deadline.Expired() ? nullptr : NewProjectionOutput(L,*input);
+    {
+        // After handle validation, no Lua calls until every native reference and owning vector has
+        // gone out of scope. Parsing/output-scratch allocation can close the field.
+        const auto& snapshot = RequireArrival(L);
+        if (snapshot.failed) throw Script::Error("arrival field search failed");
+        Unit* player = Player();
+        if (!player || LeavingGame() || snapshot.frame != *ClientFrame || snapshot.playerId != player->guid
+            || snapshot.level != UnitLevelId(player))
+            throw Script::Error("arrival projection requires current capture frame/player/area");
+        double x, y;
+        if (!Position(player,x,y) || x != input->start.x || y != input->start.y || input->size != 2)
+            throw Script::Error("arrival projection start must match actual player position and size");
+        // GetUnitSizeX 0x620528 returns2 for every player class, including transforms.
+        if (!snapshot.capture.collision.Contains(int(std::floor(x)),int(std::floor(y))))
+            throw Script::Error("arrival projection start is outside snapshot");
+        if (output && ComputeArrivalProjection(snapshot.capture.collision,snapshot.capture.occupied,*input,*output,deadline)) {
+            output->frame = snapshot.frame;
+            output->playerId = snapshot.playerId;
+            output->level = snapshot.level;
+        } else output = nullptr;
+    }
+    return PublishProjection(L,output,deadline);
 }
 
 template <typename T> size_t VectorBytes(const std::vector<T>& v) { return v.capacity() * sizeof(T); }
@@ -1127,27 +1921,76 @@ size_t GridBytes(const Pathing::Grid& grid) { return VectorBytes(grid.blocked) +
 
 // Heap held by the layout cache and coverage (rooms the game activated for them are game memory).
 size_t CacheBytes() {
-    size_t total = GridBytes(cache.grid) + GridBytes(cache.tight);
+    size_t total = cache.PendingGridBytes() + cache.GoalSearchBytes();
+    const auto* pinned = cache.GoalGrid();
+    for (const auto* slot : {cache.grid.get(), cache.tight.get(), pinned != cache.grid.get() ? pinned : nullptr}) {
+        if (slot) total += sizeof(GridSnapshot) + sizeof(Pathing::Grid) + GridBytes(*slot->grid) + VectorBytes(slot->levels);
+    }
     for (const auto& [id, info] : cache.levels) {
         total += sizeof(LevelInfo) + GridBytes(info->raw) + VectorBytes(info->doorOnly) + VectorBytes(info->rooms)
-            + VectorBytes(info->presets) + VectorBytes(info->exits) + VectorBytes(info->doors);
+            + VectorBytes(info->presets) + VectorBytes(info->doors);
     }
-    for (const auto& [id, seen] : coverage.seen) total += VectorBytes(seen);
-    return total;
+    for (const auto& [id, exits] : cache.exitSnapshots) total += sizeof(exits) + VectorBytes(exits.rows);
+    return total + coverage.SeenBytes();
 }
 
 const bool reported = (Script::RegisterMemoryUse("map", CacheBytes), true);
 
 const bool registered = (Script::RegisterModule(Script::InGame, [](lua_State* L) {
     // A fresh game script starts from fresh layouts and coverage.
-    cache = Cache();
-    coverage = Coverage();
+    cache.Reset(mapRevision);
+    coverage = ExploreCoverage();
+    NativeExploreJobs::Register(L);
+    NativeRetreatJobs::Register(L);
+    luaL_newmetatable(L,ArrivalMetatable);
+    lua_pushliteral(L,"immutable local arrival snapshot");
+    lua_setfield(L,-2,"__metatable");
+    lua_pushcfunction(L,Script::Bind<ArrivalClose>);
+    lua_setfield(L,-2,"__gc");
+    lua_newtable(L);
+    static const luaL_Reg arrivalMethods[] = {
+        { "step", Script::Bind<ArrivalStep> },
+        { "sample", Script::Bind<ArrivalSample> },
+        { "retreat", Script::Bind<ArrivalRetreat> },
+        { "begin_retreat", Script::Bind<NativeRetreatJobs::Begin> },
+        { "info", Script::Bind<ArrivalInfo> },
+        { "project", Script::Bind<ArrivalProject> },
+        { "close", Script::Bind<ArrivalClose> },
+        { nullptr, nullptr },
+    };
+    luaL_setfuncs(L,arrivalMethods,0);
+    lua_setfield(L,-2,"__index");
+    lua_pop(L,1);
+    luaL_newmetatable(L,LevelPathMetatable);
+    lua_pushliteral(L,"padded level path job");
+    lua_setfield(L,-2,"__metatable");
+    lua_pushcfunction(L,Script::Bind<LevelPathClose>);
+    lua_setfield(L,-2,"__gc");
+    static const luaL_Reg levelPathMethods[] = {
+        { "step", Script::Bind<LevelPathStep> },
+        { "result", Script::Bind<LevelPathResult> },
+        { "observation", Script::Bind<LevelPathObservation> },
+        { "close", Script::Bind<LevelPathClose> },
+        { nullptr, nullptr },
+    };
+    lua_newtable(L);
+    luaL_setfuncs(L,levelPathMethods,0);
+    lua_setfield(L,-2,"__index");
+    lua_pop(L,1);
+    NativeSafeSpotJobs::Register(L);
     static const luaL_Reg functions[] = {
+        { "arrival_field", Script::Bind<MapArrivalField> },
         { "path", Script::Bind<MapPath> },
         { "path_to_level", Script::Bind<MapPathToLevel> },
+        { "begin_path", Script::Bind<MapBeginPath> },
+        { "begin_level_path", Script::Bind<MapBeginLevelPath> },
+        { "route_job_holder", Script::Bind<MapRouteJobHolder> },
         { "walkable", Script::Bind<MapWalkable> },
         { "line_clear", Script::Bind<MapLineClear> },
         { "safe_spot", Script::Bind<MapSafeSpot> },
+        { "safe_spot_pair", Script::Bind<MapSafeSpotPair> },
+        { "begin_safe_spot", Script::Bind<NativeSafeSpotJobs::Begin> },
+        { "evaluate_safe_leg", Script::Bind<NativeSafeSpotJobs::EvaluateLeg> },
         { "hazard_clear", Script::Bind<MapHazardClear> },
         { "line_of_sight", Script::Bind<MapLineOfSight> },
         { "rooms", Script::Bind<MapRooms> },
@@ -1156,12 +1999,16 @@ const bool registered = (Script::RegisterModule(Script::InGame, [](lua_State* L)
         { "doors", Script::Bind<MapDoors> },
         { "bounds", Script::Bind<MapBounds> },
         { "current_room", Script::Bind<MapCurrentRoom> },
+        { "room_state", Script::Bind<MapRoomState> },
+        { "rooms_shown", Script::Bind<MapRoomsShown> },
+        { "fresh_room", Script::Bind<MapFreshRoom> },
         { "invalidate", Script::Bind<MapInvalidate> },
         { "explore_reset", Script::Bind<MapExploreReset> },
         { "explore_mark", Script::Bind<MapExploreMark> },
         { "explore_mark_rooms", Script::Bind<MapExploreMarkRooms> },
         { "explore_next", Script::Bind<MapExploreNext> },
         { "explore_choose", Script::Bind<MapExploreChoose> },
+        { "begin_explore", Script::Bind<NativeExploreJobs::Begin> },
         { "explore_seen", Script::Bind<MapExploreSeen> },
         { "explore_plan", Script::Bind<MapExplorePlan> },
         { nullptr, nullptr },
@@ -1172,5 +2019,7 @@ const bool registered = (Script::RegisterModule(Script::InGame, [](lua_State* L)
 }), true);
 
 }
+
+uint64_t CollisionRevision() { return mapRevision; }
 
 }

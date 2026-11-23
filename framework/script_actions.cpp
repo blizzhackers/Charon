@@ -10,9 +10,13 @@
 #include "headers/common.h"
 #include "headers/remote.h"
 #include "headers/script_game.h"
+#include "headers/script_motion.h"
+#include "headers/script_map_cache.h"
 #include "headers/script_host.h"
 #include "headers/script_stat_requests.h"
 #include "headers/player_count.h"
+#include "headers/belt_slots.h"
+#include <cmath>
 
 namespace ScriptActions {
 
@@ -72,12 +76,6 @@ bool IsRight(lua_State* L, int index) {
     throw Script::Error("hand must be 'left' or 'right'");
 }
 
-int Coord(lua_State* L, int index) {
-    const double value = Script::ArgNumber(L, index);
-    if (value < 0 || value > 0xFFFF) throw Script::Error("coordinate out of range");
-    return (int)value;
-}
-
 // act.players(count) -> bool: submit only the local /players command and confirm acceptance.
 int ActPlayers(lua_State* L) {
     int count;
@@ -93,14 +91,30 @@ int ActPlayers(lua_State* L) {
     return 1;
 }
 
-// act.move(x, y [, walk]) -> bool: path to the nearest reachable point and go.
-int ActMove(lua_State* L) {
-    Unit* player = RequirePlayer();
-    const int x = Coord(L, 1), y = Coord(L, 2);
-    const bool walk = Script::OptBool(L, 3, false);
-    lua_pushboolean(L, MovePlayerTo(player, x, y, walk ? WalkToLocation : RunToLocation) != FALSE);
-    return 1;
-}
+struct NativeCoordinateMove {
+    static Unit* Actor() { return RequirePlayer(); }
+    static Unit* CurrentActor() { return *PlayerUnit; }
+
+    static bool Dispatch(Unit* player, int x, int y, bool walk) {
+        return MovePlayerTo(player, x, y, walk ? WalkToLocation : RunToLocation) != FALSE;
+    }
+
+    static MoveState Capture(Unit* player) {
+        MoveState out{};
+        out.frame = *ClientFrame;
+        out.gameId = Scripting::CurrentGameId();
+        out.mapRevision = ScriptMap::CollisionRevision();
+        if (LeavingGame()) { out.reason = "leaving_game"; return out; }
+        if (player && player->type == UnitType::Player) {
+            out.actor = reinterpret_cast<uintptr_t>(player);
+            out.playerId = player->guid;
+            const auto* path = static_cast<const DynamicPath*>(player->path);
+            if (path && path->owner == player) out.area = UnitLevelId(player);
+        }
+        out.reason = CaptureMotion(player, out.frame, FindUnit, out.motion);
+        return out;
+    }
+};
 
 // act.move_to(type, id | unit [, walk])
 int ActMoveTo(lua_State* L) {
@@ -134,13 +148,50 @@ int ActSelectSkill(lua_State* L) {
     return 1;
 }
 
-// act.cast(hand, x, y): use the hand's skill at a location.
+int ExecuteCast(lua_State* L, Unit* player, bool right, int action, bool unitTarget,
+    uint32_t first, uint32_t second) {
+    const uint32_t frame = *ClientFrame;
+    const int area = UnitLevelId(player);
+    const CastStartSnapshot before = CaptureCastStart(player, right, FindUnit);
+    ExecuteAction(action, player, (int)first, (int)second, 0);
+    // All live reads finish before allocating the receipt in Lua.
+    const CastStartSnapshot after = CaptureCastStart(Player(), right, FindUnit);
+    const bool started = CastAnimationStarted(before, after, unitTarget, first, second);
+    lua_newtable(L);
+    Script::SetField(L, "started", started);
+    Script::SetField(L, "frame", double(frame));
+    Script::SetField(L, "player_id", double(before.playerId));
+    Script::SetField(L, "area", area);
+    Script::SetField(L, "action", action);
+    Script::SetField(L, "hand", right ? "right" : "left");
+    Script::SetField(L, "skill_id", before.selectedId);
+    Script::SetField(L, "skill_owner", before.selectedOwner);
+    Script::SetField(L, "skill_mode", before.selectedMode);
+    Script::SetField(L, "current_skill_id", after.currentId);
+    Script::SetField(L, "current_skill_owner", after.currentOwner);
+    Script::SetField(L, "before_mode", double(before.mode));
+    Script::SetField(L, "after_mode", double(after.mode));
+    Script::SetField(L, "phase256", after.phase);
+    Script::SetField(L, "cycle256", after.cycle);
+    Script::SetField(L, "speed256", after.speed);
+    Script::SetField(L, "ordinary_valid", after.ordinaryValid);
+    if (unitTarget) {
+        Script::SetField(L, "target_type", int(first));
+        Script::SetField(L, "target_id", double(second));
+    }
+    else {
+        Script::SetField(L, "x", int(first));
+        Script::SetField(L, "y", int(second));
+    }
+    return 1;
+}
+
+// act.cast(hand, x, y): request the skill and observe synchronous animation start.
 int ActCast(lua_State* L) {
     Unit* player = RequirePlayer();
     const bool right = IsRight(L, 1);
     const int x = Coord(L, 2), y = Coord(L, 3);
-    ExecuteAction(right ? RightOnLocation : LeftOnLocation, player, x, y, 0);
-    return 0;
+    return ExecuteCast(L, player, right, right ? RightOnLocation : LeftOnLocation, false, x, y);
 }
 
 // act.cast_at(hand, type, id | unit [, standStill])
@@ -152,8 +203,7 @@ int ActCastAt(lua_State* L) {
     const bool standStill = Script::OptBool(L, next, false);
     if (!FindUnit(type, guid)) throw Script::Error("unit not found");
     const int action = right ? (standStill ? RightOnUnitShift : RightOnUnit) : (standStill ? LeftOnUnitShift : LeftOnUnit);
-    ExecuteAction(action, player, (int)type, (int)guid, 0);
-    return 0;
+    return ExecuteCast(L, player, right, action, true, type, guid);
 }
 
 // act.interact(unit): what clicking on the unit does: walks up if needed, then
@@ -205,6 +255,54 @@ int ActPickup(lua_State* L) {
     return 1;
 }
 
+// The belt as the client holds it runs behind the server's for a moment after
+// a drink. The server answers the drink (0x26, SERVER_UseItemAtCoords
+// 0x562390) with the potion's removal at once, but the potions above it in
+// the column slide down in ITEMMODE_SortBeltColumn (0x55EDC0), which only
+// queues them (UpsertToUpdateList 0x63CC70) for the end of the server's
+// frame, when each goes out as 0x9D action 0x15. A shift-click to the belt
+// (0x63, SCMD_0x63_ItemToBeltAuto 0x54D520) is answered at once as well: sent
+// behind a drink it lands, for the client, in the cell the sliding potion has
+// not left yet. HandleItemPutInBelt (0x4C4130) does not check that
+// placement, the potion is left in no inventory, and when it slides in its
+// turn HandleItemUpdateStats (0x4C4C70) stops the game at Item.cpp line 3166.
+// The game's own shift-click cannot follow a drink within a frame; a script
+// can. So nothing is sent to the belt while a potion that was drunk is still
+// in it, or while a column has a potion above an empty cell.
+uint32_t beltDrinkGuid = 0;  // the potion the last drink was asked of
+uint32_t beltDrinkFrame = 0; // and the client frame it was asked on
+// A drink the server refused leaves its potion where it was: after this many
+// client frames (two seconds) it is no longer waited for.
+constexpr uint32_t BeltDrinkFrames = 50;
+
+// The belt potion in a slot, by the client's own item list (mode 2 is the
+// belt, and a carried item's path x is its cell: see PushItem).
+Unit* BeltItem(Unit* player, int slot) {
+    for (Unit* item = player->inventory ? player->inventory->firstItem : nullptr; item;
+        item = item->data ? static_cast<ItemData*>(item->data)->nextInInventory : nullptr) {
+        if (item->mode == 2 && item->path && static_cast<StaticPath*>(item->path)->x == slot) return item;
+    }
+    return nullptr;
+}
+
+bool BeltSettled(Unit* player) {
+    bool cell[16] = {};
+    bool drinking = false;
+    for (Unit* item = player->inventory ? player->inventory->firstItem : nullptr; item;
+        item = item->data ? static_cast<ItemData*>(item->data)->nextInInventory : nullptr) {
+        if (item->mode != 2 || !item->path) continue;
+        const int32_t x = static_cast<StaticPath*>(item->path)->x;
+        if (x >= 0 && x < 16) cell[x] = true;
+        if (beltDrinkGuid && item->guid == beltDrinkGuid) drinking = true;
+    }
+    if (drinking && *ClientFrame - beltDrinkFrame < BeltDrinkFrames) return false;
+    beltDrinkGuid = 0;
+    for (int slot = 4; slot < 16; ++slot) {
+        if (cell[slot] && !cell[slot - 4]) return false;
+    }
+    return true;
+}
+
 // act.use_belt(slot [, mercenary]): slot 0..15; 0..3 is the bottom row.
 int ActUseBelt(lua_State* L) {
     Unit* player = RequirePlayer();
@@ -212,6 +310,15 @@ int ActUseBelt(lua_State* L) {
     const bool merc = Script::OptBool(L, 2, false);
     if (slot < 0 || slot > 15) throw Script::Error("belt slot must be 0..15");
     if (!player->inventory) throw Script::Error("player has no inventory");
+    // ClickBeltRight (0x498AAB..B2) returns without sending when the cursor is occupied.
+    if (player->inventory->cursorItem) {
+        lua_pushboolean(L, false);
+        return 1;
+    }
+    if (Unit* item = BeltItem(player, slot)) {
+        beltDrinkGuid = item->guid;
+        beltDrinkFrame = *ClientFrame;
+    }
     UseBeltSlot(player, slot, merc);
     return 0;
 }
@@ -266,7 +373,12 @@ int ActUseItem(lua_State* L) {
     Unit* player = RequirePlayer();
     uint32_t type = UnitType::Item, guid;
     if (lua_type(L, 1) == LUA_TTABLE) ArgTarget(L, 1, type, guid);
-    else guid = (uint32_t)Script::ArgNumber(L, 1);
+    else {
+        const double id = Script::ArgNumber(L, 1);
+        if (!std::isfinite(id) || id < 0 || id > 4294967295.0 || std::floor(id) != id)
+            throw Script::Error("item id must be an unsigned 32-bit integer");
+        guid = (uint32_t)id;
+    }
     if (type != UnitType::Item) throw Script::Error("not an item");
     double x, y;
     Position(player, x, y);
@@ -278,16 +390,32 @@ int ActUseItem(lua_State* L) {
     return 0;
 }
 
-// act.to_belt(item): move a potion from the inventory to the belt (shift-click).
+// act.to_belt(item) -> request sent: move a potion from the inventory to the
+// belt (shift-click). Rechecks the same client eligibility as game.belt_slot
+// immediately before sending, including pending drink/slide and cursor guards.
 int ActToBelt(lua_State* L) {
-    RequirePlayer();
-    uint32_t type = UnitType::Item, guid;
-    if (lua_type(L, 1) == LUA_TTABLE) ArgTarget(L, 1, type, guid);
-    else guid = (uint32_t)Script::ArgNumber(L, 1);
+    Unit* player = RequirePlayer();
+    const bool table = lua_type(L, 1) == LUA_TTABLE;
+    if (table) {
+        Script::RawField(L, 1, "type_id");
+        if (Script::ArgInt(L, -1) != UnitType::Item) throw Script::Error("not an item");
+        lua_pop(L, 1);
+        Script::RawField(L, 1, "id");
+    }
+    const double id = Script::ArgNumber(L, table ? -1 : 1);
+    if (table) lua_pop(L, 1);
+    if (!std::isfinite(id) || id < 0 || id > 4294967295.0 || std::floor(id) != id)
+        throw Script::Error("item id must be an unsigned 32-bit integer");
+    const uint32_t guid = (uint32_t)id;
+    if (AutomaticBeltSlot(player, guid) < 0) {
+        lua_pushboolean(L, false);
+        return 1;
+    }
     uint8_t packet[5] = { 0x63 };
     *reinterpret_cast<uint32_t*>(packet + 1) = guid;
     SendPacket(packet, sizeof(packet));
-    return 0;
+    lua_pushboolean(L, true);
+    return 1;
 }
 
 uint32_t ArgItemGuid(lua_State* L, int index) {
@@ -473,6 +601,34 @@ int ActQuestLog(lua_State* L) {
     return 1;
 }
 
+// Both quest-screen open branches (0x4A4052, 0x4A40A4) send just 0x40 via
+// 0x478590, which forwards that byte to the same 0x478350 sender as SendPacket.
+int ActRequestQuestRefresh(lua_State*) {
+    RequirePlayer();
+    const uint8_t packet = 0x40;
+    SendPacket(&packet, sizeof(packet));
+    return 0;
+}
+
+// act.close_panel(name): close only a storage panel whose native teardown is known.
+int ActClosePanel(lua_State* L) {
+    const std::string name = Script::ArgString(L, 1);
+    int panel;
+    if (name == "stash") panel = 25;
+    else if (name == "inventory") panel = 1;
+    else if (name == "belt_rows") panel = 31;
+    else throw Script::Error("panel must be 'stash', 'inventory' or 'belt_rows'");
+    if (LeavingGame()) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    RequirePlayer();
+    // Reset one known panel synchronously; a queued Escape may arrive after it closes.
+    if (UIOpen(panel)) SetUIFlag(panel, 1, 0);
+    lua_pushboolean(L, !UIOpen(panel));
+    return 1;
+}
+
 // act.key(vk): press a key in the game window (UI fallback).
 int ActKey(lua_State* L) {
     const int key = Script::ArgInt(L, 1);
@@ -495,7 +651,8 @@ int ActReady(lua_State* L) {
 
 const bool registered = (Script::RegisterModule(Script::InGame, [](lua_State* L) {
     static const luaL_Reg functions[] = {
-        { "move", Script::Bind<ActMove> },
+        { "move", Script::Bind<CoordinateMove<NativeCoordinateMove, false>> },
+        { "move_observed", Script::Bind<CoordinateMove<NativeCoordinateMove, true>> },
         { "players", Script::Bind<ActPlayers> },
         { "move_to", Script::Bind<ActMoveTo> },
         { "select_skill", Script::Bind<ActSelectSkill> },
@@ -518,8 +675,10 @@ const bool registered = (Script::RegisterModule(Script::InGame, [](lua_State* L)
         { "transfer_gold", Script::Bind<ActTransferGold> },
         { "send", Script::Bind<ActSend> },
         { "leave_game", Script::Bind<ActLeaveGame> },
+        { "close_panel", Script::Bind<ActClosePanel> },
         { "key", Script::Bind<ActKey> },
         { "quest_log", Script::Bind<ActQuestLog> },
+        { "request_quest_refresh", Script::Bind<ActRequestQuestRefresh> },
         { "ready", Script::Bind<ActReady> },
         { nullptr, nullptr },
     };
@@ -528,6 +687,46 @@ const bool registered = (Script::RegisterModule(Script::InGame, [](lua_State* L)
     lua_setglobal(L, "act");
 }), true);
 
+}
+
+}
+
+namespace Game {
+
+int AutomaticBeltSlot(Unit* player, uint32_t itemGuid) {
+    if (!player || !player->inventory || LeavingGame() || player->inventory->cursorItem
+        || !ScriptActions::BeltSettled(player)) return -1;
+    Unit* candidate = nullptr;
+    Unit* equippedBelt = nullptr;
+    std::array<Unit*, 16> cells = {};
+    int count = 0;
+    for (Unit* item = player->inventory->firstItem; item && count++ < 2048;
+        item = item->data ? static_cast<ItemData*>(item->data)->nextInInventory : nullptr) {
+        if (!item->data) continue;
+        const auto data = static_cast<ItemData*>(item->data);
+        if (item->guid == itemGuid && item->type == UnitType::Item && item->mode == 0 && data->page == 0)
+            candidate = item;
+        if (item->mode == 1 && data->bodyLocation == 8) equippedBelt = item;
+        if (item->mode == 2 && item->path) {
+            const int slot = static_cast<StaticPath*>(item->path)->x;
+            if (slot < 0 || slot >= 16 || cells[slot]) return -1;
+            cells[slot] = item;
+        }
+    }
+    if (count > 2048 || !candidate) return -1;
+    const auto txt = reinterpret_cast<const ItemsBeltTxt*>(GetItemsTxt(candidate->classId));
+    if (!txt || txt->width != 1 || txt->height != 1 || !ItemBeltable(candidate)) return -1;
+    const int type = equippedBelt ? GetItemBeltType(equippedBelt) : 2; // native no-belt row, 0x63C69B
+    if (type < 0 || type >= 7) return -1;
+    BeltsTxt belt = {};
+    GetBeltsTxt(type, 0, &belt);
+    std::array<bool, 16> occupied = {};
+    std::array<bool, 4> compatible = {};
+    for (int slot = 0; slot < 16; ++slot) occupied[slot] = cells[slot] != nullptr;
+    for (int column = 0; column < 4; ++column)
+        compatible[column] = cells[column] && GetItemsTxt(cells[column]->classId)
+            && SamePotionKind(candidate, cells[column]);
+    return BeltSlots::Find(belt.boxes, occupied, compatible, txt->autoBelt != 0, true);
 }
 
 }

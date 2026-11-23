@@ -7,10 +7,12 @@ value.priority = function(unit) return unit.priority or 1 end
 local saved_dps = value.dps
 value.dps = function(unit) return unit.dps or saved_dps(unit) end
 local function scenario(ranged, enemies)
-  local me = {id=1, x=0,y=0,life=100,max_life=100,mana=20,max_mana=100,
+  local potion_store={}
+  store={get=function(k) return potion_store[k] end,set=function(k,v) potion_store[k]=v end}
+  local me = {id=1,name='Fixture', x=0,y=0,life=100,max_life=100,mana=20,max_mana=100,
     stamina=20,max_stamina=20,mode=1,level=10,left_skill=0,right_skill=0,alive=true,area=2}
   local calls = {moves={},casts={},selected=0}
-  charon = {now=function() return 10000 end, frame=function() return 1 end}
+  charon = {game_id=function() return 1 end,now=function() return 10000 end, frame=function() return 1 end}
   for i,u in ipairs(enemies) do
     u.id=i; u.type='monster'; u.type_id=1; u.alive=true; u.attackable=true; u.owner=-1
     u.life_percent=100; u.name='target'; u.class_id=1
@@ -27,8 +29,8 @@ local function scenario(ranged, enemies)
   act = {ready=function() return true end,
     move=function(x,y) calls.moves[#calls.moves+1]={x=x,y=y} end,
     select_skill=function(_,id) calls.skill=id; calls.selected=calls.selected+1; return true end,
-    cast=function() calls.casts[#calls.casts+1]='self' end,
-    cast_at=function(_,_,stand) calls.casts[#calls.casts+1]=stand and 'ranged' or 'melee' end}
+    cast=function() calls.casts[#calls.casts+1]='self'; return {started=true} end,
+    cast_at=function(_,_,stand) calls.casts[#calls.casts+1]=stand and 'ranged' or 'melee'; return {started=true} end}
   map = {line_of_sight=function() return true end, line_clear=function() return true end,
     safe_spot=function(options)
       if options.target then
@@ -43,6 +45,49 @@ local function scenario(ranged, enemies)
     end}
   local build={range=ranged and 7 or 2.8,element='lightning'}
   return combat.new(build),me,calls
+end
+
+do -- releasing an engagement is pure cleanup, never another combat decision
+  local c,me=scenario(true,{})
+  local old_act=act
+  act=setmetatable({}, {__index=function() error('disengage must not call act') end})
+  local belted,losses={},c.losses
+  c.belted,c.tend_item,c.tend_at,c.last_potion,c.last_mana=belted,83,9900,9800,9700
+  local function engaged()
+    c.target_id,c.target_life,c.target_progress=49,12.5,9000
+    c.plan,c.escape_progress,c.resting={x=7,y=0},{at=9000},true
+    c.neural.wait_at,c.neural.wait_target=9000,49
+  end
+  local function released()
+    assert(not c.target_id and not c.target_life and not c.target_progress and not c.plan
+      and not c.escape_progress and not c.resting and not c.neural.wait_at and not c.neural.wait_target,
+      'release must clear the owned target, route and engagement clocks')
+    assert(c.belted==belted and c.losses==losses and c.tend_item==83 and c.tend_at==9900
+      and c.last_potion==9800 and c.last_mana==9700,'release must preserve consumable ownership and pacing')
+  end
+  engaged(); c:disengage(); released()
+  engaged(); c:disengage({id=49,alive=false}); released()
+  assert(c.kills==1,'release must retain a confirmed death of its own target')
+  c:disengage({id=49,alive=false})
+  assert(c.kills==1,'the same death must not be counted again after release')
+  engaged(); c:disengage(nil); released()
+  assert(c.kills==1,'a missing target is not an observed death')
+  engaged(); c:disengage({id=50,alive=false}); released()
+  assert(c.kills==1,'a different target cannot credit the engagement being released')
+  engaged(); c:disengage({id=49,alive=true}); released()
+  assert(c.kills==1,'a living target cannot credit a kill')
+  engaged(); assert(c:fight(me,12,function() return false end)=='clear'); released()
+  engaged(); me.in_town,me.alive=true,false; c:upkeep(me); released()
+  act=old_act
+end
+
+do -- fight already credits a target's observed death before its no-target release
+  local enemy={x=6,y=0}
+  local c,me=scenario(true,{enemy})
+  c.target_id=enemy.id; enemy.alive=false
+  assert(c:fight(me,12)=='clear' and c.kills==1 and not c.target_id)
+  c:disengage(enemy)
+  assert(c.kills==1,'release after fight must not double count its death observation')
 end
 
 do
@@ -64,6 +109,9 @@ for _,case in ipairs({
   {name='weak retained Fallen',weak=true,expected=3},
   {name='healthy boundary',life=90,expected=3},
   {name='hurt',life=40,expected=3},
+  {name='Fallen in the way',way=true,expected=2},
+  {name='Fallen in the way, hurt',way=true,life=40,expected=2},
+  {name='weak retained Fallen in the way',way=true,weak=true,expected=2},
   {name='cooldown',recent=true,expected=1},
   {name='explicit focus',focus=3,expected=2},
   {name='invalid explicit focus',focus=99,expected=2},
@@ -82,6 +130,8 @@ for _,case in ipairs({
   {name='rejected Shaman',rejected=true,expected=2},
 }) do
   local enemies={{x=7,y=0},{x=2,y=0},{x=case.distance or 12,y=0,priority=100}}
+  -- Fallen that are neither upon her nor on the line to the Shaman are passed over for it.
+  if case.expected==3 then enemies[1],enemies[2]={x=0,y=7},{x=0,y=6} end
   local c,me,calls=scenario(false,enemies)
   me.mana,me.life=0,case.life or 100
   c.melee_ok=true
@@ -114,7 +164,7 @@ end
 
 for _,pair in ipairs({{'Fallen Shaman','Fallen'},{'Carver Shaman','Carver'},
   {'Devilkin Shaman','Devilkin'},{'Dark Shaman','Dark One'}}) do
-  local enemies={{x=2,y=0,priority=100},{x=12,y=0}}
+  local enemies={{x=0,y=6,priority=100},{x=12,y=0}}
   local c,me=scenario(false,enemies)
   enemies[1].name,enemies[2].name=pair[2],pair[1]
   me.mana=0
@@ -127,7 +177,7 @@ for _,pair in ipairs({{'Fallen Shaman','Fallen'},{'Carver Shaman','Carver'},
 end
 
 for _,kind in ipairs({'missile','pressure'}) do
-  local enemies={{x=2,y=0},{x=12,y=0,priority=100}}
+  local enemies={{x=0,y=6},{x=12,y=0,priority=100}}
   local c,me,calls=scenario(false,enemies)
   enemies[1].name,enemies[2].name='Fallen','Fallen Shaman'
   c.target_id,c.target_life,c.target_progress=1,100,10000
@@ -167,7 +217,8 @@ end
 
 for _,case in ipairs({
   {bolt=8,nova=1,static=0,off=true},
-  {bolt=7,nova=1,static=1,off=false},
+  {bolt=7,nova=1,static=1,off=true}, -- the build as it was until 2026-11-15: such a character is reset
+  {bolt=4,nova=1,static=4,off=false},
   {bolt=5,nova=0,static=0,level=5,off=true},
   {bolt=4,nova=0,static=0,level=5,off=false},
   {bolt=4,nova=1,static=0,level=6,off=false},
@@ -204,17 +255,54 @@ do
     {id=38,name='Charged Bolt',base_level=20,level=20,owner=123},
     {id=44,name='Frost Nova',base_level=20,level=20,owner=123},
     {id=42,name='Static Field',base_level=20,level=20,owner=123}}
-  game.skills=function() return skills end
+  game.skills=function() return skills,true end
   game.skill_info=function() return {class_id=1} end
   game.class_skills=function() return {
     {id=38,name='Charged Bolt',required_level=1,max_level=20,prerequisites={}},
     {id=44,name='Frost Nova',required_level=6,max_level=20,prerequisites={}},
     {id=42,name='Static Field',required_level=6,max_level=20,prerequisites={}},
   } end
-  assert(#c.build.skills==21 and c.build.skills[5]=='Frost Nova' and c.build.skills[6]=='Static Field',
-    'the early utility points must move ahead of the fifth bolt without changing total planned ranks')
+  do -- Maxroll's order: four bolts, the point of level 5 kept for 6, Static Field to four, then Nova
+    local order,count=c.build.skills,{}
+    for i=1,17 do count[order[i]]=(count[order[i]] or 0)+1 end
+    assert(order[5]=='Frost Nova' and order[6]=='Static Field' and order[10]=='Telekinesis' and order[11]=='Frozen Armor'
+      and order[12]=='Nova' and count['Charged Bolt']==4 and count['Static Field']==4 and count['Nova']==6,
+      'the sorceress spends her points as the Maxroll leveling guide has them')
+    local builds=require 'lib.builds'
+    assert(builds.for_class('sorceress')==c.build and builds.for_class('sorceress','')==c.build,'no variant is the build itself')
+    local trial=builds.for_class('sorceress','level12')
+    assert(trial~=c.build and trial.progress_level==12 and trial.skills~=c.build.skills
+      and builds.for_class('sorceress','level12+maxroll').skills==c.build.skills and trial.variant=='level12'
+      and c.build.progress_level==nil,'a variant is the build with what the trial changes laid over it')
+    assert(builds.players_at(trial,4)==5 and trial.loot_sale.per_cell==30 and builds.players_at(c.build,4)==1,
+      'the level-12 objective plays at five players and sells down to 30 gold a cell')
+    assert(builds.players_at(builds.for_class('sorceress','level12+p3'),4)==3,'a later variant overrides its count')
+    for name,want in pairs({cbmax={9,1,1},cbstatic={7,3,1}}) do
+      local n={}
+      for i=1,11 do local s=builds.for_class('sorceress','level12+'..name).skills[i]; n[s]=(n[s] or 0)+1 end
+      assert(n['Charged Bolt']==want[1] and n['Static Field']==want[2] and n['Frost Nova']==want[3],
+        name..' spends the eleven points to level 12 as its comment says')
+    end
+    for name,want in pairs({fire9={9,1,1},fire8={8,2,1}}) do
+      local fire=builds.for_class('sorceress','level12+'..name)
+      local n={}
+      for i=1,11 do local s=fire.skills[i]; n[s]=(n[s] or 0)+1 end
+      assert(n['Fire Bolt']==want[1] and n['Static Field']==want[2] and n['Frost Nova']==want[3]
+        and fire.element=='fire' and fire.attacks[1].name=='Fire Bolt' and fire.players==5,
+        name..' spends the eleven points on Fire Bolt and weighs monsters by fire')
+    end
+    assert(builds.for_class('sorceress','level12+den5').den_players==5 and trial.den_players==8
+      and c.build.den_players==nil,'the level-12 objective opens at eight players; a variant can change that')
+    assert(not pcall(builds.for_class,'sorceress','levl12'),'a name that is no variant is refused, not taken for the plain build')
+    local banded=builds.for_class('sorceress','level12+b358')
+    assert(builds.players_at(banded,1)==3 and builds.players_at(banded,5)==3 and builds.players_at(banded,6)==5
+      and builds.players_at(banded,8)==5 and builds.players_at(banded,9)==8 and builds.players_at(banded,30)==8,
+      'a count by level holds from its level until the next')
+    assert(builds.players_at(c.build,4)==1 and builds.players_at({},4)==nil,'a plain count, or none')
+  end
   local t,learned=10000,{}
   charon.now=function() return t end
+  charon.frame=function() return t/40 end
   me.stat_points,me.skill_points=0,1
   act.add_skill=function(id)
     learned[#learned+1]=id; me.skill_points=me.skill_points-1
@@ -223,13 +311,18 @@ do
     end
   end
   local function spend()
-    t=t+1600; c:spend_points(me)
+    t=t+40; c:spend_points(me)
+    t=t+40; c:spend_points(me)
   end
-  do -- stat points: the first ten to Vitality, then strength to its goal, then Vitality again
+  do -- stat points, as Maxroll has them: Vitality to level 10, strength with the points of 11 to 13, then Vitality again
     local kept_base,kept_add,kept_level,kept_skill=game.base_stat,act.add_stat,me.level,me.skill_points
-    local strength,spent=10,{}
-    game.base_stat=function(_,_,stat) return stat==0 and strength or 10 end
-    act.add_stat=function(stat) spent[#spent+1]=stat; if stat==0 then strength=strength+1 end; me.stat_points=me.stat_points-1 end
+    local strength,vitality,spent=10,10,{}
+    game.base_stat=function(_,_,stat) return stat==0 and strength or vitality end
+    act.add_stat=function(stat)
+      spent[#spent+1]=stat
+      if stat==0 then strength=strength+1 else vitality=vitality+1 end
+      me.stat_points=me.stat_points-1
+    end
     me.skill_points=0
     me.level,me.stat_points=2,5
     for _=1,5 do spend() end
@@ -237,10 +330,16 @@ do
     me.level,me.stat_points=3,5; spent={}
     for _=1,5 do spend() end
     assert(#spent==5 and spent[1]==3 and spent[5]==3,'and so do those of level 3')
-    me.level,me.stat_points=4,5; spent={}
+    me.level,me.stat_points=10,5; spent={}
     for _=1,5 do spend() end
-    assert(#spent==5 and spent[1]==0 and spent[5]==0 and strength==15,'those of level 4 bring strength to 15')
-    me.level,me.stat_points=5,5; spent={}
+    assert(#spent==5 and spent[1]==3 and spent[5]==3 and strength==10,'and those of every level to 10')
+    for level=11,13 do
+      me.level,me.stat_points=level,5; spent={}
+      for _=1,5 do spend() end
+      assert(#spent==5 and spent[1]==0 and spent[5]==0,'those of levels 11 to 13 go to strength')
+    end
+    assert(strength==25,'which they bring to 25')
+    me.level,me.stat_points=14,5; spent={}
     for _=1,5 do spend() end
     assert(spent[1]==3 and spent[5]==3,'and from there it is Vitality again')
     game.base_stat,act.add_stat,me.level,me.skill_points=kept_base,kept_add,kept_level,kept_skill
@@ -266,9 +365,173 @@ do
   spend()
   assert(me.skill_points==0 and nova.base_level==1 and static.base_level==1 and not c:off_build(),
     'the saved point and level-six point must learn both utility skills without drift')
-  assert(c:next_skill(me).id==38,'further points must return to Charged Bolt')
-  me.skill_points=1; spend()
-  assert(bolt.base_level==5 and learned[#learned]==38,'the moved fifth bolt must remain in the plan')
+  for level=7,9 do
+    me.level,me.skill_points=level,1
+    assert(c:next_skill(me).id==42,'the points of levels 7 to 9 go to Static Field')
+    spend()
+  end
+  assert(static.base_level==4 and bolt.base_level==4 and learned[#learned]==42 and not c:off_build(),
+    'which has four by level 9, and Charged Bolt its four')
+end
+do -- allocations are single owned requests, including across reload and late replies
+  local function fixture(kind)
+    local c,me=scenario(false,{})
+    local t,epoch,rank,sends=10000,1,10,0
+    local skills={}
+    c.build={stats={3},skills={'Charged Bolt'}}
+    me.stat_points,me.skill_points=kind=='stat' and 2 or 0,kind=='skill' and 2 or 0
+    charon.now=function() return t end
+    charon.frame=function() return t/40 end
+    charon.game_id=function() return epoch end
+    game.base_stat=function() return rank end
+    game.skills=function() return skills,true end
+    game.class_skills=function() return {{id=38,name='Charged Bolt',required_level=1,max_level=20,prerequisites={}}} end
+    local function send()
+      assert(store.get('combat.allocation.state')=='pending' and store.get('combat.allocation.id')~=nil,
+        'ownership must be durable before the native allocation')
+      sends=sends+1
+    end
+    act.add_stat,act.add_skill=send,send
+    return {
+      me=me,skills=skills,build=c.build,
+      poll=function() return c:spend_points(me) end,
+      advance=function(frames) t=t+40*(frames or 1) end,
+      rank=function(value) rank=value end,
+      sends=function() return sends end,
+      reload=function() package.loaded['lib.combat']=nil; c=require('lib.combat').new(c.build) end,
+      epoch=function() epoch=epoch+1 end,
+    }
+  end
+  local f=fixture('stat')
+  assert(f.poll()=='pending' and f.sends()==1)
+  f.me.stat_points=1; f.me.strength=999; f.advance(2)
+  assert(f.poll()=='pending' and f.sends()==1,'gear and unspent counter changes prove nothing')
+  f.reload(); f.advance()
+  assert(f.poll()=='pending' and f.sends()==1,'reload must restore original ownership')
+  f.rank(11); f.advance()
+  assert(f.poll()=='done' and f.sends()==1,'one exact base stat point proves completion')
+  assert(f.poll()=='done' and f.sends()==1,'same frame cannot send a second allocation')
+  f.advance(); assert(f.poll()=='pending' and f.sends()==2,'next allocation starts only on a later tick')
+
+  f=fixture('stat'); f.poll(); f.advance(11)
+  assert(f.poll()=='failed' and f.sends()==1,'unanswered request fails at the action budget')
+  f.reload(); f.advance(50)
+  assert(f.poll()=='failed' and f.sends()==1,'failure quarantines ownership without retry')
+  f.rank(11)
+  assert(f.poll()=='done' and f.sends()==1,'late exact proof remains observable')
+
+  f=fixture('stat'); f.poll(); f.rank(12); f.advance()
+  assert(f.poll()=='failed','more than one rank is inconsistent')
+  f.rank(11); f.advance()
+  assert(f.poll()=='failed' and f.sends()==1,'an inconsistent rank must never be automatically repaired')
+
+  f=fixture('stat'); f.poll(); f.epoch(); f.advance()
+  assert(f.poll()=='pending' and f.sends()==2,'new game must discard old ownership even with the same player')
+  f=fixture('stat'); f.poll(); f.me.id=2; f.advance()
+  assert(f.poll()=='pending' and f.sends()==2,'new player must discard old ownership')
+  f=fixture('stat'); f.poll(); f.me.name='Other'; f.advance()
+  assert(f.poll()=='pending' and f.sends()==2,'character name is part of ownership')
+
+  f=fixture('stat'); f.me.alive=false
+  assert(f.poll()=='blocked' and f.sends()==0,'dead player cannot allocate')
+  f.me.alive=true; game.base_stat=function() end
+  assert(f.poll()=='blocked' and f.sends()==0,'missing base stat cannot allocate')
+  f=fixture('skill'); game.skills=function() end
+  assert(f.poll()=='blocked' and f.sends()==0,'missing skill snapshot cannot allocate')
+  for _,rows in ipairs({{},{{id=38,name='Charged Bolt',owner=-1,base_level=0,level=1}}}) do
+    f=fixture('skill'); game.skills=function() return rows,false end
+    assert(f.poll()=='blocked' and f.sends()==0,'an incomplete skill list must never establish a baseline')
+  end
+  for _,rows in ipairs({{},{{id=38,name='Charged Bolt',owner=-1,base_level=1,level=1}}}) do
+    f=fixture('skill'); assert(f.poll()=='pending')
+    game.skills=function() return rows,false end
+    f.advance()
+    assert(f.poll()=='pending' and f.sends()==1,'an incomplete skill list must never acknowledge allocation')
+  end
+  f=fixture('skill'); game.skills=function() return {},true end
+  local complete_state,complete_receipt=f.poll()
+  assert(complete_state=='pending' and complete_receipt.base==0 and f.sends()==1,
+    'a complete empty skill list establishes absent innate rank zero')
+  f=fixture('skill'); f.skills[1]={id=38,name='Charged Bolt',owner=-1,level=3}
+  assert(f.poll()=='blocked' and f.sends()==0,'missing innate base rank cannot allocate')
+
+  for _,owner in ipairs({false,'unknown',-2,0.5,4294967296,0/0}) do
+    f=fixture('skill')
+    f.build.skills={'Charged Bolt','Charged Bolt'}
+    f.me.skill_points=1
+    f.skills[1]={id=38,name='Charged Bolt',base_level=1,level=3,owner=owner~=false and owner or nil}
+    assert(f.poll()=='blocked' and f.sends()==0,
+      'a matching skill with missing or invalid owner cannot establish absent innate rank zero')
+  end
+
+  f=fixture('skill'); assert(f.poll()=='pending')
+  f.skills[1]={id=38,name='Charged Bolt',base_level=1,level=3}
+  f.advance()
+  assert(f.poll()=='pending' and f.sends()==1,'missing owner must never prove an innate skill allocation')
+  f.skills[1].owner=4294967295
+  assert(f.poll()=='done','the unsigned innate owner sentinel proves the exact rank')
+
+  for _,phase in ipairs({'initial reset','pending publish','new scope reset'}) do
+    f=fixture('stat')
+    if phase=='new scope reset' then f.poll(); f.epoch(); f.advance() end
+    local saved_set=store.set
+    store.set=function(key,value)
+      if key=='combat.allocation.base' and (phase~='pending publish' or value~=nil) then error('injected write failure') end
+      return saved_set(key,value)
+    end
+    local before=f.sends()
+    assert(f.poll()=='failed' and f.sends()==before,'partial '..phase..' must fail without native dispatch')
+    store.set=saved_set
+    f.reload(); f.advance()
+    assert(f.poll()=='failed' and f.sends()==before,'partial '..phase..' stays quarantined across reload')
+  end
+
+  f=fixture('stat'); assert(f.poll()=='pending')
+  store.set('combat.allocation.base',nil)
+  f.reload(); f.advance()
+  assert(f.poll()=='failed' and f.sends()==1,'a malformed ready receipt must fail before arithmetic or resend')
+
+  f=fixture('stat')
+  local saved_get=store.get
+  store.get=function() error('injected read failure') end
+  assert(f.poll()=='failed' and f.sends()==0,'storage read exceptions must stay inside allocation')
+  store.get=saved_get
+  assert(f.poll()=='failed' and f.sends()==0,'local quarantine prevents dispatch after unknown storage failure')
+
+  f=fixture('stat')
+  local saved_set=store.set
+  store.set=function() error('storage unavailable') end
+  assert(f.poll()=='failed' and f.sends()==0,'unavailable storage must prevent dispatch')
+  store.set=saved_set
+  assert(f.poll()=='failed' and f.sends()==0,'local quarantine survives recovery when no marker could be stored')
+
+  f=fixture('stat'); assert(f.poll()=='pending')
+  game.base_stat=function() error('injected proof failure') end
+  f.advance()
+  assert(f.poll()=='failed' and f.sends()==1,'proof exceptions must stay inside allocation')
+  game.base_stat=function() return 11 end
+  assert(f.poll()=='done' and f.sends()==1,'a transient observation fault must still allow late exact proof')
+
+  f=fixture('skill')
+  f.skills[1]={id=38,name='Charged Bolt',owner=17,base_level=5,level=5}
+  assert(f.poll()=='pending' and f.sends()==1,'absent innate skill has base rank zero')
+  f.skills[1].base_level=6
+  f.skills[2]={id=42,name='Static Field',owner=-1,base_level=1,level=1}
+  f.me.skill_points=5; f.advance()
+  assert(f.poll()=='pending','item-owned copies, unrelated skills and level-up points are not proof')
+  f.skills[3]={id=38,name='Charged Bolt',owner=-1,base_level=1,level=9}
+  f.advance(); assert(f.poll()=='done' and f.sends()==1,'innate zero-to-one rank proves learning')
+
+  f=fixture('stat'); act.add_stat=function() return false end
+  local state,r=f.poll()
+  assert(state=='failed' and r.refused and r.sends==0,'native false is a pre-send refusal')
+  f.rank(11); f.advance()
+  assert(f.poll()=='failed','a refused request cannot claim credit for a later point')
+
+  f=fixture('stat'); act.add_stat=function() error('delivery unknown') end
+  assert(f.poll()=='failed','a native error retains ownership without stopping observation')
+  f.reload(); f.rank(11); f.advance()
+  assert(f.poll()=='done','an uncertain native error still allows late exact proof')
 end
 do
   local c,me=scenario(false,{})
@@ -336,9 +599,11 @@ end
 for _,case in ipairs({
   {life=160,max=200,code='hp1'}, -- Drink above 70% when the complete dose fits.
   {life=170,max=200,code='hp1'}, -- Exact 30-point fit.
-  {life=170.1,max=200},
+  {life=185,max=200,code='hp1'}, -- Half the dose would be used: she drinks ("potion proactively").
+  {life=185.1,max=200},          -- Less than half of it: kept.
   {life=60,max=100,active=true,projected=69,code='hp1'}, -- Conservative upper percent leaves 30 free.
-  {life=60,max=100,active=true,projected=70},
+  {life=60,max=100,active=true,projected=84,code='hp1'}, -- Half a dose still unfilled behind the one at work.
+  {life=60,max=100,active=true,projected=85},
   {life=60,max=100,active=true,projected=94},
   {life=160,max=200,projected=94,code='hp1'}, -- Inactive projection is stale.
   {life=948,max=1000,active=true,projected=94,code='hp1'}, -- Integer-percent rounding.
@@ -365,20 +630,105 @@ end
 do
   -- Staff work that waits on her life: a potion though it heals more than she lacks.
   local hp1={{id=40,code='hp1',location='belt',grid_x=0}}
-  local c,me,state=health_scenario(80,100,false,nil,hp1)
+  local c,me,state=health_scenario(90,100,false,nil,hp1)
   c:drink(me)
-  assert(#state.used==0,'at four fifths of her life a potion of thirty is too much, and kept')
+  assert(#state.used==0,'at nine tenths of her life a potion of thirty is too much, and kept')
   c.heal_first=charon.now()
   c:drink(me)
   assert(state.used[1] and state.used[1].code=='hp1','unless the fight in hand waits on her life: then she drinks and goes in')
+  -- (Not one she has next to no use for: lacking 3 of her life, a potion of
+  -- thirty fills her at once and the next blow would ask for another.)
+  c,me,state=health_scenario(97,100,false,nil,hp1)
+  c.heal_first=charon.now()
+  c:drink(me)
+  assert(#state.used==0,'a fight that waits on her life is no reason to drink a potion of which a tenth would be used')
   c,me,state=health_scenario(80,100,true,90,hp1)
   c.heal_first=charon.now()
   c:drink(me)
   assert(#state.used==0,'one potion at a time: with one at work she waits for it')
-  c,me,state=health_scenario(80,100,false,nil,hp1)
+  c,me,state=health_scenario(90,100,false,nil,hp1)
   c.heal_first=charon.now()-5000
   c:drink(me)
   assert(#state.used==0,'and an old word from the policy no longer counts')
+end
+
+do
+  -- With a healing potion still at work in her, an elite and its company are
+  -- not picked a fight with: only what is upon her, and a boss.
+  local function pick(flag,x,mending,life)
+    local c,me=scenario(true,{{x=x,y=0,[flag]=true}})
+    me.life,me.max_life=life or 60,100
+    game.state=function(kind,id,state) return kind=='player' and state==100 and mending end
+    local unit=c:threat(me,20)
+    return unit and unit.id
+  end
+  assert(pick('unique',8,false)==1,'an elite is a target like another while no potion is at work')
+  for _,flag in ipairs{'unique','superunique','champion','minion'} do
+    assert(pick(flag,8,true)==nil,'with one at work it is not picked a fight with: '..flag)
+  end
+  assert(pick('unique',3,true)==1,'unless it is upon her')
+  assert(pick('boss',8,true)==1,'and a boss is not put off')
+  assert(pick('plain',8,true)==1,'nor what is no elite')
+  assert(pick('unique',8,true,100)==1,'a potion state on a character with her whole life is nothing at work')
+end
+
+do -- a pack is judged by a race: the time she needs to kill it against the time it needs to kill her
+  local c,me=scenario(true,{{x=6,y=0,unique=true},{x=7,y=0,minion=true},{x=6,y=1,minion=true}})
+  local values=require 'lib.value'
+  local supplies=require 'lib.supplies'
+  local kept={dps=values.dps,life=values.life,answer=values.answer,chill=values.chill,resist=values.resist,
+    mana=supplies.mana_points,heal=supplies.life_points,skills=c.known_skills,neural=c.neural}
+  local blow,chillable=5,true
+  values.dps=function(_,chilled) return chilled and blow/2 or blow end
+  values.life=function() return 40 end
+  values.answer=function() return 0 end
+  values.chill=function() return chillable and 0.5 or 1 end
+  values.resist=function() return 0 end
+  supplies.mana_points=function() return 0 end
+  supplies.life_points=function() return 0 end
+  local nova=false
+  c.known_skills=function() return {['Charged Bolt']={level=4,mana=4,usable=true},['Frost Nova']=nova and {level=1,mana=9,usable=true} or nil} end
+  c.neural={beside=function() return 20,4 end}
+  me.life,me.max_life,me.mana=100,100,100
+  local unit=game.units('monster')[1]
+  local risk,to_kill,to_die=c:pack_lethality(me,unit)
+  -- Three monsters of 40 life, 20 a cast: six casts, 3.3 s. Fifteen a second from them: 6.7 s to die.
+  assert(math.abs(to_kill-6*0.55)<1e-9 and math.abs(to_die-100/15)<1e-9,'the two times, each fought beside the pack')
+  assert(math.abs(risk-to_kill/(to_kill+to_die))<1e-9 and risk<1/3,'and her share of the race: a pack she kills in under half the time is hers')
+  blow=9
+  assert(c:pack_lethality(me,unit)>1/3,'the same pack hitting harder would kill her too soon for that')
+  nova=true
+  local chilled,_,slower=c:pack_lethality(me,unit)
+  assert(chilled<1/3 and math.abs(slower-100/13.5)<1e-9,'with Frost Nova it is reckoned chilled, and is hers again')
+  chillable=false
+  assert(c:pack_lethality(me,unit)>1/3,'unless it cannot be chilled')
+  chillable,blow=true,5
+  me.mana=10
+  local broke,forever=c:pack_lethality(me,unit)
+  assert(broke==1 and forever==math.huge,'a pack she has not the mana to kill is not a race she can win')
+  supplies.mana_points=function() return 40 end
+  assert(c:pack_lethality(me,unit)<1/3,'the mana potions in hand count toward it')
+  supplies.life_points=function() return 80 end
+  local _,_,with_potions=c:pack_lethality(me,unit)
+  assert(math.abs(with_potions-(100+50)/7.5)<1e-9,'and the healing in hand toward what she can take, up to half a life')
+  values.answer=function() return 30 end
+  assert(c:pack_lethality(me,unit)>1/3,'what a Lightning Enchanted elite answers her casts with from beside it counts against her')
+  values.dps,values.life,values.answer,values.chill,values.resist=kept.dps,kept.life,kept.answer,kept.chill,kept.resist
+  supplies.mana_points,supplies.life_points,c.known_skills,c.neural=kept.mana,kept.heal,kept.skills,kept.neural
+end
+
+do -- where the campaign says mana potions are kept (the Blood Moor), none is hers to drink
+  local c=scenario(true,{})
+  local supplies=require 'lib.supplies'
+  local kept=supplies.mana
+  supplies.mana=function() return 4 end
+  c.elite_reserve=false
+  assert(c:spare_mana()==4,'elsewhere she drinks what she has')
+  c.hold_mana=true
+  assert(c:spare_mana()==0,'in the Blood Moor none')
+  c.reserve_open=true
+  assert(c:spare_mana()==4,'unless she has no cast and no blow she will strike')
+  supplies.mana=kept
 end
 
 for class,coefficient in pairs({sorceress=1,necromancer=1,druid=1,amazon=1.5,paladin=1.5,assassin=1.5,barbarian=2}) do
@@ -387,10 +737,14 @@ for class,coefficient in pairs({sorceress=1,necromancer=1,druid=1,amazon=1.5,pal
   me.class=class
   c:drink(me)
   assert(state.used[1].code=='hp1','class-adjusted normal dose must fit exactly: '..class)
-  c,me,state=health_scenario(1000-dose+0.1,1000,false)
+  c,me,state=health_scenario(1000-dose/2,1000,false)
   me.class=class
   c:drink(me)
-  assert(#state.used==0,'class-adjusted dose must not exceed the available gap: '..class)
+  assert(state.used[1].code=='hp1','half the class-adjusted dose is enough to drink it: '..class)
+  c,me,state=health_scenario(1000-dose/2+0.1,1000,false)
+  me.class=class
+  c:drink(me)
+  assert(#state.used==0,'less than half the class-adjusted dose is not: '..class)
 end
 
 for _,case in ipairs({
@@ -475,11 +829,14 @@ for _,location in ipairs({'belt','container'}) do
   me.mana=0
   local active,t,used=true,10000,{}
   charon.now=function() return t end
+  charon.frame=function() return t+(location=='belt' and 0.5 or 0.25) end -- potions are counted once a frame
   game.state=function(kind,id,state)
     assert(kind=='player' and id==me.id and state==106,'read the client mana-potion state')
     return active
   end
-  local items={{id=40,code='mp1',location=location,page=0,grid_x=0}}
+  -- (Three: more than the two she keeps for an elite.)
+  local items={{id=40,code='mp1',location=location,page=0,grid_x=0},{id=42,code='mp1',location=location,page=0,grid_x=1},
+    {id=43,code='mp1',location=location,page=0,grid_x=2}}
   game.items=function() return items end
   act.use_belt=function(slot) used[#used+1]=items[slot+1].code end
   act.use_item=function(item) used[#used+1]=item.code end
@@ -488,7 +845,7 @@ for _,location in ipairs({'belt','container'}) do
   t=12000
   c:drink(me)
   assert(#used==0,'the retry gap must not consume another potion while mana regeneration continues')
-  items[#items+1]={id=41,code='rvs',location=location,page=0,grid_x=1}
+  items[#items+1]={id=41,code='rvs',location=location,page=0,grid_x=3}
   c:drink(me)
   assert(#used==1 and used[1]=='rvs' and c.last_mana==t,'instant rejuvenation remains available during mana regeneration')
   active=false
@@ -500,6 +857,7 @@ for _,location in ipairs({'belt','container'}) do
   assert(#used==2 and used[2]=='mp1','expired mana regeneration permits another regular mana potion')
   c.resting=true
   items={}
+  t=15000 -- a new frame: the potions are counted again
   active=true
   assert(not c:out_of_mana(),'active mana regeneration must prevent restocking after the last potion')
   active=false
@@ -695,6 +1053,406 @@ do
   c:follow_plan(me)
   assert(calls.moves[1].x==0 and calls.moves[1].y==1,'do not skip an unreached nearby corner')
 end
+do -- The preview reports the exact straight prefix, with the original waypoints.
+  local function leg(me,path,index,first,last)
+    local point, endpoint, start = combat.tactical_leg(me,path,index)
+    assert(start==first and endpoint==last)
+    assert(point==(last and path[last] or nil),'the endpoint must be the source waypoint')
+  end
+  local line={{x=1,y=0},{x=2,y=0},{x=3,y=0},{x=4,y=0},{x=5,y=0}}
+  leg({x=0,y=0},line,nil,1,4) -- exactly four subtiles
+  leg({x=0.05,y=0.75},line,nil,1,3) -- the fractional anchor puts waypoint four outside the limit
+  leg({x=1.2,y=1.2},line,2,2,5) -- a saved index takes its direction from the previous waypoint
+  leg({x=0,y=0},{{x=8,y=0},{x=16,y=0}},nil,1,1) -- the first waypoint has no four-subtile cap
+  leg({x=0.5,y=0.5},{{x=0,y=0},{x=0,y=0}},nil,2,2) -- a final current-cell waypoint is retained
+  leg({x=0,y=0},nil,nil,1,nil)
+  leg({x=0,y=0},{},nil,1,nil)
+  leg({x=0,y=0},line,6,6,nil)
+end
+do -- A deferred dispatch saves only the skipped index, then sends the previewed endpoint.
+  local c,me,calls=scenario(true,{})
+  me.x,me.y=-0.4,0.5
+  local path={{x=-2,y=0},{x=-1,y=0},{x=-1,y=0},{x=0,y=0},{x=1,y=0},{x=1,y=1}}
+  local plan={x=1,y=1,path=path,index=2,since=10000,why='preview'}
+  c.plan,c.last_action=plan,10000
+  local point,endpoint,first=combat.tactical_leg(me,path,plan.index)
+  assert(point==path[5] and endpoint==5 and first==4 and plan.index==2 and #calls.moves==0)
+  local owns,sent=c:follow_plan(me)
+  assert(owns and not sent and plan.index==first and not plan.issued and #calls.moves==0)
+  charon.now=function() return 10200 end
+  act.ready=function() return false end
+  owns,sent=c:follow_plan(me)
+  assert(owns and not sent and plan.index==first and not plan.issued and #calls.moves==0)
+  act.ready=function() return true end
+  owns,sent=c:follow_plan(me)
+  assert(owns and sent and plan.index==endpoint and plan.issued and #calls.moves==1)
+  assert(calls.moves[1].x==point.x and calls.moves[1].y==point.y)
+end
+local function exact_movement_fixture()
+  local c,me,calls=scenario(true,{})
+  local function plan()
+    c.plan={x=2,y=0,path={{x=0,y=0},{x=1,y=0},{x=2,y=0}},index=1,since=charon.now(),why='checked leg'}
+    return c.plan
+  end
+  local function receipt(x,y,walk)
+    assert(x==2 and y==0 and type(walk)=='boolean')
+    return {status='active_exact',x=x,y=y,walk=walk,game_id=1,player_id=me.id,area=me.area,
+      same_context=true,matched_before=false}
+  end
+  return c,me,calls,plan,receipt
+end
+
+for _,case in ipairs{
+  {'exact'}, {'refused'}, {'other_goal','status','other_goal'}, {'adjusted','status','adjusted_path'},
+  {'same goal','status','ambiguous'}, {'retained target','status','retained_target'},
+  {'inactive','status','inactive'}, {'missing receipt'}, {'repeat flag','matched_before',true},
+  {'unknown prior','matched_before'}, {'wrong x','x',1}, {'wrong y','y',1}, {'wrong walk','walk',true},
+  {'wrong player','player_id',2}, {'wrong game','game_id',2}, {'wrong area','area',3},
+  {'changed context','same_context',false},
+} do
+  local name,field,replacement=unpack(case)
+  local c,me,calls,plan,receipt=exact_movement_fixture()
+  local local_plan,sends=plan(),0
+  local progress={x=me.x,y=me.y,at=9900,requested=9950}
+  c.escape_progress=progress
+  act.move_observed=function(x,y,walk)
+    sends=sends+1
+    if name=='refused' then return false end
+    if name=='missing receipt' then return true end
+    local row=receipt(x,y,walk)
+    if field then row[field]=replacement end
+    return true,row
+  end
+  local owns,issued=c:follow_plan(me,true)
+  assert(sends==1 and #calls.moves==0,name)
+  if name=='refused' then
+    assert(not owns and not issued and not c.plan and not c.escape_progress)
+    assert(c.escape_retry_until>10000 and c.last_action==0)
+  else
+    assert(owns and issued==(name=='exact'),name)
+    assert(c.last_action==10000 and c.escape_progress==progress and progress.requested==10000)
+    assert(progress.x==me.x and progress.y==me.y and progress.at==9900,'admission does not prove progress')
+    if name=='exact' then
+      assert(c.plan==local_plan and local_plan.issued and local_plan.index==3)
+    else
+      assert(not c.plan and not local_plan.issued and local_plan.index==1,name)
+    end
+  end
+end
+
+do -- Repeated admissions share the original watchdog and the existing dispatch pacing.
+  local c,me,_,plan,receipt=exact_movement_fixture()
+  local t,sends=10000,0
+  charon.now=function() return t end
+  act.move_observed=function(x,y,walk)
+    sends=sends+1
+    local row=receipt(x,y,walk)
+    row.status='ambiguous'
+    return true,row
+  end
+  local old=plan()
+  old.issued,old.index=true,2
+  local owns,issued=c:follow_plan(me,true)
+  local progress=c.escape_progress
+  assert(owns and not issued and not c.plan and old.issued and old.index==2 and progress.at==t)
+  for _,at in ipairs{10000,10200,10400} do
+    t=at
+    plan()
+    owns,issued=c:follow_plan(me,true)
+    assert(owns and not issued and c.escape_progress==progress and progress.at==10000)
+    assert(progress.requested==t)
+  end
+  assert(sends==3,'a replacement plan must not resend in the admission tick')
+  t=10600
+  plan()
+  owns,issued=c:follow_plan(me,true)
+  assert(not owns and not issued and not c.plan and not c.escape_progress and sends==3)
+  assert(c.escape_retry_until>t and c.last_action==10400,'admission does not extend the no-progress deadline')
+end
+
+do -- A missing API yields, and a ground-fire leg keeps the existing dispatch.
+  local c,me,calls,plan=exact_movement_fixture()
+  local offered=plan()
+  local owns,issued=c:follow_plan(me,true)
+  assert(not owns and not issued and c.plan==offered and #calls.moves==0 and not c.escape_progress)
+  offered.ground=true
+  act.move_observed=function() error('ground escape used the optional observed dispatch') end
+  owns,issued=c:follow_plan(me,true)
+  assert(owns and issued and #calls.moves==1 and offered.issued)
+end
+
+local function retained_leg_fixture()
+  local c,me,calls,plan,receipt=exact_movement_fixture()
+  local offered=plan()
+  offered.from=1
+  local scene={now=10000,frame=100,game_id=1,sends=0,reads=0,
+    motion={frame=100,game_id=1,player_id=me.id,area=me.area,map_revision=9,mode=3,active=true,
+      end_x=2,end_y=0,goal_x=2,goal_y=0,target_x=2,target_y=0,
+      target_token_present=false,pending_action=0,queued_action=0}}
+  charon.now=function() return scene.now end
+  charon.frame=function() return scene.frame end
+  charon.game_id=function() return scene.game_id end
+  game.motion=function()
+    scene.reads=scene.reads+1
+    return scene.motion
+  end
+  act.move_observed=function(x,y,walk)
+    scene.sends=scene.sends+1
+    scene.x,scene.y,scene.walk=x,y,walk
+    if scene.sends>1 then return false end
+    local row=receipt(x,y,walk)
+    row.frame,row.motion,row.map_revision=scene.frame,scene.motion,scene.motion.map_revision
+    return true,row
+  end
+  local owns,sent=c:follow_plan(me,true)
+  assert(owns and sent and scene.sends==1 and scene.reads==0)
+  assert(offered.exact_leg and c.escape_progress.exact_leg==offered.exact_leg)
+  me.mode=3
+  return c,me,scene,offered,calls
+end
+
+local function advance_leg(me,scene,ms,x)
+  scene.now=10000+ms
+  scene.frame=100+ms/40
+  scene.motion.frame=scene.frame
+  me.x=x
+end
+
+for _,case in ipairs{'cleared plan','replacement plan','same plan','before action is due','at stall deadline'} do
+  local c,me,scene,original,calls=retained_leg_fixture()
+  local pending=c.escape_progress
+  local plan=case=='replacement plan' and {x=4,y=0,path={{x=4,y=0}},since=10120,why='next decision'}
+    or case=='same plan' and original or nil
+  c.plan=plan
+  local blocked_by_pacing=case=='before action is due'
+  local elapsed=blocked_by_pacing and 40 or case=='at stall deadline' and 600 or 160
+  advance_leg(me,scene,elapsed,2.5)
+  me.y,me.mode,scene.motion.mode,scene.motion.active=0.5,1,1,false
+  scene.motion.end_x,scene.motion.end_y=nil,nil
+  if case=='at stall deadline' then pending.x,pending.y=me.x,me.y end
+  local decisions=0
+  c.neural.dodge=function() decisions=decisions+1; return false end
+  act.interact=function() error('a completed leg must not trigger a blocker interaction') end
+  c.escape_retry_until=9900
+  assert(not c:dodge(me) and not c.escape_progress and not pending.exact_leg and c.plan==plan,case)
+  assert(decisions==(blocked_by_pacing and 0 or 1) and scene.sends==1 and #calls.moves==0)
+  assert(c.last_action==10000 and c.escape_retry_until==9900)
+  if plan then assert(not plan.exact_leg and plan.since==(plan==original and 10000 or 10120)) end
+  advance_leg(me,scene,760,2.5)
+  assert(not c:dodge(me) and not c.escape_progress and c.plan==plan)
+  assert(decisions==(blocked_by_pacing and 1 or 2) and c.escape_retry_until==9900)
+end
+
+for _,case in ipairs{'short stop','stale pose','stale frame','issue frame','other game','other player','other area',
+  'other active goal'} do
+  local c,me,scene=retained_leg_fixture()
+  local pending=c.escape_progress
+  c.plan=nil
+  advance_leg(me,scene,160,case=='short stop' and 2.25 or 2.5)
+  me.y,me.mode,scene.motion.mode,scene.motion.active=0.5,1,1,false
+  pending.x,pending.y,pending.at=me.x,me.y,10080 -- the last measured physical progress
+  if case=='stale pose' then
+    game.me=function() return {id=me.id,area=me.area,x=2.25,y=0.5,alive=true} end
+  elseif case=='stale frame' then scene.motion.frame=scene.frame-1
+  elseif case=='issue frame' then scene.frame,scene.motion.frame=100,100
+  elseif case=='other game' then scene.game_id,scene.motion.game_id=2,2
+  elseif case=='other player' then me.id,scene.motion.player_id=2,2
+  elseif case=='other area' then me.area,scene.motion.area=3,3
+  elseif case=='other active goal' then scene.motion.active,scene.motion.mode,scene.motion.goal_x=true,3,3 end
+  c.neural.dodge=function() return false end
+  assert(not c:dodge(me) and c.escape_progress==pending and pending.exact_leg and pending.at==10080,case)
+end
+
+do -- The genuine no-progress watchdog still retires a blocked checked leg and gates retry.
+  local c,me,scene=retained_leg_fixture()
+  c.plan=nil
+  local decisions=0
+  c.neural.dodge=function() decisions=decisions+1; return false end
+  advance_leg(me,scene,600,0.25)
+  scene.motion.active=false
+  assert(not c:dodge(me) and not c.escape_progress and c.escape_retry_until==11000)
+  advance_leg(me,scene,640,0.25)
+  assert(not c:dodge(me) and decisions==0 and scene.sends==1)
+  advance_leg(me,scene,1000,0.25)
+  assert(not c:dodge(me) and decisions==1 and c.last_action==10000)
+end
+
+for _,kind in ipairs{'legacy','unconfirmed','exact'} do
+  local c,me,scene,old,calls=retained_leg_fixture()
+  local pending,prior=c.escape_progress,old.exact_leg
+  advance_leg(me,scene,160,0.25)
+  local next_plan={x=5,y=0,path={{x=5,y=0}},since=scene.now,why='new dispatch'}
+  c.plan=next_plan
+  act.move_observed=function(x,y,walk)
+    assert(x==5 and y==0 and not walk)
+    scene.sends=scene.sends+1
+    scene.motion.end_x,scene.motion.target_x,scene.motion.goal_x=x,x,x
+    return true,{status=kind=='exact' and 'active_exact' or 'ambiguous',same_context=true,matched_before=false,
+      game_id=scene.game_id,frame=scene.frame,map_revision=9,area=me.area,player_id=me.id,
+      x=x,y=y,walk=walk,motion=scene.motion}
+  end
+  local owned,issued=c:follow_plan(me,kind~='legacy')
+  assert(owned and issued==(kind~='unconfirmed') and scene.sends+#calls.moves==2)
+  assert(c.escape_progress==pending and pending.at==10000 and pending.requested==10160)
+  assert(pending.exact_leg==next_plan.exact_leg and pending.exact_leg~=prior)
+  assert((pending.exact_leg~=nil)==(kind=='exact'))
+  if pending.exact_leg then assert(pending.exact_leg.x==5 and pending.exact_leg.frame==104) end
+end
+
+do -- The checked decision can rebuild the same leg's point array each tick.
+  local c,me,scene,plan=retained_leg_fixture()
+  local progress=c.escape_progress
+  advance_leg(me,scene,120,0.125)
+  assert(c:follow_plan(me,true) and scene.reads==0 and scene.sends==1)
+  advance_leg(me,scene,160,0.25)
+  plan.path,plan.index={{x=1,y=0},{x=2,y=0}},nil
+  local owns,sent=c:follow_plan(me,true)
+  assert(owns and not sent and c.plan==plan and plan.index==2 and scene.reads==1 and scene.sends==1)
+  advance_leg(me,scene,200,0.5)
+  owns,sent=c:follow_plan(me,true)
+  assert(owns and not sent and scene.reads==2 and scene.sends==1)
+  assert(c.last_action==10000 and plan.since==10000 and c.escape_progress==progress
+    and progress.at==10000 and progress.requested==10000 and progress.x==0)
+  advance_leg(me,scene,600,0.5)
+  owns,sent=c:follow_plan(me,true)
+  assert(not owns and not sent and not c.plan and not c.escape_progress and scene.sends==1 and scene.reads==2)
+  assert(c.escape_retry_until>scene.now and c.last_action==10000,'retention never extends the stall deadline')
+end
+
+for _,case in ipairs{
+  {'inactive','active',false}, {'mode','mode',2}, {'stale frame','frame',103},
+  {'game','game_id',2}, {'player','player_id',2}, {'area','area',3},
+  {'changed revision','map_revision',10}, {'missing revision','map_revision'},
+  {'other target x','target_x',1}, {'other target y','target_y',1},
+  {'other saved goal','goal_y',1}, {'shortened end','end_x',1}, {'unknown end','end_y'},
+  {'raw target','target_token_present',true}, {'unknown target','target_token_present'},
+  {'resolved target','path_target',{type_id=1,id=7}}, {'pending action','pending_action',1},
+  {'unknown pending','pending_action'}, {'queued movement','queued_action',3}, {'queued interaction','queued_action',0x13},
+} do
+  local name,field,replacement=unpack(case)
+  local c,me,scene=retained_leg_fixture()
+  advance_leg(me,scene,160,0.25)
+  scene.motion[field]=replacement
+  if field=='mode' then me.mode=replacement end
+  local owns,sent=c:follow_plan(me,true)
+  assert(not owns and not sent and not c.plan and scene.sends==2 and scene.x==2
+    and c.escape_retry_until>scene.now,name)
+end
+
+for _,case in ipairs{'no position progress','contrary progress','other leg','new plan','other controller',
+  'cast since issue','different walk request','legacy caller','missing motion API'} do
+  local c,me,scene,plan,calls=retained_leg_fixture()
+  advance_leg(me,scene,160,0.25)
+  if case=='no position progress' or case=='contrary progress' then
+    -- Even a prior retained observation does not prove new movement.
+    assert(c:follow_plan(me,true) and scene.sends==1)
+    advance_leg(me,scene,200,case=='no position progress' and 0.25 or -0.25)
+  elseif case=='other leg' then
+    plan.path,plan.index={{x=2,y=1}},1
+  elseif case=='new plan' then
+    c.plan={path=plan.path,index=plan.index,since=plan.since,x=plan.x,y=plan.y,issued=true,why=plan.why}
+  elseif case=='other controller' then
+    c.last_action=10040
+    advance_leg(me,scene,200,0.25)
+  elseif case=='cast since issue' then
+    me.mode=10
+    act.ready=function() return false end
+    assert(c:follow_plan(me,true) and scene.sends==1)
+    me.mode=3
+    act.ready=function() return true end
+  elseif case=='different walk request' then
+    me.stamina=0
+  elseif case=='missing motion API' then
+    game.motion=nil
+  end
+  local owns,sent=c:follow_plan(me,case~='legacy caller')
+  if case=='legacy caller' then
+    assert(owns and sent and #calls.moves==1 and scene.sends==1 and scene.reads==0)
+  else
+    assert(not owns and not sent and not c.plan and scene.sends==2,case)
+    if case=='other leg' then assert(scene.y==1) end
+    if case=='different walk request' then assert(scene.walk) end
+  end
+end
+
+for _,case in ipairs{'arrival','new ground hazard','emergency release'} do
+  local c,me,scene=retained_leg_fixture()
+  advance_leg(me,scene,160,case=='arrival' and 2.5 or 0.25)
+  if case=='new ground hazard' then
+    c.ground_hazards={{x=2,y=0}}
+    map.hazard_clear=function(_,_,x) return x<2 end
+  elseif case=='emergency release' then
+    c:disengage()
+  end
+  local owns,sent=c:follow_plan(me,true)
+  assert(not owns and not sent and not c.plan and scene.sends==1 and scene.reads==0,case)
+end
+
+do -- Opportunistic pickups can accompany a checked leg, while other sends yield.
+  local c,me,scene,plan,calls=retained_leg_fixture()
+  local progress,remaining,index=c.escape_progress,plan.exact_leg.remaining,plan.index
+  local picker=require('lib.loot').new()
+  local item={id=94001,code='gld',location='ground',x=6,y=0}
+  local pickups,walk_checks=0,0
+  picker.can_walk=function(player)
+    walk_checks=walk_checks+1
+    return not c:holds_checked_leg(player)
+  end
+  game.units=function(kind) return kind=='item' and {item} or {} end
+  act.pickup=function(target,on_cursor,nearby_only)
+    assert(target==item and on_cursor==false and nearby_only==true)
+    pickups=pickups+1
+    return true
+  end
+  local function safe(target) return c:loot_safe(me,target) end
+  c.build.buffs={'Frozen Armor'}
+  me.right_skill=40
+  game.skills=function() return {{name='Frozen Armor',id=40,level=1,mana=5,usable=true}} end
+  game.skill_info=function() return {state=102} end
+  advance_leg(me,scene,160,0.25)
+  assert(not c:buff(me) and #calls.casts==0 and calls.selected==0 and scene.reads==1)
+  me.right_skill=0
+  assert(not c:buff(me) and #calls.casts==0 and calls.selected==0 and scene.reads==2)
+  assert(not picker:approach(me,safe) and #calls.moves==0 and not picker.approach_since)
+  assert(walk_checks==1 and scene.reads==3 and scene.sends==1)
+  assert(plan.index==index and plan.exact_leg.remaining==remaining and plan.since==10000
+    and c.last_action==10000 and c.escape_progress==progress and progress.at==10000 and progress.requested==10000)
+
+  item.x=2
+  assert(picker:approach(me,safe) and pickups==1 and #calls.moves==0)
+  assert(walk_checks==1 and scene.reads==3,'in-range pickup bypasses movement admission')
+
+  item={id=94002,code='gld',location='ground',x=6,y=0}
+  scene.motion.active=false
+  assert(picker:approach(me,safe) and #calls.moves==1,'loot immediately recovers after loss of proof')
+  advance_leg(me,scene,200,0.25)
+  me.right_skill=40
+  assert(c:buff(me) and #calls.casts==1 and #calls.moves==1,'routine buff recovers without a new wait')
+  c:disengage()
+  local reads=scene.reads
+  item.id=94003
+  assert(picker:approach(me,safe) and #calls.moves==2 and scene.reads==reads,
+    'ordinary loot frames need no native motion snapshot')
+end
+
+for _,case in ipairs{'pending','stationary','stall','expired','arrived','new hazard','invalidated','preempted','retry'} do
+  local c,me,scene,plan=retained_leg_fixture()
+  advance_leg(me,scene,160,0.25)
+  if case=='pending' then
+    plan.issued,plan.exact_leg=nil,nil
+  elseif case=='stationary' then me.x=0
+  elseif case=='stall' then advance_leg(me,scene,600,0.25)
+  elseif case=='expired' then advance_leg(me,scene,640,1)
+  elseif case=='arrived' then me.x=2
+  elseif case=='new hazard' then
+    c.ground_hazards={{x=2,y=0}}
+    map.hazard_clear=function(_,_,x) return x<2 end
+  elseif case=='invalidated' then scene.motion.map_revision=10
+  elseif case=='preempted' then c:disengage()
+  elseif case=='retry' then c.escape_retry_until=scene.now+400 end
+  assert(not c:holds_checked_leg(me) and scene.sends==1 and c.last_action==10000,case)
+end
+
 do
   local c,me,calls=scenario(false,{{x=10,y=0,priority=100},{x=2,y=0}})
   c.target_id,c.target_life,c.target_progress=1,100,10000
@@ -749,7 +1507,7 @@ do
   local queries=0
   map.safe_spot=function(o)
     queries=queries+1
-    assert(o.missiles and o.radius==8 and o.occupied==1.5,'NN sidesteps use native searches with monster clearance')
+    assert(o.missiles and o.radius==60 and o.occupied==1 and o.risk,'NN sidesteps use native searches rated by risk')
     return {found=true,x=0,y=2,path={{x=0,y=1},{x=0,y=2}},danger_here=2,danger_there=0,
       missile_here=2,missile_there=0}
   end
@@ -1075,6 +1833,48 @@ local function escape_scenario()
   return c,me,calls,function(ms) t=ms end
 end
 
+for _,method in ipairs{'dodge','follow_plan'} do
+  for _,case in ipairs{{name='break',blocker=true,claimed=true},{name='no blocker'},
+    {name='refused break',blocker=true,refused=true}} do
+    local c,me,calls=scenario(true,{})
+    local blocker={id=7,x=-1,y=0,mode=0,operate=5,name='Barrel'}
+    local interactions=0
+    game.units=function(kind) return kind=='object' and case.blocker and {blocker} or {} end
+    act.interact=function(unit)
+      assert(unit==blocker); interactions=interactions+1
+      if case.refused then return false end
+    end
+    c.observe_missiles=function() end; c.ground_clear=function() return true end
+    c.plan={path={{x=-4,y=0}},since=9000,why='test escape'}
+    c.escape_progress={x=me.x,y=me.y,at=9000,requested=10000}
+    local claimed,movement_issued=c[method](c,me)
+    assert(claimed==(case.claimed or false) and interactions==(case.blocker and 1 or 0)
+      and #calls.moves==0 and #calls.casts==0,
+      method..' must claim a dispatched blocker interaction, and yield a '..case.name..' stall')
+    if method=='follow_plan' then assert(movement_issued==false,'blocker handling is not a movement dispatch') end
+    assert(not c.plan and not c.escape_progress)
+    assert(c.last_action==(case.claimed and 10000 or 0),
+      'only a dispatched blocker interaction consumes combat action pacing')
+  end
+end
+
+do -- maintenance cannot hide an exclusive self-buff request from its caller
+  local c,me=scenario(true,{})
+  me.stat_points,me.skill_points=0,0
+  c.buff=function() error('upkeep must not execute buffs') end
+  c:upkeep(me)
+end
+
+for _,pending in ipairs{0,1,2} do
+  local c,me,calls=scenario(true,{})
+  c.build.buffs={'Frozen Armor'}; me.right_skill=40
+  game.skills=function() return {{name='Frozen Armor',id=40,level=1,mana=5,usable=true}} end
+  game.skill_info=function() return {state=102} end
+  game.motion=function() return {pending_action=pending,queued_action=2,active=false} end
+  assert(c:buff(me)==(pending==0) and #calls.casts==(pending==0 and 1 or 0) and #calls.moves==0,
+    'optional buffs must yield to any nonzero native deferred request, even without an active path')
+end
+
 do
   local c,me,calls,time=escape_scenario()
   c:fight(me,12)
@@ -1219,6 +2019,22 @@ do
   c:upkeep(me)
   assert(not c.target_id and c:fight(me,12)=='clear' and #calls.casts==0 and #calls.moves==0,
     'town engagement cleanup must leave an initially targetless combat object valid')
+end
+
+do -- Held where she stands: until she moves off the spot, leaves the area, or five seconds pass.
+  local c,me=scenario(true,{})
+  local t=10000
+  charon.now=function() return t end
+  me.x,me.y,me.area=10.5,10.5,4
+  assert(not c:is_pinned(me))
+  c.pinned={x=10.5,y=10.5,area=4,at=t}
+  assert(c:is_pinned(me))
+  me.x=10.9; assert(c:is_pinned(me),'a shuffle within the progress distance is still held')
+  me.x=11.5; assert(not c:is_pinned(me) and not c.pinned,'walking off ends it')
+  me.x=10.5; c.pinned={x=10.5,y=10.5,area=4,at=t}
+  me.area=5; assert(not c:is_pinned(me),'another area ends it')
+  me.area=4; c.pinned={x=10.5,y=10.5,area=4,at=t}
+  t=t+5001; assert(not c:is_pinned(me),'the way out is tried afresh after five seconds')
 end
 
 value.priority=saved_priority

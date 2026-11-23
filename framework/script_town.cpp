@@ -10,6 +10,7 @@
 #include "headers/common.h"
 #include "headers/script_game.h"
 #include "headers/script_host.h"
+#include "headers/mercenary_equip_send.h"
 #include <cmath>
 
 namespace ScriptTown {
@@ -29,6 +30,11 @@ auto const TransactionPrice = reinterpret_cast<int(__stdcall*)(Unit* buyer, Unit
 auto const RepairAllPrice = reinterpret_cast<int(__stdcall*)(void* game, Unit* player, int npcClass, int difficulty, void* quests, void* callback)>(0x62FE60);
 auto const GetMercAct = reinterpret_cast<int(__fastcall*)(BOOL expansion, int classId, uint32_t nameId)>(0x663750);
 auto const RollMercStats = reinterpret_cast<BOOL(__fastcall*)(int expansion, Unit* player, int seed, int act, int difficulty, void* out)>(0x6637F0);
+// The Hireling.txt rows of an act and difficulty, one after another: the
+// first with `previous` null, null after the last (0x656580: four arguments
+// on the stack, purged by the callee; it adds one to act and difficulty itself).
+struct HirelingRow;
+auto const NextHirelingRow = reinterpret_cast<const HirelingRow*(__stdcall*)(int expansion, int act, int difficulty, const HirelingRow* previous)>(0x656580);
 
 void* QuestRecord() {
     return *reinterpret_cast<void**>(0x7C0D43);
@@ -90,6 +96,43 @@ void SendTransaction(uint8_t opcode, uint32_t a, uint32_t b, uint32_t c, uint32_
 // observed in game. Extend per act as vendors are confirmed.
 bool Trades(int classId) {
     return classId == 148 || classId == 154 || classId == 147;
+}
+
+// Match the client-owned speaker before accepting any underlying menu flag.
+int TownDialog(lua_State* L) {
+    RequirePlayer();
+    const uint32_t guid = ArgGuid(L, 1);
+    if (LeavingGame()) return 0;
+    if (IsScrollingTextActive()) {
+        Unit* speaker = GetTextSpeaker();
+        if (speaker && speaker->type == UnitType::Monster && speaker->guid == guid) {
+            lua_pushliteral(L, "speech");
+            return 1;
+        }
+        return 0;
+    }
+    Unit* npc = GetInteractedNpc();
+    if (!npc || npc->guid != guid) return 0;
+    if (UIOpen(ShopFlag)) lua_pushliteral(L, "shop");
+    else if (UIOpen(NpcMenuFlag)) lua_pushliteral(L, "menu");
+    else return 0;
+    return 1;
+}
+
+int TownDismiss(lua_State* L) {
+    RequirePlayer();
+    const uint32_t guid = ArgGuid(L, 1);
+    bool dismissed = false;
+    if (!LeavingGame() && IsScrollingTextActive()) {
+        Unit* speaker = GetTextSpeaker();
+        if (speaker && speaker->type == UnitType::Monster && speaker->guid == guid &&
+            GameTickCount() - *TextInputRegisteredAt >= 100) {
+            // Dispatch synchronously: a posted Escape can outlive the speech and pause.
+            dismissed = DismissScrollingText() != 0;
+        }
+    }
+    lua_pushboolean(L, dismissed);
+    return 1;
 }
 
 // town.trade(npc) -> bool: choose Trade (or Trade/Repair) in the open menu of a vendor.
@@ -234,18 +277,53 @@ struct PetRecord {
     int32_t type;         // 04 7 = mercenary
     uint32_t guid;        // 08
     uint32_t owner;       // 0C
-    int32_t level;        // 10
+    int32_t area;         // 10 the level she is on (D2RosterPetStrc.eLevelId; read as her character level until 2026-11-15)
     uint8_t pad14[0x1C - 0x14];
     int32_t lifePercent;  // 1C
     BOOL removed;         // 20
-    uint8_t pad24[0x30 - 0x24];
+    int32_t seed;         // 24 what the hireling was rolled from (AddRosterPetMerc, 0x478BB0)
+    int32_t nameId;       // 28 her name's string
+    uint8_t pad2C[0x30 - 0x2C];
     PetRecord* next;      // 30
+};
+// Hireling.txt in memory (D2HirelingTxt, 0x118 bytes a row).
+struct HirelingRow {
+    uint8_t pad00[0x04];
+    int32_t id;           // 04 what RollMercStats reports as the hireling's id
+    uint8_t pad08[0x78 - 0x08];
+    int32_t skills[6];    // 78 Skills.txt ids; unused entries are negative
+    uint8_t pad90[0x118 - 0x90];
 };
 #pragma pack(pop)
 static_assert(sizeof(HireOffer) == 0x10 && sizeof(HireData) == 0x3A, "hire layouts");
-static_assert(offsetof(PetRecord, next) == 0x30, "pet roster layout");
+static_assert(offsetof(PetRecord, seed) == 0x24 && offsetof(PetRecord, nameId) == 0x28
+    && offsetof(PetRecord, next) == 0x30, "pet roster layout");
+static_assert(offsetof(HirelingRow, id) == 0x04 && offsetof(HirelingRow, skills) == 0x78
+    && sizeof(HirelingRow) == 0x118, "hireling row layout");
 
-// town.hire_offers() -> { {index, name, cost, level, life}, ... } from the last hire list received.
+// Adds `hireling` (the Hireling.txt row's id) and `skills` (its Skills.txt
+// ids) to the table on top of the stack: what kind of hireling the game
+// rolls from `seed`, which is how a Fire Arrow Rogue is told from a Cold
+// Arrow one. The row is the one RollMercStats (0x6637F0) picked, found again
+// among the rows of the act and difficulty by its id.
+void SetHirelingKind(lua_State* L, BOOL expansion, int act, int id) {
+    Script::SetField(L, "hireling", id);
+    lua_newtable(L);
+    int count = 0, guard = 0;
+    for (const HirelingRow* row = NextHirelingRow(expansion, act, Difficulty(), nullptr); row && guard++ < 64;
+        row = NextHirelingRow(expansion, act, Difficulty(), row)) {
+        if (row->id != id) continue;
+        for (int skill : row->skills) {
+            if (skill < 0) continue;
+            lua_pushinteger(L, skill);
+            lua_rawseti(L, -2, ++count);
+        }
+        break;
+    }
+    lua_setfield(L, -2, "skills");
+}
+
+// town.hire_offers() -> { {index, name, cost, level, life, hireling, skills}, ... } from the last hire list received.
 int TownHireOffers(lua_State* L) {
     Unit* player = RequirePlayer();
     const HireOffer* offers = reinterpret_cast<const HireOffer*>(0x7C0C85);
@@ -264,6 +342,7 @@ int TownHireOffers(lua_State* L) {
         Script::SetField(L, "cost", data.cost);
         Script::SetField(L, "level", data.level);
         Script::SetField(L, "life", data.life);
+        SetHirelingKind(L, expansion, act, data.id);
         lua_rawseti(L, -2, ++index);
     }
     return 1;
@@ -284,7 +363,9 @@ int TownHire(lua_State* L) {
     return 0;
 }
 
-// town.mercenary() -> { id, class_id, level, life_percent, dead } for our hireling, or nil.
+// town.mercenary() -> { id, class_id, area, life_percent, dead, near, hireling, skills } for our hireling, or nil.
+// (hireling and skills by the rows of the difficulty she is in now. Her character level and
+// the rest of what she is are the unit's: game.unit('monster', id), while she is in sight.)
 int TownMercenary(lua_State* L) {
     Unit* player = RequirePlayer();
     int guard = 0;
@@ -293,16 +374,184 @@ int TownMercenary(lua_State* L) {
         lua_newtable(L);
         Script::SetField(L, "id", double(pet->guid));
         Script::SetField(L, "class_id", pet->classId);
-        Script::SetField(L, "level", pet->level);
+        Script::SetField(L, "area", pet->area);
         Script::SetField(L, "life_percent", pet->lifePercent < 0 ? 0 : pet->lifePercent > 100 ? 100 : pet->lifePercent);
         Script::SetField(L, "dead", pet->removed != FALSE);
+        // Whether she stands where the server takes gear from the cursor to her: in the
+        // player's room or one in its list of neighbours (SCMD_0x61_MercEquipItem 0x54D430
+        // asks AreUnitsInNeighboredRooms 0x65A590 and otherwise ignores the request without
+        // an answer). The client holds the same lists (Room1.nearRooms, nearCount).
+        bool beside = false;
+        if (pet->removed == FALSE) {
+            Unit* merc = FindUnit(UnitType::Monster, pet->guid);
+            Room1* mine = UnitRoom(player);
+            Room1* hers = merc ? UnitRoom(merc) : nullptr;
+            if (mine && hers) {
+                beside = mine == hers;
+                for (int i = 0; !beside && mine->nearRooms && i < mine->nearCount && i < 64; ++i)
+                    beside = mine->nearRooms[i] == hers;
+            }
+        }
+        Script::SetField(L, "near", beside);
+        HireData data = {};
+        const BOOL expansion = *ExpansionGame;
+        const int act = GetMercAct(expansion, pet->classId, (uint32_t)pet->nameId & 0xFFFF);
+        if (RollMercStats(expansion, player, pet->seed, act, Difficulty(), &data)) SetHirelingKind(L, expansion, act, data.id);
         return 1;
     }
     return 0;
 }
 
+// Our living hireling's unit, while the client has her in sight; or null.
+Unit* OurHireling(Unit* player) {
+    int guard = 0;
+    for (const PetRecord* pet = *reinterpret_cast<PetRecord* const*>(0x7BB5BC); pet && guard++ < 64; pet = pet->next) {
+        if (pet->type == 7 && pet->owner == player->guid && pet->removed == FALSE) return FindUnit(UnitType::Monster, pet->guid);
+    }
+    return nullptr;
+}
+
+// Whether a hireling may wear an item, by the check her own inventory screen
+// makes before it lets a click through (INV_CanHirelingEquipItem, 0x48B290:
+// the hireling on the stack, the item in EBX, four flags written through EDI,
+// RET 4): an expansion game, the item identified and not broken, armour or a
+// helm for any of them and a bow for a Rogue, and the item's requirements
+// met by her (ITEM_CheckEquipRequirements against the hireling).
+int HirelingCanWear(Unit* hireling, Unit* item) {
+    const DWORD function = 0x48B290;
+    uint32_t flags = 0;
+    uint32_t* written = &flags;
+    int result = 0;
+    __asm {
+        push ebx
+        push edi
+        mov ebx, item
+        mov edi, written
+        push hireling
+        call function
+        mov result, eax
+        pop edi
+        pop ebx
+    }
+    return result;
+}
+
+// town.mercenary_wears(item) -> bool: whether our hireling may wear the item
+// (anywhere the client knows it: her pack, a shop, the ground). Reads only.
+int TownMercenaryWears(lua_State* L) {
+    Unit* player = RequirePlayer();
+    Unit* item = FindUnit(UnitType::Item, ArgGuid(L, 1));
+    if (!item) throw Script::Error("item not found");
+    Unit* hireling = OurHireling(player);
+    lua_pushboolean(L, hireling && HirelingCanWear(hireling, item) != 0);
+    return 1;
+}
+
+// town.mercenary_equip() -> bool: hand the cursor item to our hireling, as a
+// click on her inventory screen does once its check has passed (0x48B7C0:
+// request 0x61 with a zero; the server puts the item where it goes, and what
+// she wore there comes back on the cursor). False, with nothing sent, when
+// she may not wear it or is not in sight.
+int TownMercenaryEquip(lua_State* L) {
+    auto* host = Script::HostFor(L);
+    Unit* player = RequirePlayer();
+    Unit* held = player->inventory ? player->inventory->cursorItem : nullptr;
+    if (!held) throw Script::Error("the cursor holds no item");
+    Unit* hireling = OurHireling(player);
+    const bool wears = hireling && HirelingCanWear(hireling, held) != 0;
+    if (wears) {
+        const uint64_t game = Scripting::CurrentGameId();
+        const uint32_t frame = *ClientFrame, playerId = player->guid, hirelingId = hireling->guid, itemId = held->guid;
+        const uint8_t packet[3] = { 0x61, 0, 0 };
+        const char* transport;
+        {
+            MercenaryEquipSend submission;
+            SendPacket(packet, sizeof(packet));
+            transport = submission.Status();
+        }
+        if (host) host->Log("mercenary-equip: game=" + std::to_string(game) + " frame=" + std::to_string(frame)
+            + " player=" + std::to_string(playerId) + " hireling=" + std::to_string(hirelingId)
+            + " item=" + std::to_string(itemId) + " transport=" + transport);
+    }
+    lua_pushboolean(L, wears);
+    return 1;
+}
+
+// town.mercenary_drink() -> bool: give the potion on the cursor to our
+// hireling, as dropping it on her portrait does. The same request as handing
+// her an item (0x61 with a zero): the server uses a healing, thawing or
+// antidote potion on her and takes it off the cursor (MERC_CanEquipItem,
+// 0x54D230). False, with nothing sent, when the cursor item is none of those
+// (Misc.txt codes hp1 to hp5, yps, wms) or she is not in sight.
+int TownMercenaryDrink(lua_State* L) {
+    Unit* player = RequirePlayer();
+    Unit* held = player->inventory ? player->inventory->cursorItem : nullptr;
+    if (!held) throw Script::Error("the cursor holds no item");
+    const uint8_t* txt = GetItemsTxt((uint32_t)held->classId);
+    const bool potion = txt && ((txt[0x80] == 'h' && txt[0x81] == 'p' && txt[0x82] >= '1' && txt[0x82] <= '5')
+        || memcmp(txt + 0x80, "yps", 3) == 0 || memcmp(txt + 0x80, "wms", 3) == 0);
+    const bool given = potion && OurHireling(player) != nullptr;
+    if (given) {
+        const uint8_t packet[3] = { 0x61, 0, 0 };
+        SendPacket(packet, sizeof(packet));
+    }
+    lua_pushboolean(L, given);
+    return 1;
+}
+
+// town.mercenary_unequip(slot): take what our hireling wears in a body slot
+// onto the empty cursor, as a click on that slot of her screen does (request
+// 0x61 with the slot: 1 head, 3 body, 4 and 5 her hands).
+int TownMercenaryUnequip(lua_State* L) {
+    Unit* player = RequirePlayer();
+    if (player->inventory && player->inventory->cursorItem) throw Script::Error("the cursor already holds an item");
+    const int slot = Script::ArgInt(L, 1);
+    if (slot < 1 || slot > 10) throw Script::Error("body location must be 1 to 10");
+    if (!OurHireling(player)) throw Script::Error("no hireling in sight");
+    const uint8_t packet[3] = { 0x61, (uint8_t)slot, 0 };
+    SendPacket(packet, sizeof(packet));
+    return 0;
+}
+
+// The hireling she has lost, as the server told the client (packet 0x9B,
+// handled at 0x45EAC0 by SetPlayersMercInfo, 0x4B6980): her name's string,
+// 0xFFFF with none to bring back, and what bringing her back costs. A
+// hireling who died in an earlier game is in no roster: this is all the
+// client has of her.
+auto const DeadHirelingName = reinterpret_cast<const uint16_t*>(0x725494);
+auto const DeadHirelingCost = reinterpret_cast<const int32_t*>(0x7C0DD0);
+
+// town.dead_mercenary() -> { cost } when we have a dead hireling to bring back, or nil.
+int TownDeadMercenary(lua_State* L) {
+    RequirePlayer();
+    if (*DeadHirelingName == 0xFFFF) return 0;
+    lua_newtable(L);
+    Script::SetField(L, "cost", *DeadHirelingCost);
+    return 1;
+}
+
+// town.resurrect(npc): ask the hireling NPC whose menu is open to bring our
+// dead hireling back, for the gold it costs. What the menu's own option
+// sends (NPCMENU_RequestMercResurrect, 0x4B1DD0): request 0x62 with the
+// NPC's id. The menu's wait dialog is not put up, so the server's answer
+// (0x2A) finds the menu in its ordinary state and does nothing with it
+// (NPCMENU_HandleTradePacket, 0x4B6390): the script sees the outcome in
+// town.mercenary() on a later tick.
+int TownResurrect(lua_State* L) {
+    RequirePlayer();
+    Unit* npc = ArgNpc(L, 1);
+    if (!UIOpen(NpcMenuFlag)) throw Script::Error("talk to the hireling NPC first");
+    if (*DeadHirelingName == 0xFFFF) throw Script::Error("no dead hireling to bring back");
+    uint8_t packet[5] = { 0x62 };
+    memcpy(packet + 1, &npc->guid, 4);
+    SendPacket(packet, sizeof(packet));
+    return 0;
+}
+
 const bool registered = (Script::RegisterModule(Script::InGame, [](lua_State* L) {
     static const luaL_Reg functions[] = {
+        { "dialog", Script::Bind<TownDialog> },
+        { "dismiss", Script::Bind<TownDismiss> },
         { "trade", Script::Bind<TownTrade> },
         { "close", Script::Bind<TownClose> },
         { "respec", Script::Bind<TownRespec> },
@@ -314,6 +563,12 @@ const bool registered = (Script::RegisterModule(Script::InGame, [](lua_State* L)
         { "hire_offers", Script::Bind<TownHireOffers> },
         { "hire", Script::Bind<TownHire> },
         { "mercenary", Script::Bind<TownMercenary> },
+        { "dead_mercenary", Script::Bind<TownDeadMercenary> },
+        { "mercenary_wears", Script::Bind<TownMercenaryWears> },
+        { "mercenary_equip", Script::Bind<TownMercenaryEquip> },
+        { "mercenary_drink", Script::Bind<TownMercenaryDrink> },
+        { "mercenary_unequip", Script::Bind<TownMercenaryUnequip> },
+        { "resurrect", Script::Bind<TownResurrect> },
         { nullptr, nullptr },
     };
     lua_newtable(L);

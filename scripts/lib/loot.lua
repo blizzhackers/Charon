@@ -7,17 +7,29 @@
 -- Takes supplies and runes, plus client-quoted vendor loot worth at least two
 -- mana potions and one potion per inventory cell. Known early vendor items
 -- remain the fallback when a quote is unavailable.
+--
+-- loot.trace, when a recorder sets it (the training harness does), is told
+-- what was judged and why: trace(event, item, wanted, reason, terms, picker),
+-- event 'judged', 'abandoned', 'requested' or 'picked'. `reason` comes back
+-- from loot.sellable and loot:wanted as their second result. Nothing here
+-- reads what the recorder does with it.
 
 local world = require 'lib.world'
 local move = require 'lib.move'
 local stamina = require 'lib.stamina'
+local supplies = require 'lib.supplies'
+local intent = require 'lib.intent'
 
 local loot = {}
 loot.__index = loot
 
 local INVENTORY_CELLS = 40 -- 10 x 4
 local KEEP_FREE = 4        -- leave room for potions bought later
-local MIN_SALE, GOLD_PER_CELL = 120, 60 -- at least two mana potions total, one per occupied cell
+-- A mana potion's worth for each cell it takes: a mana potion costs 60 and takes a cell, so what is picked
+-- up sells evenly for the potions that would lie in its place (the maintainer, 2026-11-15: "the 60 per cell
+-- can stay, since that's how much mana potions cost"; "just drop the 120 minimum overall, it works itself
+-- out naturally"). Until then nothing under 120 gold was picked up to sell, whatever its size.
+local MIN_SALE, GOLD_PER_CELL = 60, 60
 local OPENING_SALE, OPENING_PER_CELL = 60, 20 -- modest drops can fund the first mana reserve
 local VALUABLE_SALE = 600  -- ten minor mana potions justify a wider pickup radius
 local QUOTE_MS = 1000      -- stacks and quest discounts can change while an item stays loaded
@@ -31,6 +43,9 @@ local IGNORE_MS = 60000   -- retry a failed identity after the client has had ti
 local MAX_PENDING = 64    -- bound tracking even when loaded drops keep changing
 local last_pickup, retry_after = 0, {}
 local observed_frame, observed_gold
+-- What the last sale judgement weighed (quote, opening branch, minimum sale, price a
+-- cell), handed to loot.trace beside the reason; the record's, never read here.
+local terms = {}
 
 local function carried(item)
   return item and (item.location == 'belt' or item.location == 'equipped'
@@ -55,7 +70,7 @@ local function observe_pickups(me)
     if now >= request.expires then
       retry_after[id] = nil
     elseif request.pending then
-      inventory = inventory or game.items()
+      inventory = inventory or (game.inventory_slots or game.items)()
       local owned
       for _, item in ipairs(inventory) do
         if item.id == id then owned = item; break end
@@ -63,6 +78,7 @@ local function observe_pickups(me)
       if carried(owned) and owned.code == request.code
         and (not request.class_id or owned.class_id == request.class_id) then
         pickup_log('ack carried', id, request, me)
+        if loot.trace then loot.trace('picked', owned, true, 'carried', nil, nil) end
         retry_after[id] = nil
       else
         if request.code == 'gld' and not request.suppressed then gold_pending = gold_pending + 1 end
@@ -123,6 +139,14 @@ function loot.sell_value(item)
   if cached and charon.now()-cached.at < QUOTE_MS and cached.class_id == item.class_id
     and cached.identified == item.identified then return cached.value end
   local value = town.sell_value(item)
+  -- What stacks is judged by what a full stack of it fetches, not by what is
+  -- left in this one (the maintainer, 2026-11-15: "we can also judge
+  -- stackable items by their 'max stack value' instead of the current
+  -- value"; "some stackable items will be worth picking up now, which might
+  -- result in more income").
+  if value and (item.max_stack or 0) > 0 and (item.quantity or 0) > 0 and item.quantity < item.max_stack then
+    value = value * item.max_stack / item.quantity
+  end
   if value then quotes[item.id] = {class_id=item.class_id,identified=item.identified,value=value,at=charon.now()} end
   return value
 end
@@ -130,7 +154,7 @@ end
 -- Inventory cells in use (page 0 only).
 function loot.used_cells()
   local used = 0
-  for _, item in ipairs(game.items()) do
+  for _, item in ipairs((game.inventory_slots or game.items)()) do
     if item.location == 'container' and item.page == 0 then used = used + (item.width or 1) * (item.height or 1) end
   end
   return used
@@ -138,19 +162,26 @@ end
 
 function loot.supply_count(code)
   local count = 0
-  for _, item in ipairs(game.items()) do
+  for _, item in ipairs((game.inventory_slots or game.items)()) do
     if item.location == 'container' and item.page == 0 and item.code == code then count = count + 1 end
   end
   return count
 end
 
 -- Judge value per inventory cell, protecting supplies and rune keepers first.
+-- The second result is the reason, in words a tool can group on.
 function loot.sellable(item)
   -- What she is about to put on is not for sale (loot.wear, set by the bot from lib/gear).
-  if loot.wear and loot.wear(item) then return false end
-  if loot.SUPPLIES[item.code] then return loot.supply_count(item.code) > loot.SUPPLIES[item.code] end
-  if loot.POTIONS_AND_GOLD[item.code] or loot.rune(item) or item.code=='tsc' or item.code=='isc' then return false end
+  if loot.wear and loot.wear(item) then return false, 'kept to wear' end
+  if loot.SUPPLIES[item.code] then
+    if loot.supply_count(item.code) > loot.SUPPLIES[item.code] then return true, 'surplus supply' end
+    return false, 'supply kept'
+  end
+  if loot.POTIONS_AND_GOLD[item.code] or loot.rune(item) or item.code=='tsc' or item.code=='isc' or item.code=='ibk' then
+    return false, 'not a kind she sells'
+  end
   local value = loot.sell_value(item)
+  terms.quote = value
   if value then
     local me = game.me and game.me()
     -- Already-carried vendor loot has no pickup detour or extra space cost.
@@ -159,20 +190,29 @@ function loot.sellable(item)
       and (me.gold or 0) + (me.stash_gold or 0) < 300
     if opening and not held then
       local mana = 0
-      for _, held in ipairs(game.items()) do
+      for _, held in ipairs((game.inventory_slots or game.items)()) do
         if carried(held) and world.potion_kind(held.code) == 'mp' then mana = mana + 1 end
       end
       opening = mana < 4
     end
-    return value >= math.max(opening and OPENING_SALE or MIN_SALE,
-      (opening and OPENING_PER_CELL or GOLD_PER_CELL) * (item.width or 1) * (item.height or 1))
+    -- (loot.min_sale and loot.gold_per_cell, when a build sets them, stand in
+    -- for the defaults: see builds.lua, loot_sale.)
+    local minimum = opening and OPENING_SALE or loot.min_sale or MIN_SALE
+    local per_cell = opening and OPENING_PER_CELL or loot.gold_per_cell or GOLD_PER_CELL
+    terms.opening, terms.min_sale, terms.per_cell = opening and true or false, minimum, per_cell
+    if value < minimum then return false, 'under the minimum sale' end
+    if value < per_cell * (item.width or 1) * (item.height or 1) then return false, 'under the per-cell price' end
+    return true, 'to sell'
   end
-  if loot.JEWELRY[item.code] or VENDOR_WEAPONS[item.code] or (item.staff_mods and not item.class_only) then return true end
-  return (item.quality or 0) >= 4 and (item.width or 9) * (item.height or 9) <= 4
+  if loot.JEWELRY[item.code] or VENDOR_WEAPONS[item.code] or (item.staff_mods and not item.class_only) then
+    return true, 'to sell unquoted: a known kind'
+  end
+  if (item.quality or 0) >= 4 and (item.width or 9) * (item.height or 9) <= 4 then return true, 'to sell unquoted: small magic' end
+  return false, 'no quote and not a known kind'
 end
 
 function loot.new(radius)
-  return setmetatable({ radius = radius or 12, ignored = {}, mover = move.new() }, loot)
+  return setmetatable({ radius = radius or 12, ignored = {}, mover = move.new({purpose = 'loot:route'}) }, loot)
 end
 
 -- Runes (r01 El .. r33 Zod): one cell each, kept for runewords, not sold.
@@ -180,30 +220,39 @@ function loot.rune(item)
   return item.code ~= nil and item.code:match('^r%d%d$') ~= nil
 end
 
+-- The second result is the reason, in words a tool can group on.
 function loot:wanted(item, free)
+  terms.quote, terms.opening, terms.min_sale, terms.per_cell = nil, nil, nil, nil
   if loot.SUPPLIES[item.code] then
-    return free >= (item.width or 1) * (item.height or 1)
-      and loot.supply_count(item.code) < loot.SUPPLIES[item.code]
+    if free < (item.width or 1) * (item.height or 1) then return false, 'no room' end
+    if loot.supply_count(item.code) >= loot.SUPPLIES[item.code] then return false, 'supply cap reached' end
+    return true, 'supply'
   end
-  if item.code == 'tsc' then return free >= 1 and loot.supply_count('tsc') < 1 end
-  if item.code == 'gld' then return true end
+  if item.code == 'tsc' then
+    if free < 1 then return false, 'no room' end
+    if loot.supply_count('tsc') >= 1 then return false, 'supply cap reached' end
+    return true, 'supply'
+  end
+  if item.code == 'gld' then return true, 'gold' end
   if loot.POTIONS_AND_GOLD[item.code] then
-    local prefix, count = item.code:sub(1, 2), 0
-    for _, carried in ipairs(game.items()) do
-      if (carried.location == 'belt' or (carried.location == 'container' and carried.page == 0))
-        and loot.POTIONS_AND_GOLD[carried.code] and carried.code:sub(1, 2) == prefix then
-        count = count + 1
-      end
-    end
-    return count < POTION_CAPS[prefix] and (free >= 1 or not world.starter_belt_full())
+    local kind = item.code:sub(1, 2)
+    if supplies.carried()[kind] >= POTION_CAPS[kind] then return false, 'potion cap reached' end
+    if free < 1 and world.starter_belt_full() then return false, 'no room' end
+    return true, 'potion'
   end
-  if loot.rune(item) then return free >= 1 end
+  if loot.rune(item) then
+    if free < 1 then return false, 'no room' end
+    return true, 'rune'
+  end
   -- What may turn out better than what she wears (loot.candidate, set by the
   -- bot from lib/gear): picked up to be read and weighed, and sold if not.
   if loot.candidate and loot.candidate(item) and (item.width or 1) * (item.height or 1) <= free - KEEP_FREE then
-    return true
+    return true, 'to wear'
   end
-  return loot.sellable(item) and (item.width or 1) * (item.height or 1) <= free - KEEP_FREE
+  local sellable, why = loot.sellable(item)
+  if not sellable then return false, why end
+  if (item.width or 1) * (item.height or 1) > free - KEEP_FREE then return false, 'no room' end
+  return true, why
 end
 
 function loot:nearby(me, maximum, accept, ready_only)
@@ -214,8 +263,16 @@ function loot:nearby(me, maximum, accept, ready_only)
     if request and (request.code ~= item.code or (request.class_id and request.class_id ~= item.class_id)) then
       retry_after[item.id], request = nil, nil
     end
-    if item.location ~= 'ground' or (self.ignored[item.id] or 0) >= charon.now()
-      or (request and (request.suppressed or (ready_only and request.after > charon.now()))) then return false end
+    if item.location ~= 'ground' then return false end
+    if (self.ignored[item.id] or 0) >= charon.now() then
+      if loot.trace then loot.trace('judged', item, false, 'ignored after a failed approach', nil, self) end
+      return false
+    end
+    if request and request.suppressed then
+      if loot.trace then loot.trace('judged', item, false, 'ignored after unconfirmed pickups', nil, self) end
+      return false
+    end
+    if request and ready_only and request.after > charon.now() then return false end
     local distance = world.distance(me, item)
     if maximum and distance > maximum then return false end
     if distance > self.radius then
@@ -225,13 +282,16 @@ function loot:nearby(me, maximum, accept, ready_only)
         or not map.line_of_sight(me.x, me.y, item.x, item.y) then return false end
     end
     free = free or INVENTORY_CELLS - loot.used_cells()
-    return self:wanted(item, free) and (not accept or accept(item)) and (request ~= nil or tracking_slot())
+    local wanted, why = self:wanted(item, free)
+    if loot.trace then loot.trace('judged', item, wanted, why, terms, self) end
+    return wanted and (not accept or accept(item)) and (request ~= nil or tracking_slot())
   end)
 end
 
 function loot:pickup(item, nearby_only)
   local me = game.me and game.me()
   observe_pickups(me)
+  if supplies.cursor_owned(me) then return false end
   local now = charon.now()
   local request = retry_after[item.id]
   if now - last_pickup < PICKUP_MS or (request and (request.suppressed or request.after > now)) then return false end
@@ -244,9 +304,11 @@ function loot:pickup(item, nearby_only)
   request.at, request.after, request.expires = now, now + RETRY_MS, now + IGNORE_MS
   request.code, request.class_id, request.x, request.y = item.code, item.class_id, item.x, item.y
   request.gold = me and me.gold
+  intent.purpose, intent.step = 'loot:pickup', request.attempts > 1 and 'resend' or nil
   local sent = act.pickup(item, false, nearby_only)
   request.pending, request.timed_out = true, false
   pickup_log(sent == false and 'request refused' or 'request sent', item.id, request, me)
+  if loot.trace then loot.trace('requested', item, sent ~= false, sent == false and 'refused' or 'sent', request, self) end
   if sent == false then return false end
   last_pickup = now
   return true
@@ -255,16 +317,17 @@ end
 -- Pickup packets can accompany a cast or movement; never ask the mover to stop.
 function loot:grab(me)
   observe_pickups(me)
-  if me.in_town or me.alive == false or me.cursor_item or charon.now() - last_pickup < PICKUP_MS then return false end
+  if me.in_town or me.alive == false or me.cursor_item or supplies.cursor_owned(me)
+    or charon.now() - last_pickup < PICKUP_MS then return false end
   local item = self:nearby(me, GRAB_RANGE, nil, true)
   return item and self:pickup(item, true) or false
 end
 
 -- The caller proves a short straight corridor safe again on every tick.
--- No route or door detour is retained when combat needs to take over.
+-- A caller's can_walk guard applies only to the approach, after nearby pickup.
 function loot:approach(me, safe)
   observe_pickups(me)
-  if me.in_town or me.alive == false or me.cursor_item then return false end
+  if me.in_town or me.alive == false or me.cursor_item or supplies.cursor_owned(me) then return false end
   local item, distance = self:nearby(me, nil, safe, true)
   if not item then self.approach_id = nil; return false end
   if distance <= GRAB_RANGE then
@@ -273,16 +336,18 @@ function loot:approach(me, safe)
     if last_pickup > 0 and charon.now() - last_pickup < PICKUP_MS then return true end
     return self:pickup(item, true)
   end
-  if not act.ready() then return false end
+  if not act.ready() or self.can_walk and not self.can_walk(me) then return false end
   local now = charon.now()
   local changed = self.approach_id ~= item.id
   if changed then self.approach_since = now end
   if now - self.approach_since > 12000 then
     self.ignored[item.id], self.approach_id = now + 60000, nil
+    if loot.trace then loot.trace('abandoned', item, false, 'approach timed out', nil, self) end
     return false
   end
   if changed or now - (self.approached_at or 0) >= APPROACH_MS then
     local step = math.min(APPROACH_STEP, distance)
+    intent.purpose, intent.step = 'loot:approach', not changed and 'resend' or nil
     if act.move(me.x+(item.x-me.x)*step/distance, me.y+(item.y-me.y)*step/distance, stamina.walk(me)) == false then return false end
     self.approached_at, self.approach_id = now, item.id
   end
@@ -293,6 +358,7 @@ end
 -- bars or walls are reached through the doorway, or given up when there is
 -- none) and picks it up.
 function loot:tick(me)
+  if supplies.cursor_owned(me) then return 'looting' end
   local item, d = self:nearby(me, nil, nil, true)
   if not item then return self:nearby(me) and 'looting' or 'done' end
   local now = charon.now()
@@ -302,10 +368,12 @@ function loot:tick(me)
     -- Behind bars or a wall: a pickup click would leave the client stuck.
     if not move.reachable(item.x, item.y, 3) then
       self.ignored[item.id] = now + 60000
+      if loot.trace then loot.trace('abandoned', item, false, 'unreachable', nil, self) end
       return 'looting'
     end
   elseif now - self.since > 12000 then
     self.ignored[item.id] = now + 60000
+    if loot.trace then loot.trace('abandoned', item, false, 'route timed out', nil, self) end
     self.mover:stop()
     return 'looting'
   end
@@ -316,6 +384,7 @@ function loot:tick(me)
   if d > 3 and not (arrived and d <= 4.5) then
     if arrived then
       self.ignored[item.id] = now + 60000
+      if loot.trace then loot.trace('abandoned', item, false, 'route ended short', nil, self) end
       self.mover:stop()
       return 'looting'
     end
@@ -323,10 +392,14 @@ function loot:tick(me)
       self.routed = item.id
       if self.mover:to(item.x, item.y) == 'failed' then
         self.ignored[item.id] = now + 60000
+        if loot.trace then loot.trace('abandoned', item, false, 'no route', nil, self) end
         return 'looting'
       end
     end
-    if self.mover:tick() == 'failed' then self.ignored[item.id] = now + 60000 end
+    if self.mover:tick() == 'failed' then
+      self.ignored[item.id] = now + 60000
+      if loot.trace then loot.trace('abandoned', item, false, 'route failed', nil, self) end
+    end
   elseif now - last_pickup >= PICKUP_MS then
     self.mover:stop()
     self:pickup(item, false)

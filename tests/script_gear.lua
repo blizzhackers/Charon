@@ -26,9 +26,14 @@ act = { equip_action = function(item, slot, ignore_requirements)
   if not (item.slots or {})[slot] then return 0 end
   if not ignore_requirements and item.needs and item.needs > me.strength then return 0 end
   local other = slot == RIGHT and LEFT or slot == LEFT and RIGHT or nil
-  if item.two_handed and other then
-    if worn_at(slot) and worn_at(other) then return 7 end
-    if worn_at(other) then return 2 end
+  if other then
+    -- INVENTORY_GetEquipSwapAction (0x63DD90): what the other hand holds comes
+    -- off too when the two cannot be held together, whichever of them is the
+    -- two-handed one.
+    local here, there = worn_at(slot), worn_at(other)
+    local together = not there or not (item.two_handed or there.two_handed)
+    if not here then return together and 1 or 2 end
+    return together and 5 or 7
   end
   return worn_at(slot) and 5 or 1
 end }
@@ -57,6 +62,18 @@ local function reset(list)
   items = list
   me = { id = 1, max_life = 60, max_mana = 40, strength = 10, stats = {},
     skills = { { id = 38, level = 3, base_level = 3, owner = -1 } } }
+end
+
+do -- a pick for defence does not take the weapon out of her hand; a pick for her attack may
+  local staff = item { code = 'sst', slots = hands(), two_handed = true, location = 'equipped', body_location = RIGHT,
+    stats = { [23] = { [0] = 1 }, [24] = { [0] = 5 } } }
+  local buckler = item { code = 'buc', slots = hands(), stats = { [DEFENSE] = { [0] = 6 } } }
+  reset { staff, buckler }
+  assert(gear:plan(me) == nil, 'a Buckler is not worn in place of the staff she clubs with, for its defence')
+  local wand = item { code = 'wnd', slots = hands(), stats = { [SINGLE] = { [38] = 1 } } }
+  reset { staff, buckler, wand }
+  local plan = gear:plan(me)
+  assert(plan and plan.item == wand and plan.gain == 'damage', 'a wand that adds to her attack takes the place of the staff all the same')
 end
 
 do -- damage leads: the staff that adds most to her attack
@@ -259,6 +276,25 @@ do -- no change is ever a gain over nothing: the thing worn is counted as worn
   staff.location, staff.body_location, bow.location, bow.body_location = 'container', nil, 'equipped', RIGHT
   assert(fighter:plan(me) == nil, 'and what came off is no gain over it in turn')
   assert(gear:plan(me, { [staff.id] = true }) == nil, 'nor is anything on the list of what has come off considered')
+end
+
+do -- a hireling's gear, item against item: her order is the sorceress's with attack speed where cast rate is
+  local short={id=901,stats={[23]={[0]=2},[24]={[0]=6}}}                 -- a plain bow
+  local long={id=902,stats={[23]={[0]=3},[24]={[0]=10}}}                 -- one that hits harder
+  local quick={id=903,stats={[23]={[0]=2},[24]={[0]=6},[93]={[0]=20}}}   -- the plain bow, faster
+  local hardy={id=904,stats={[7]={[0]=10*256},[93]={[0]=20}}}            -- a helm with life and speed
+  local sturdy={id=905,stats={[31]={[0]=40}}}                            -- a helm with defence
+  items={short,long,quick,hardy,sturdy}
+  local f=gear_lib.hireling_figures
+  assert(f(short).damage==4 and f(long).damage==6.5 and f(quick).speed==20 and f(hardy).life==10,'figures are read from the item')
+  local better,line=gear_lib.hireling_compare(f(long),f(quick))
+  assert(better==1 and line=='damage','the bow that hits harder comes before the faster one')
+  better,line=gear_lib.hireling_compare(f(quick),f(short))
+  assert(better==1 and line=='speed','between bows that hit alike, the faster')
+  better,line=gear_lib.hireling_compare(f(hardy),f(sturdy))
+  assert(better==1 and line=='speed','attack speed before life and defence, as cast rate is for her')
+  assert(gear_lib.hireling_compare(f(short),f(nil))==1,'anything is better than an empty slot')
+  assert(gear_lib.hireling_compare(f(short),f(short))==0,'and a thing is no better than itself')
 end
 
 print('gear comparison regressions passed')

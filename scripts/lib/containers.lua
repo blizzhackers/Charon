@@ -3,14 +3,16 @@
 -- lib.loot afterwards.
 --
 --   local containers = require('lib.containers').new(12)
---   if containers:nearby(me) then containers:tick(me) end  -- 'opening' or 'done'
+--   containers:tick(me)  -- 'opening', 'done' or 'deferred' (yield to the route)
 --
 -- Containers are recognised by their Objects.txt operate function, not by
 -- name; the ones that hurt (exploding barrels, trap objects) and the ones
 -- that need a key are left alone.
 
 local move = require 'lib.move'
+local action = require 'lib.action'
 local world = require 'lib.world'
+local intent = require 'lib.intent'
 
 local containers = {}
 containers.__index = containers
@@ -20,7 +22,7 @@ containers.OPERATE = {
   [1] = true,  -- chest (may release a monster)
   [3] = true,  -- chest
   [4] = true,  -- sparkly chest
-  [5] = true,  -- trapped chest (mild in Normal)
+  [5] = true,  -- barrel (object class 7 reads this in the Barracks and the Jail)
   [18] = true, -- destructible
   [19] = true, -- item drop (exceptional)
   [20] = true, -- item drop (corpses, bookshelves, ...)
@@ -34,7 +36,7 @@ local CLICK_MS = 800
 local CLICK_RANGE = 4
 
 function containers.new(radius)
-  return setmetatable({ radius = radius or 12, tried = {}, last = 0, mover = move.new() }, containers)
+  return setmetatable({ radius = radius or 12, tried = {}, last = 0, mover = move.new({purpose = 'container:route'}) }, containers)
 end
 
 -- Nearest unopened container within reach, and its distance.
@@ -45,9 +47,16 @@ function containers:nearby(me)
   end)
 end
 
-function containers:tick(me)
+function containers:tick(me, admit)
+  -- Its blocker may already have opened or disappeared from nearby().
+  if self.mover:owns_object() then
+    if self.mover:tick() == 'failed' and self.object then self.tried[self.object] = true end
+    return 'opening'
+  end
+  if admit == false then return 'done' end
   local object, d = self:nearby(me)
   if not object then return 'done' end
+  if action.interacting(2, object.id) then return 'deferred' end
   local now = charon.now()
   if self.object ~= object.id then
     self.object, self.since, self.clicks, self.routed = object.id, now, 0, false
@@ -82,6 +91,7 @@ function containers:tick(me)
   elseif act.ready() and now - self.last > CLICK_MS then
     self.mover:stop()
     if self.clicks == 0 then print('containers: opening ' .. tostring(object.code)) end
+    intent.purpose, intent.step = 'container:open', self.clicks > 0 and 'resend' or nil
     act.interact(object)
     self.last, self.clicks = now, self.clicks + 1
   end
