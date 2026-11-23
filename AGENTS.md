@@ -2486,6 +2486,16 @@ you have not been told you may.
   necromancer; the creator now also refuses OK unless the game holds the
   wanted class (0x70CB80, `oog.create_state()`), and the harness ends a run
   of the wrong class as a setup failure and plays it again.
+- **Time a game only when it is pinned** (2026-11-23). Windows slows a minimized, headless game
+  by factors that change from run to run (it moves the process to slower cores or throttles it):
+  the same frames took 59 s of script time in one unpinned run and 95 s in another, and one
+  unpinned timing batch showed the pilot with 427 ticks over 16 ms against the old script's 29,
+  which pinned and on identical frames became a ratio of 0.97 to 1.00. `run.ps1 -Affinity` pins
+  the game to a performance core and turns power throttling off; `-RealClock` lets the harness's
+  profiler measure with the C runtime's clock in deterministic mode, where the script clock is a
+  frame count, without disturbing the replay. Compare script time as a ratio to the harness's
+  own recording time on the same frames (`cost.py`). Frame timings taken unpinned before that
+  day, the "ticks over 16 ms" counts above among them, are not to be trusted.
 - A run from a checkpoint (a saved character copied back before each run)
   starts the same every time, which a new character does not. Date the
   copied files to the moment: the character screen lists the most
