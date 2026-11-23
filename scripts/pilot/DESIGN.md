@@ -551,6 +551,19 @@ For M0 (both reviewers):
   policy mistake enters the adapter; an intentional accounting or scope correction is documented,
   so that a parity difference is an adapter fault and nothing else.
 
+For both tracks (binding; Neon's rule from the M0 ruling). The pilot at M0 is the old script's
+logic in modules that all run against one shared environment table, so there are no real
+boundaries between layers yet. They arrive with the tracks:
+- No new module runs under the shared environment (`setfenv(1, P)`). A new module is plain Lua
+  that takes an explicit read-only snapshot and returns typed decisions or quotes with the
+  alternatives it weighed. Only the shrinking ported code may touch the shared table.
+- The decision contract of section 2 applies from each track's first slice: feasibility and
+  solvency are certificates apart from the score; discrete changes are finite differences of
+  continuations; outcomes are weighted joint branches; chosen and rejected alternatives are
+  logged with their predictions.
+- Replace, do not layer: a slice removes the named ported functions in its scope and calls the
+  new module in their place. It does not add another branch beside them.
+
 For track C (non-blocking):
 - The first three plan families stay within one 64-row batch per block; rows that depend on an
   earlier event's outcome are logged and tested against the ordered reference.

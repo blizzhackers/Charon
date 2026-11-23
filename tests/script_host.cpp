@@ -3999,6 +3999,17 @@ int main() {
         }
         lua_close(L);
     }
+    // The economy module and macro network v0 through the native scorer (scripts/pilot/ECONOMY.md).
+    {
+        lua_State* L = luaL_newstate();
+        luaL_openlibs(L);
+        for (const auto& install : Script::ModulesFor(Script::InGame)) install(L);
+        if (luaL_dofile(L, CHARON_SOURCE_DIR "/tests/script_pilot_economy.lua")) {
+            std::fprintf(stderr, "%s\n", lua_tostring(L, -1));
+            assert(false && "pilot economy regressions");
+        }
+        lua_close(L);
+    }
     {
         lua_State* L = luaL_newstate();
         luaL_openlibs(L);
