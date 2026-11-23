@@ -12,29 +12,31 @@
     "q3": 930.0
    },
    "anchor": {
-    "c": 144,
+    "authority": "shadow",
+    "c": 20,
     "c_low": 0,
     "c_range": [
-     48,
+     0,
      144
     ],
     "g": 180,
-    "source": "phase1-design.md, Calibrate A: the Den sensitivity anchor (three Minor Mana Potions short at the first Akara visit, against the 144 s of staff blows in the eight-player Den); provisional upper-case scale",
+    "source": "e1-sol-1 interim table: hypothetical one-detour scale (20 s for a 180-gold deficit); not an estimated price nor a lower bound; shadow only",
     "x": -180
    },
+   "authority": "shadow",
    "positive_bills": 34,
    "provisional": true,
    "roster": {
     "i": {
      "candidate_seconds": {
-      "max": 23.8,
-      "median": 20.82,
+      "max": 17.84,
+      "median": 17.84,
       "min": 17.84,
-      "n": 2,
-      "q1": 19.33,
-      "q3": 22.310000000000002
+      "n": 1,
+      "q1": 17.84,
+      "q3": 17.84
      },
-     "candidates": 2,
+     "candidates": 1,
      "supported": 0,
      "why": "no leg and fallback obligation was recorded in these runs, so the reserve deficit a detour closed is unknown (T0 not run)"
     },
@@ -61,29 +63,31 @@
     "q3": 1090.0
    },
    "anchor": {
-    "c": 144,
+    "authority": "shadow",
+    "c": 20,
     "c_low": 0,
     "c_range": [
-     48,
+     0,
      144
     ],
     "g": 180,
-    "source": "phase1-design.md, Calibrate A: the Den sensitivity anchor (three Minor Mana Potions short at the first Akara visit, against the 144 s of staff blows in the eight-player Den); provisional upper-case scale",
+    "source": "e1-sol-1 interim table: hypothetical one-detour scale (20 s for a 180-gold deficit); not an estimated price nor a lower bound; shadow only",
     "x": -180
    },
+   "authority": "shadow",
    "positive_bills": 104,
    "provisional": true,
    "roster": {
     "i": {
      "candidate_seconds": {
       "max": 23.8,
-      "median": 17.28,
+      "median": 16.72,
       "min": 10.52,
-      "n": 8,
-      "q1": 14.2,
+      "n": 7,
+      "q1": 13.84,
       "q3": 19.52
      },
-     "candidates": 9,
+     "candidates": 8,
      "supported": 0,
      "why": "no leg and fallback obligation was recorded in these runs, so the reserve deficit a detour closed is unknown (T0 not run)"
     },
@@ -110,6 +114,7 @@
     "q3": 820.0
    },
    "anchor": {
+    "authority": "screening",
     "c": 144,
     "c_low": 0,
     "c_range": [
@@ -117,9 +122,10 @@
      144
     ],
     "g": 180,
-    "source": "phase1-design.md, Calibrate A: the Den sensitivity anchor (three Minor Mana Potions short at the first Akara visit, against the 144 s of staff blows in the eight-player Den); provisional upper-case scale",
+    "source": "phase1-design.md, Calibrate A: the Den sensitivity anchor (three Minor Mana Potions short at the first Akara visit, against the 144 s of staff blows in the eight-player Den); provisional upper-case scale, a registered hypothesis for opening screening after T0 (e1-sol-1)",
     "x": -180
    },
+   "authority": "screening",
    "positive_bills": 26,
    "provisional": true,
    "roster": {
@@ -142,6 +148,18 @@
    },
    "visits": 40
   }
+ },
+ "events": {
+  "detours": 9,
+  "excluded": {
+   "not_replacement": 60,
+   "other": 0,
+   "outside_visit": 0,
+   "refused": 0,
+   "unanswered": 0
+  },
+  "file": "economy_calibration_events.csv",
+  "purchases": 2232
  },
  "levels": [
   0,
@@ -267,10 +285,12 @@
    "q1": 1976.375,
    "q3": 2241.575
   },
+  "J_label": "the archive's median \"Level 12\" split; the Den reward proof is not joined, so it is not J: a gross scale check on T(0) with shared inputs, no independent calibration",
   "arms": [
    "old1",
    "old2"
   ],
+  "den_label": "\"Den credited\" split: the clear, reward pending included (a proxy)",
   "replicas": [
    "1123-114512-t-m0c-147114-old2 replays 1123-114504-t-m0c-147114-old1",
    "1123-114526-t-m0c-163655-old1 replays 1123-114519-t-m0c-163655-old2",
@@ -301,5 +321,5 @@
   ],
   "table": "train-m0c.csv"
  },
- "version": "economy-calibration-v0"
+ "version": "economy-calibration-v1"
 }

@@ -35,6 +35,12 @@ Units, in order (the neuron map, also written into the artifact's `units`):
 Each unit's output weight is its seconds-per-input coefficient divided by GAIN, so that no
 weight leaves the scorer's +-1000 (headers/neural_policy.h); asserted below.
 
+Knots per band (KNOT_UNITS below, plus the anchor's -180, 0, 180): 14, so 3 x (1 level + 1 slope
++ 12 hinges) + 12 progress units = 54. Each band carries the authority of its anchor
+(e1-sol-1): `screening` for the Den scenario before the credit, `shadow` (advisory) for the
+interim later-band scale; and the declared tail beyond its top knot. The generator also checks
+the gates at the shift residual's limits (an off band shut, the slope unit open).
+
 Residuals (zero until trained, the artifact exactly at zero):
   floor_<band>  shift (lib/residual.lua): moves every hinge of the band by theta gold, which
                 translates L_band (L(x - theta)), bounded by S/2
@@ -46,16 +52,19 @@ import argparse, json, math
 
 ROOT = Path(__file__).resolve().parents[1]
 BANDS = ('pre_credit', 'credit_to_8', 'from_8')
-# The band's cash knots as multiples of its scale S (gold), plus the Den scenario's own deficit and
-# its mirror, so that the anchor's finite difference is reproduced exactly. Support is one bill
-# below the floor (-S) to four above (+4S: lambda is e^-4 = 1.8% of its value at the floor there).
-KNOT_UNITS = (-1, -0.5, -0.25, 0, 0.25, 0.5, 1, 1.5, 2, 3, 4)
+# The band's cash knots as multiples of its scale S (gold), plus the anchor's own deficit and
+# its mirror (an approximation choice: the mirror plays no part in reproducing the anchor), so
+# that the anchor's finite difference is reproduced exactly. Support is one bill below the floor
+# (-S) to four above (+4S: lambda is e^-4 = 1.8% of its value at the floor there). The -3S/4 knot
+# (e1-sol-1) splits the lowest segment, where the chord lay furthest above the exponential.
+KNOT_UNITS = (-1, -0.75, -0.5, -0.25, 0, 0.25, 0.5, 1, 1.5, 2, 3, 4)
 GAIN = 200.0     # input gain of every hidden unit: splits each coefficient between w1 and w2
 GATE = 600.0     # what a band's off input subtracts: above 2 * GAIN (the slope unit's most)
 FLOOR_BOUND = 0.5  # a knot shift, in units of S
 PRICE_BOUND = 0.5  # a price scale, (1 +- 0.5)
 LIMIT = 1000.0
 OUT = 1.0        # seconds per score unit
+VERSION = 'macro-v0.1'  # v0 with the -3S/4 knot, the interim later-band anchors and the tail
 
 
 def band_curve(band, cal):
@@ -67,7 +76,9 @@ def band_curve(band, cal):
     lo, hi = int(round(-S)), int(round(4 * S))
     knots = [k for k in knots if lo <= k <= hi]
     values = [A * S * math.exp(-k / S) for k in knots]
-    return dict(S=S, A=A, knots=knots, values=values, lo=lo, hi=hi)
+    authority = cal.get('authority')
+    assert authority in ('screening', 'shadow'), f'{band}: authority {authority!r} is not screening or shadow'
+    return dict(S=S, A=A, knots=knots, values=values, lo=lo, hi=hi, authority=authority)
 
 
 def build(calibration):
@@ -111,17 +122,36 @@ def build(calibration):
         assert set(w1) <= set(features)
     assert len(units) <= 64 and n <= 64
     # Residuals: a knot shift moves each hinge of the band by theta gold: b1 += -GAIN / D * theta.
-    shifts, scales = [], []
+    shifts, scales, margins = [], [], {}
     for b in BANDS:
         names = [u[0] for u in units if u[4][:2] == ('band', b) and 'hinge' in u[4]]
         bound = round(FLOOR_BOUND * curves[b]['S'])
-        # A shift's largest move of a bias, GAIN * bound / D, must keep the gate shut: the slope
-        # unit's GAIN * (cash + 1) - GATE + GAIN * bound / D stays below zero with the band off.
-        assert 2 * GAIN + GAIN * bound / D < GATE
-        shifts.append((f'floor_{b}', {u: -GAIN / D for u in names}, bound))
+        per = -GAIN / D
+        # The shifted bias extrema (e1-sol-1): at either shift limit, with the band's input off,
+        # every unit of the band stays shut over the whole cash range (its largest preactivation,
+        # at cash = 1, stays below -GAIN / 2); with the band on, the slope unit stays open over the
+        # whole cash range (its least preactivation, at cash = 0, stays above zero), so a shift
+        # translates the curve and never switches the slope off.
+        off, on = -math.inf, math.inf
+        for name, w1, b1, _, tags in units:
+            if tags[:2] != ('band', b):
+                continue
+            if 'hinge' not in tags:
+                # The level unit: GAIN x band and no bias, exactly zero with the band off.
+                assert b1 == 0 and set(w1) == {b}, name
+                continue
+            for theta in (-bound, 0, bound):
+                bias = b1 + (per * theta if name in names else 0.0)
+                off = max(off, w1.get('cash', 0) + bias)
+                if name == f'{b}.slope':
+                    on = min(on, w1[b] + bias)
+        assert off <= -GAIN / 2, f'{b}: an off-band unit opens under a shift ({off})'
+        assert on > 0, f'{b}: the slope unit shuts under a shift ({on})'
+        margins[b] = dict(off=off, slope_on=on)
+        shifts.append((f'floor_{b}', {u: per for u in names}, bound))
         scales.append((f'price_{b}', [u[0] for u in units if u[4][:2] == ('band', b)], PRICE_BOUND))
     return dict(features=features, units=units, curves=curves, x_lo=x_lo, x_hi=x_hi, D=D,
-                rates=rates, T0=T0, shifts=shifts, scales=scales, calibration=calibration)
+                rates=rates, T0=T0, shifts=shifts, scales=scales, calibration=calibration, margins=margins)
 
 
 def reference_error(net):
@@ -163,7 +193,7 @@ def artifact(net):
     lines = ['-- Generated by tools/author_macro_weights.py from tools/economy_calibration.json; edit those.',
              f'-- Directly programmed {len(f)} -> {len(units)} ReLU -> 1; {parameters} parameters. No training.',
              '-- The score is the campaign value in game seconds (scripts/pilot/ECONOMY.md section 8).',
-             'return {', "  version = 'macro-v0',", '  features = {']
+             'return {', f"  version = '{VERSION}',", f"  calibration = '{cal['version']}',", '  features = {']
     lines += [f"    '{x}'," for x in f]
     lines += ['  },', '  w1 = {']
     for name, w1, _, _, _ in units:
@@ -190,7 +220,12 @@ def artifact(net):
     bands = {}
     for b, c in net['curves'].items():
         src = cal['bands'][b]
+        # The tail beyond the top knot: the exponential stays positive and falls to zero, so from
+        # x >= hi no gain exceeds the value at hi. Declared for the artifact as authored; the front
+        # end disables it under any residual.
+        tail = dict(kind='exponential', nonnegative=True, monotone=True, hi=c['hi'], value_hi=c['values'][-1])
         bands[b] = dict(S=c['S'], A=c['A'], lo=c['lo'], hi=c['hi'], knots=c['knots'], values=c['values'],
+                        authority=c['authority'], advisory=c['authority'] != 'screening', tail=tail,
                         provisional=bool(src['provisional']), anchor={k: src['anchor'][k] for k in ('x', 'g', 'c')},
                         anchor_c_range=src['anchor']['c_range'], anchor_c_low=src['anchor']['c_low'],
                         bills=src['positive_bills'], visits=src['visits'],
@@ -200,12 +235,16 @@ def artifact(net):
     for L in range(1, 12):
         s = cal['seconds_per_xp'][str(L)]
         seconds[L] = dict(median=s['median'], min=s['min'], max=s['max'], n=s['n'])
-    encoding = dict(out=OUT, x_lo=net['x_lo'], x_hi=net['x_hi'], experience_top=cal['levels'][-1])
+    encoding = dict(out=OUT, x_lo=net['x_lo'], x_hi=net['x_hi'], experience_top=cal['levels'][-1],
+                    one_hot=list(BANDS))
     lines += ['  encoding = ' + lua(encoding) + ',',
               '  -- Experience.txt, Normal: the experience each level begins at (level 12: 90,180).',
               '  levels = ' + lua(cal['levels']) + ',',
               '  -- Measured, per band: S (median positive replacement bill), A (from the anchor), the',
-              '  -- support [lo, hi] and knots in gold, the value at each knot in seconds.',
+              '  -- support [lo, hi] and knots in gold, the value at each knot in seconds. `authority`',
+              '  -- is e1-sol-1\'s: `screening` (the Den scenario, a registered hypothesis for the',
+              '  -- opening band) or `shadow` (an interim hypothetical scale: `advisory`, logged and',
+              '  -- never decided on).',
               '  bands = {']
     for b in BANDS:
         lines += [f'    {b} = ' + lua(bands[b]) + ',']
@@ -215,7 +254,7 @@ def artifact(net):
     lines += ['  },', '  source = ' + lua(dict(table=src['table'], arms=src['arms'], runs=len(src['runs']),
                                                 replicas=len(src['replicas']), calibration=cal['version'])) + ',',
               '}', '']
-    return '\n'.join(lines), f'macro-v0: {len(f)} inputs, {len(units)} ReLU units, 1 score, {parameters} parameters'
+    return '\n'.join(lines), f'{VERSION}: {len(f)} inputs, {len(units)} ReLU units, 1 score, {parameters} parameters'
 
 
 if __name__ == '__main__':
@@ -234,6 +273,11 @@ if __name__ == '__main__':
     print(summary)
     for b, (gap, x) in reference_error(net).items():
         c = net['curves'][b]
-        print(f'  {b}: S={c["S"]:g} A={c["A"]:.6f} s/gold, support [{c["lo"]}, {c["hi"]}], {len(c["knots"])} knots; '
-              f'chord above the exponential by at most {gap:.3f} s (at x={x})')
+        anchor = net['calibration']['bands'][b]['anchor']
+        # The gap scales with A, so at the Den scale (c = 144 s) it is gap * 144 / c.
+        print(f'  {b}: S={c["S"]:g} A={c["A"]:.6f} s/gold ({c["authority"]}), support [{c["lo"]}, {c["hi"]}], '
+              f'{len(c["knots"])} knots; chord above the exponential by at most {gap:.3f} s (at x={x}); '
+              f'{gap * 144 / anchor["c"]:.3f} s at the Den scale')
+        m = net['margins'][b]
+        print(f'    shifted gates: off-band preactivation at most {m["off"]:.3f}, slope unit at least {m["slope_on"]:.3f}')
     print(f'  progress: T(0) = {net["T0"]:.1f} s')

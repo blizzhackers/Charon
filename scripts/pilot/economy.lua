@@ -1,28 +1,44 @@
 -- The economy: one owner of stock, cash and the funded departure (scripts/pilot/ECONOMY.md).
 --
 --   local economy = require 'pilot.economy'
---   local macro = require('pilot.macro').new()
---   local snap = economy.observe{ band = 'pre_credit', leg = ..., fallback = ..., policy = ..., ... }
+--   local quoter = require('pilot.macro').new():quoter()
+--   local ledger, cash = economy.reconcile(ledger, { frame = f, stats = ..., sent = ..., answers = ..., present = ... })
+--   local snap = assert(economy.capture{ me = game.me(), items = game.items(), cash = cash, leg = ..., ... })
 --   local cert = economy.certify(snap)          -- { ok, causes, ... }: the funded departure
 --   local spend = economy.can_spend(snap, 240)  -- { ok, spendable, causes }: the optional-spend guard
---   local pick = economy.pickup(snap, offer, macro:valuer())  -- a typed decision with alternatives
+--   local pick = economy.pickup(snap, offer, quoter)  -- a typed decision with alternatives
 --   print(economy.format(pick))
 --
--- Every decision function takes a read-only snapshot (section 2 of the specification) and
--- calls nothing in the game: only `observe` reads bindings. Numbers come from the snapshot (game
--- tables, the shelf, the incumbent's own quantities passed in) or from the macro network; none is
--- written here. Nothing here sends a request.
+-- Every function is plain Lua over explicit inputs: the snapshot (section 2 of the specification)
+-- is read and never written, and nothing here reads a binding or sends a request. `capture` builds
+-- the snapshot from what the adapter reads at the transaction owner (binding-shaped rows), and
+-- `reconcile` keeps the receipt ledger the cash in it comes from.
 local economy = {}
-economy.VERSION = 'economy-v0'
-economy.SNAPSHOT = 'economy-snapshot-v0'
+economy.VERSION = 'economy-v1'
+economy.SNAPSHOT = 'economy-snapshot-v1'
+economy.CASH = 'economy-cash-v1'
 economy.BANDS = { pre_credit = true, credit_to_8 = true, from_8 = true }
+economy.DEN = { uncleared = true, pending = true, credited = true }
+-- Experience.txt, Normal: the experience each level begins at (level 12 at 90,180). No binding
+-- exposes the table; the macro artifact carries the same thresholds (tested).
+economy.LEVELS = { 0, 500, 1500, 3750, 7875, 14175, 22680, 32886, 44396, 57715, 72144, 90180 }
 -- The kinds a requirement or the stock target is counted in.
 economy.KINDS = { 'hp', 'mp', 'rv', 'tsc', 'vps', 'yps', 'isc' }
-local REQUIRED = { 'hp', 'mp', 'tsc' } -- kinds a leg or fallback can require
+local REQUIRED = { 'hp', 'mp', 'tsc' } -- kinds a leg, a fallback or a caller can require
+local IS_REQUIRED = { hp = true, mp = true, tsc = true }
 local BELTED = { hp = true, mp = true, rv = true }
+local TOMES = { tbk = true, ibk = true }
+local FALLBACKS = { portal = true, waypoint = true, doorstep = true }
+local TIMES = { measured = true, lower_bound = true }
+-- The receipt windows (lib/services): the vendor answers a trade in its frame with 0x2A
+-- (SUNITNPC_BuyItem 0x577830, SellItem 0x579510); vitals sync shows the gold up to 20 frames
+-- later (0x52D980, 0x548760), and an item effect gets ten delivery frames more.
+economy.ANSWER_FRAMES = 20 + 10
+economy.SYNC_FRAMES = 20 + 10
 
 local function finite(v) return type(v) == 'number' and v == v and v > -math.huge and v < math.huge end
 local function whole(v) return finite(v) and v >= 0 and v == math.floor(v) end
+local function flag(v) return v == nil or type(v) == 'boolean' end
 
 -- The kind an item code is counted as, or nil.
 function economy.kind(code)
@@ -36,72 +52,305 @@ function economy.kind(code)
   return nil
 end
 
+-- The band from the authoritative quest phase and the client level; and whether the joint goal
+-- (level 12 with the Den's reward credited) is proved.
+function economy.band_of(den, level)
+  if den ~= 'credited' then return 'pre_credit' end
+  return level < 8 and 'credit_to_8' or 'from_8'
+end
+local function terminal(s) return s.den == 'credited' and s.level >= 12 end
+economy.terminal = terminal
+
+-- Whether the experience agrees with the client level (a transient lag after a level-up does
+-- not): experience is priced only when it does.
+local function xp_agrees(s)
+  local L = economy.LEVELS
+  if s.level >= #L then return s.experience >= L[#L] end
+  return s.experience >= L[s.level] and s.experience < L[s.level + 1]
+end
+
+------------------------------------------------------------------------------
+-- Cash: the receipt ledger, reconciled once a frame at the transaction owner.
+------------------------------------------------------------------------------
+local function copy_txn(t)
+  local c = {}
+  for k, v in pairs(t) do c[k] = v end
+  return c
+end
+
+-- reconcile(prev, obs) -> ledger, capture. Pure: prev is not changed.
+--   obs.frame       the client frame
+--   obs.stats       { carried, stash }: the client's stats this frame
+--   obs.sent        requests the shop sent this frame: { id, op = 'buy'|'sell', quote, item, code }
+--                   (id unique to the transaction; item: the shelf item bought or the item sold)
+--   obs.answers     vendor answers seen since the last frame, in order: { sequence, operation,
+--                   gold, result, item } (0x2A: operation 4 bought, 5 merged, 3 sold, 0 refused;
+--                   gold is her carried gold after it)
+--   obs.present     { [item id] = true } for every item she holds this frame
+--   obs.abandon     transaction ids the owner gave up on (lib/services' timeout)
+-- The capture is what a snapshot's `cash` is: state 'settled' (nothing open, the stats are the
+-- balance), 'answered' (an answer stands while the stats lag it), 'pending' (a request is open),
+-- or 'stale' (no answer in time, an answer and the stats that disagree after the sync window, or
+-- evidence that conflicts): stale fails closed.
+function economy.reconcile(prev, obs)
+  local L = { version = economy.CASH, txns = {}, order = {}, answered = nil, stale = nil, stale_until = nil }
+  if prev then
+    for _, id in ipairs(prev.order) do L.order[#L.order + 1] = id; L.txns[id] = copy_txn(prev.txns[id]) end
+    L.answered, L.stale, L.stale_until = prev.answered, prev.stale, prev.stale_until
+  end
+  local stats = obs.stats
+  assert(type(stats) == 'table' and whole(stats.carried) and whole(stats.stash), 'economy.reconcile: stats need whole gold')
+  assert(whole(obs.frame), 'economy.reconcile: no frame')
+  local present = obs.present or {}
+  local function fail(why)
+    if not L.stale then L.stale = why end
+    -- Stale holds at least a sync window, and while any transaction that caused it is open.
+    L.stale_until = math.max(L.stale_until or 0, obs.frame + economy.SYNC_FRAMES)
+  end
+  local function base()
+    if L.answered then return L.answered.carried, L.answered.stash end
+    return stats.carried, stats.stash
+  end
+  for _, id in ipairs(obs.abandon or {}) do
+    if L.txns[id] then
+      L.txns[id] = nil
+      for i, v in ipairs(L.order) do if v == id then table.remove(L.order, i); break end end
+      fail('transaction ' .. tostring(id) .. ' abandoned without a receipt')
+    end
+  end
+  for _, t in ipairs(obs.sent or {}) do
+    assert(t.id ~= nil and L.txns[t.id] == nil, 'economy.reconcile: a request needs an id of its own')
+    assert(t.op == 'buy' or t.op == 'sell', 'economy.reconcile: a request is a buy or a sell')
+    assert(whole(t.quote) and (t.op == 'sell' or t.quote >= 1), 'economy.reconcile: a request needs its quoted whole gold')
+    local carried, stash = base()
+    -- A buy's debit is open (not in any base) until an answer embeds it.
+    local open = 0
+    for _, id in ipairs(L.order) do
+      local o = L.txns[id]
+      if o.op == 'buy' and o.state == 'sent' then open = open + o.quote end
+    end
+    L.txns[t.id] = { id = t.id, op = t.op, quote = t.quote, item = t.item, code = t.code, state = 'sent',
+      sent = obs.frame, carried = carried, stash = stash, combined = carried + stash - open }
+    L.order[#L.order + 1] = t.id
+  end
+  for _, a in ipairs(obs.answers or {}) do
+    -- The server answers one client's requests in order: the oldest unanswered is this one's.
+    local t
+    for _, id in ipairs(L.order) do
+      if L.txns[id].state == 'sent' then t = L.txns[id]; break end
+    end
+    if not t then fail('an answer with no open request (sequence ' .. tostring(a.sequence) .. ')')
+    elseif a.operation == 0 then
+      t.state, t.result, t.answered = 'refused', a.result, obs.frame
+    elseif t.op == 'buy' and (a.operation == 4 or a.operation == 5) and whole(a.gold) then
+      local after = t.combined - t.quote
+      local stash = after - a.gold
+      if stash < 0 or stash > t.stash then
+        fail(string.format('buy %s: answered %d gold conflicts with %d after a %d quote', tostring(t.id), a.gold, after, t.quote))
+      else
+        t.state, t.answered, t.received_id = 'answered', obs.frame, a.item
+        L.answered = { carried = a.gold, stash = stash, frame = obs.frame }
+      end
+    elseif t.op == 'sell' and a.operation == 3 and whole(a.gold) then
+      local realized = a.gold - t.carried
+      if realized < 0 or realized > t.quote then
+        fail(string.format('sell %s: paid %d against a %d quote', tostring(t.id), realized, t.quote))
+      else
+        t.state, t.answered, t.realized = 'answered', obs.frame, realized
+        L.answered = { carried = a.gold, stash = t.stash, frame = obs.frame }
+      end
+    else
+      fail(string.format('%s %s: answer operation %s does not match', t.op, tostring(t.id), tostring(a.operation)))
+    end
+  end
+  -- Effects, retirement and timeouts.
+  local keep = {}
+  for _, id in ipairs(L.order) do
+    local t = L.txns[id]
+    if t.state == 'refused' then
+      L.txns[id] = nil
+    else
+      if t.state == 'answered' then
+        if t.op == 'buy' then t.effect = t.effect or (t.received_id ~= nil and present[t.received_id] == true)
+        else t.effect = t.effect or present[t.item] ~= true end
+        local agree = L.answered and stats.carried == L.answered.carried and stats.stash == L.answered.stash
+        if agree then t.paid = true end
+        if t.paid and t.effect then
+          L.txns[id] = nil
+        elseif not agree and obs.frame - t.answered > economy.SYNC_FRAMES then
+          fail(string.format('%s %s: the stats disagree with the answer %d frames on', t.op, tostring(id), obs.frame - t.answered))
+        elseif not t.effect and obs.frame - t.answered > economy.SYNC_FRAMES then
+          fail(string.format('%s %s: no item effect %d frames after the answer', t.op, tostring(id), obs.frame - t.answered))
+        end
+      elseif t.state == 'sent' and obs.frame - t.sent > economy.ANSWER_FRAMES then
+        fail(string.format('%s %s: no answer in %d frames', t.op, tostring(id), obs.frame - t.sent))
+      end
+      if L.txns[id] then keep[#keep + 1] = id end
+    end
+  end
+  L.order = keep
+  local open = #keep > 0
+  local agree = L.answered and stats.carried == L.answered.carried and stats.stash == L.answered.stash
+  if not open and (agree or not L.answered) then L.answered = nil end
+  if L.stale and not open and L.stale_until and obs.frame >= L.stale_until then
+    L.stale, L.stale_until = nil, nil
+  end
+  -- The capture: one frozen record of the balance, the open debits and the pending sales.
+  local carried, stash = base()
+  local pending, sold = {}, {}
+  for _, id in ipairs(L.order) do
+    local t = L.txns[id]
+    pending[#pending + 1] = { id = t.id, op = t.op, quote = t.quote, item = t.item, code = t.code, state = t.state,
+      embedded = t.state == 'answered' }
+    if t.op == 'sell' then sold[#sold + 1] = t.item end
+  end
+  local state = L.stale and 'stale' or open and 'pending' or L.answered and 'answered' or 'settled'
+  if state == 'pending' then
+    local all_answered = true
+    for _, p in ipairs(pending) do if not p.embedded then all_answered = false end end
+    if all_answered then state = 'answered' end
+  end
+  return L, { version = economy.CASH, frame = obs.frame, state = state, carried = carried, stash = stash,
+    pending = pending, sold = sold, why = L.stale }
+end
+
 ------------------------------------------------------------------------------
 -- Validation: a snapshot is checked once (by identity) and refused whole when malformed.
 ------------------------------------------------------------------------------
 local checked = setmetatable({}, { __mode = 'k' })
+
+local function need_problems(bad, part, need)
+  if type(need) ~= 'table' then bad(part .. ' needs a need table'); return end
+  for kind, n in pairs(need) do
+    if not IS_REQUIRED[kind] or not whole(n) then bad(part .. ' need ' .. tostring(kind) .. ' is not a whole count of hp, mp or tsc') end
+  end
+end
 
 local function problems(s)
   local p = {}
   local function bad(what) p[#p + 1] = what end
   if type(s) ~= 'table' then return { 'not a table' } end
   if s.version ~= economy.SNAPSHOT then bad('version is not ' .. economy.SNAPSHOT) end
-  if type(s.key) ~= 'table' or not whole(s.key.game) or not whole(s.key.frame) then bad('key needs game and frame') end
-  if not economy.BANDS[s.band] then bad('unknown band ' .. tostring(s.band)) end
-  if not whole(s.experience) then bad('experience is not a whole number') end
-  local c = s.cash
-  if type(c) ~= 'table' then bad('no cash') else
-    if c.state ~= 'settled' and c.state ~= 'answered' and c.state ~= 'stale' then bad('cash.state is ' .. tostring(c.state)) end
-    if not whole(c.carried) or not whole(c.stash) then bad('cash.carried and cash.stash must be whole gold') end
-    if c.state == 'answered' and (type(c.answered) ~= 'table' or not whole(c.answered.carried) or not whole(c.answered.stash)) then
-      bad('an answered balance needs the vendor\'s carried and stash gold')
-    end
+  local k = s.key
+  if type(k) ~= 'table' or not whole(k.game) or not whole(k.frame) or type(k.character) ~= 'string'
+    or not whole(k.area) or type(k.owner) ~= 'string' then
+    bad('key needs game, character, area, frame and owner')
   end
-  for i, t in ipairs(s.pending or {}) do
-    if t.op ~= 'buy' and t.op ~= 'sell' then bad('pending ' .. i .. ' is neither buy nor sell') end
-    if t.op == 'buy' and not whole(t.cost) then bad('pending buy ' .. i .. ' has no cost') end
+  if not whole(s.level) or s.level < 1 or s.level > 99 then bad('level is not a client level') end
+  if not whole(s.experience) then bad('experience is not a whole number') end
+  if not economy.DEN[s.den] then bad('den phase ' .. tostring(s.den) .. ' is not uncleared, pending or credited') end
+  if not economy.BANDS[s.band] then bad('unknown band ' .. tostring(s.band))
+  elseif economy.DEN[s.den] and whole(s.level) and s.band ~= economy.band_of(s.den, s.level) then
+    bad('band ' .. s.band .. ' is not the one the quest phase and level give')
+  end
+  local c = s.cash
+  if type(c) ~= 'table' or c.version ~= economy.CASH then bad('cash is not a reconciled capture') else
+    if c.state ~= 'settled' and c.state ~= 'answered' and c.state ~= 'pending' and c.state ~= 'stale' then
+      bad('cash.state is ' .. tostring(c.state))
+    end
+    if not whole(c.carried) or not whole(c.stash) then bad('cash.carried and cash.stash must be whole gold') end
+    local ids = {}
+    for i, t in ipairs(c.pending or {}) do
+      if t.id == nil or ids[t.id] then bad('pending ' .. i .. ' has no id of its own') end
+      if t.id ~= nil then ids[t.id] = true end
+      if t.op ~= 'buy' and t.op ~= 'sell' then bad('pending ' .. i .. ' is neither buy nor sell') end
+      if not whole(t.quote) then bad('pending ' .. i .. ' has no whole quote') end
+      if type(t.embedded) ~= 'boolean' then bad('pending ' .. i .. ' does not say whether its base embeds it') end
+      if t.op == 'sell' and t.item == nil then bad('pending sale ' .. i .. ' names no item') end
+    end
+    if #(c.pending or {}) > 0 and c.state == 'settled' then bad('a settled balance with an open transaction') end
+    if type(c.sold) ~= 'table' then bad('cash.sold is not a list') end
   end
   if type(s.pack) ~= 'table' or not whole(s.pack.cols) or not whole(s.pack.rows) or s.pack.cols < 1 or s.pack.rows < 1 then
     bad('pack needs cols and rows')
   end
-  local cells = {}
+  local cells, ids = {}, {}
   for i, item in ipairs(s.items or {}) do
-    if item.id == nil then bad('item ' .. i .. ' has no id') end
+    local name = tostring(item.id)
+    if item.id == nil then bad('item ' .. i .. ' has no id')
+    elseif ids[item.id] then bad('two items have the id ' .. name)
+    else ids[item.id] = true end
+    if type(item.code) ~= 'string' then bad('item ' .. name .. ' has no code') end
     if item.location ~= 'belt' and item.location ~= 'pack' and item.location ~= 'cursor' then
-      bad('item ' .. tostring(item.id) .. ' location ' .. tostring(item.location))
+      bad('item ' .. name .. ' location ' .. tostring(item.location))
+    end
+    if not (flag(item.reserved) and flag(item.committed) and flag(item.protected) and flag(item.sell)) then
+      bad('item ' .. name .. ' has a flag that is not true or false')
     end
     if item.location == 'pack' and type(s.pack) == 'table' then
       local x, y, w, h = item.x, item.y, item.w, item.h
       if not (whole(x) and whole(y) and whole(w) and whole(h)) or w < 1 or h < 1
         or x + w > (s.pack.cols or 0) or y + h > (s.pack.rows or 0) then
-        bad('item ' .. tostring(item.id) .. ' is not a rectangle inside the pack')
+        bad('item ' .. name .. ' is not a rectangle inside the pack')
       else
         for dy = 0, h - 1 do for dx = 0, w - 1 do
-          local k = (y + dy) * s.pack.cols + x + dx
-          if cells[k] then bad('items ' .. tostring(cells[k]) .. ' and ' .. tostring(item.id) .. ' overlap') end
-          cells[k] = item.id
+          local kk = (y + dy) * s.pack.cols + x + dx
+          if cells[kk] then bad('items ' .. tostring(cells[kk]) .. ' and ' .. name .. ' overlap') end
+          cells[kk] = item.id
         end end
       end
     end
-    if item.sale ~= nil and not whole(item.sale) then bad('item ' .. tostring(item.id) .. ' sale quote is not whole gold') end
-    if item.quantity ~= nil and not whole(item.quantity) then bad('item ' .. tostring(item.id) .. ' quantity') end
+    if item.sale ~= nil and (type(item.sale) ~= 'table' or not whole(item.sale.gold) or type(item.sale.context) ~= 'string') then
+      bad('item ' .. name .. ' sale is not an exact quote { gold, context }')
+    end
+    if item.quantity ~= nil and not whole(item.quantity) then bad('item ' .. name .. ' quantity') end
+    if TOMES[item.code] and (not whole(item.quantity) or not whole(item.max_stack)) then
+      bad('tome ' .. name .. ' needs its charges and capacity')
+    end
+  end
+  if type(s.doses) ~= 'table' then bad('no dose table') else
+    for code, v in pairs(s.doses) do
+      if not finite(v) or v <= 0 then bad('dose of ' .. tostring(code) .. ' is not a positive amount') end
+    end
   end
   if type(s.prices) ~= 'table' then bad('no prices') else
     for kind, ref in pairs(s.prices) do
-      if kind ~= 'source' and kind ~= 'frame' and (type(ref) ~= 'table' or not whole(ref.gold) or ref.gold < 1 or type(ref.code) ~= 'string') then
-        bad('price of ' .. tostring(kind) .. ' needs a code and whole gold')
+      if kind ~= 'source' and kind ~= 'id' then
+        if type(ref) ~= 'table' or not whole(ref.gold) or ref.gold < 1 or economy.kind(ref.code) ~= kind then
+          bad('price of ' .. tostring(kind) .. ' needs a code of that kind and whole gold')
+        elseif (kind == 'hp' or kind == 'mp') and type(s.doses) == 'table' and not (s.doses[ref.code] and s.doses[ref.code] > 0) then
+          bad('price of ' .. kind .. ' names a grade (' .. ref.code .. ') with no known restoration')
+        end
       end
     end
   end
-  if type(s.doses) ~= 'table' then bad('no dose table') end
-  for _, part in ipairs({ 'leg', 'fallback' }) do
-    local l = s[part]
-    if l ~= nil then
-      if type(l) ~= 'table' or type(l.need) ~= 'table' then bad(part .. ' needs a need table') else
-        for kind, n in pairs(l.need) do
-          local known = false
-          for _, k in ipairs(REQUIRED) do if k == kind then known = true end end
-          if not known or not whole(n) then bad(part .. ' need ' .. tostring(kind) .. ' is not a whole count of hp, mp or tsc') end
+  if s.leg ~= nil then
+    if type(s.leg) ~= 'table' then bad('leg is not a table') else need_problems(bad, 'leg', s.leg.need) end
+  end
+  if s.fallback ~= nil then
+    local f = s.fallback
+    if type(f) ~= 'table' then bad('fallback is not a table') else
+      need_problems(bad, 'fallback', f.need)
+      if f.kind ~= nil and not FALLBACKS[f.kind] then bad('fallback kind ' .. tostring(f.kind)) end
+      if f.kind == 'portal' and type(f.need) == 'table' and not ((f.need.tsc or 0) >= 1) then
+        bad('a portal fallback must commit a scroll')
+      end
+    end
+  end
+  if s.vendor ~= nil then
+    local v = s.vendor
+    if type(v) ~= 'table' then bad('vendor is not a table') else
+      for _, field in ipairs({ 'p_sale', 'p_visit', 'realized' }) do
+        if v[field] ~= nil and not (finite(v[field]) and v[field] >= 0 and v[field] <= 1) then bad('vendor.' .. field .. ' is not in 0..1') end
+      end
+      if v.trade_s ~= nil and not (finite(v.trade_s) and v.trade_s >= 0) then bad('vendor.trade_s is not nonnegative seconds') end
+      if v.remnant ~= nil then need_problems(bad, 'vendor.remnant', v.remnant.need) end
+    end
+  end
+  local names = {}
+  for i, cl in ipairs(s.callers or {}) do
+    if type(cl.name) ~= 'string' or names[cl.name] or cl.name == 'leg' or cl.name == 'fallback' then
+      bad('caller ' .. i .. ' needs a name of its own')
+    else names[cl.name] = true end
+    if not IS_REQUIRED[cl.kind] or not whole(cl.units) then bad('caller ' .. tostring(cl.name) .. ' needs a kind and whole units') end
+  end
+  if s.shelf ~= nil then
+    local sh, seen = s.shelf, {}
+    if type(sh) ~= 'table' or type(sh.items) ~= 'table' then bad('shelf needs items') else
+      for i, it in ipairs(sh.items) do
+        if it.id == nil or seen[it.id] then bad('shelf item ' .. i .. ' has no id of its own') else seen[it.id] = true end
+        if not economy.kind(it.code) or not whole(it.price) or it.price < 1 or not whole(it.w) or not whole(it.h) or it.w < 1 or it.h < 1 then
+          bad('shelf item ' .. tostring(it.id) .. ' needs a stock code, a whole price and its size')
         end
       end
     end
@@ -131,143 +380,236 @@ local function check(s)
   if not ok then error('economy: snapshot refused: ' .. table.concat(p, '; '), 3) end
 end
 
+-- Results computed from a snapshot alone, kept by its identity: a snapshot is read and never
+-- written, so a scan of many candidates over one snapshot computes its floor and target once.
+local memo = setmetatable({}, { __mode = 'k' })
+local function remember(s, name, f)
+  local m = memo[s]
+  if not m then m = {}; memo[s] = m end
+  local v = m[name]
+  if v == nil then v = f(); m[name] = v end
+  return v
+end
+
+-- A shallow copy of a snapshot with some fields replaced (validated again on use).
+local function with(s, changes)
+  local c = {}
+  for k, v in pairs(s) do c[k] = v end
+  for k, v in pairs(changes) do c[k] = v end
+  return c
+end
+
 ------------------------------------------------------------------------------
--- Cash: settled gold apart from pending commitments.
+-- Settled cash G.
 ------------------------------------------------------------------------------
--- G, the settled spendable gold: the client's stats when they are settled, the vendor's answer
--- while the stats lag it, nothing when the balance is stale. Pending purchases are debited at
--- their full quoted cost; pending sales are not credited. Returns G or nil and why.
+-- The balance less every open purchase not yet in its base; a pending sale is never credited.
+-- nil and why when the balance is stale.
 function economy.settled(s)
   check(s)
   local c = s.cash
-  if c.state == 'stale' then return nil, 'stale balance' end
-  local g = c.state == 'answered' and c.answered.carried + c.answered.stash or c.carried + c.stash
-  for _, t in ipairs(s.pending or {}) do
-    if t.op == 'buy' then g = g - t.cost end
+  if c.state == 'stale' then return nil, 'stale balance' .. (c.why and (': ' .. c.why) or '') end
+  local g = c.carried + c.stash
+  for _, t in ipairs(c.pending) do
+    if t.op == 'buy' and not t.embedded then g = g - t.quote end
   end
   return g
 end
 
-local function pending_count(s)
-  return #(s.pending or {})
-end
-
 ------------------------------------------------------------------------------
--- Stock: physical units by kind, usable or reserved.
+-- Stock: physical units, each allocated once.
 ------------------------------------------------------------------------------
-local function units_of(item)
-  local kind = economy.kind(item.code)
-  if (item.code == 'tbk' or item.code == 'ibk') then return kind, item.quantity or 0 end
-  return kind, 1
-end
-
--- Usable (physically held, unreserved, not on the cursor) counts by kind, and the items.
-function economy.available(s)
-  check(s)
-  local count, items = {}, {}
-  for _, kind in ipairs(economy.KINDS) do count[kind] = 0; items[kind] = {} end
+-- Usable physical units by kind: a potion is one unit with its restoration, a tome one unit per
+-- charge, a loose scroll one unit. Not usable: on the cursor, reserved by a drink, transfer or
+-- hand-off, committed to an action in flight, or being sold.
+local function units(s)
+  local sold = {}
+  for _, id in ipairs(s.cash.sold) do sold[id] = true end
+  local by = {}
+  for _, kind in ipairs(economy.KINDS) do by[kind] = {} end
   for _, item in ipairs(s.items or {}) do
-    local kind, n = units_of(item)
-    if kind and not item.reserved and item.location ~= 'cursor' then
-      count[kind] = count[kind] + n
-      local list = items[kind]
-      list[#list + 1] = item
+    local kind = economy.kind(item.code)
+    if kind and item.location ~= 'cursor' and not item.reserved and not item.committed and not sold[item.id] then
+      local list = by[kind]
+      if TOMES[item.code] then
+        for i = 1, item.quantity do
+          list[#list + 1] = { ref = tostring(item.id) .. '#' .. i, item = item.id, code = item.code, kind = kind, charge = i }
+        end
+      else
+        list[#list + 1] = { ref = tostring(item.id), item = item.id, code = item.code, kind = kind, amount = s.doses[item.code] }
+      end
     end
   end
-  for _, list in pairs(items) do
-    table.sort(list, function(a, b) return tostring(a.id) < tostring(b.id) end)
+  for _, list in pairs(by) do
+    table.sort(list, function(a, b)
+      local x, y = a.amount or 0, b.amount or 0
+      if x ~= y then return x < y end
+      return a.ref < b.ref
+    end)
   end
-  return count, items
+  return by
 end
 
--- What one held potion is worth in nominal doses of its kind (the amount it restores over the
--- amount of the nominal grade on the shelf, supplies.lua's tables carried in s.doses).
-local function amount(s, code)
-  return s.doses[code]
+function economy.available(s)
+  check(s)
+  local by = units(s)
+  local count = {}
+  for kind, list in pairs(by) do count[kind] = #list end
+  return count, by
+end
+
+-- The proof the obligation needs: a leg with a proved route and a demand row, a checked and
+-- executable fallback, a reachable stocked vendor. Returns a list of what is missing (empty when
+-- proved).
+local function unproved(s)
+  local w = {}
+  local leg, fb, v = s.leg, s.fallback, s.vendor
+  if not leg then w[#w + 1] = 'no leg'
+  else
+    if type(leg.id) ~= 'string' then w[#w + 1] = 'the leg has no identity' end
+    if not (type(leg.route) == 'table' and leg.route.proved == true) then w[#w + 1] = 'the leg route is not proved' end
+    if leg.demand ~= 'measured' and leg.demand ~= 'interim' then w[#w + 1] = 'the leg demand has no provenance' end
+  end
+  if not fb then w[#w + 1] = 'no fallback'
+  else
+    if not FALLBACKS[fb.kind] then w[#w + 1] = 'the fallback has no kind' end
+    if not (fb.proved == true and fb.executable == true) then w[#w + 1] = 'no checked fallback' end
+  end
+  if not v then w[#w + 1] = 'no vendor'
+  else
+    if not (type(v.route) == 'table' and v.route.proved == true and finite(v.route.horizon_s) and v.route.horizon_s >= 0) then
+      w[#w + 1] = 'no executable vendor route'
+    end
+    if v.stocked ~= true then w[#w + 1] = 'the vendor is not known to be stocked' end
+  end
+  return w
+end
+economy.unproved = unproved
+
+-- Allocate the physical units across claims, each unit once: the leg, its fallback, then the
+-- callers in their order (s.callers: an elite reserve, an upkeep drink). Potions of a kind are
+-- taken smallest first in restoration (a large one stays free for a later claim and covers
+-- several nominal doses when taken); scrolls one a unit (a tome's charge each); a rejuvenation
+-- covers one remaining nominal unit of the dearer replacement, ties to healing.
+-- Returns { claims = { name -> { need, assigned, uncovered, rejuvenation } }, owner = { ref ->
+-- claim }, locked = { item id -> true }, free = units left by kind, unknown = { causes } }.
+-- `list` replaces the default claims; `exclude` is a set of unit refs already spent.
+local allocate_claims
+function economy.allocate(s, list, exclude)
+  check(s)
+  if (list == nil or #list == 0) and exclude == nil then
+    return remember(s, 'allocate', function() return allocate_claims(s, nil, nil) end)
+  end
+  return allocate_claims(s, list, exclude)
+end
+
+allocate_claims = function(s, list, exclude)
+  local by = units(s)
+  local free = {}
+  for kind, l in pairs(by) do
+    free[kind] = {}
+    for _, u in ipairs(l) do
+      if not (exclude and exclude[u.ref]) then free[kind][#free[kind] + 1] = u end
+    end
+  end
+  local claims, order, owner, locked, unknown = {}, {}, {}, {}, {}
+  if list == nil or #list == 0 then
+    list = {}
+    if s.leg then list[#list + 1] = { name = 'leg', need = s.leg.need } end
+    if s.fallback then list[#list + 1] = { name = 'fallback', need = s.fallback.need } end
+    for _, cl in ipairs(s.callers or {}) do list[#list + 1] = { name = cl.name, need = { [cl.kind] = cl.units } } end
+  end
+  local function take(kind, i, name)
+    local u = table.remove(free[kind], i)
+    owner[u.ref], locked[u.item] = name, true
+    return u
+  end
+  for _, c in ipairs(list) do
+    local claim = { need = {}, assigned = {}, uncovered = {}, rejuvenation = {} }
+    claims[c.name], order[#order + 1] = claim, c.name
+    for _, kind in ipairs(REQUIRED) do
+      local n = c.need[kind] or 0
+      claim.need[kind] = n
+      claim.uncovered[kind] = 0
+      if n > 0 and kind == 'tsc' then
+        while n > 0 and #free.tsc > 0 do claim.assigned[#claim.assigned + 1] = take('tsc', 1, c.name).ref; n = n - 1 end
+        claim.uncovered.tsc = n
+      elseif n > 0 then
+        local price = s.prices[kind]
+        local nominal = price and s.doses[price.code]
+        if not nominal then
+          claim.uncovered[kind] = n
+          unknown[#unknown + 1] = 'no offered grade for ' .. kind
+        else
+          local want = n * nominal
+          while want > 0 and #free[kind] > 0 do
+            local u = take(kind, 1, c.name)
+            claim.assigned[#claim.assigned + 1] = u.ref
+            want = want - u.amount
+          end
+          claim.uncovered[kind] = want > 0 and math.ceil(want / nominal) or 0
+        end
+      end
+    end
+    while #free.rv > 0 and (claim.uncovered.hp > 0 or claim.uncovered.mp > 0) do
+      local hp, mp = s.prices.hp, s.prices.mp
+      local to
+      if claim.uncovered.mp > 0 and claim.uncovered.hp > 0 then
+        if not (hp and mp) then unknown[#unknown + 1] = 'no prices to assign a rejuvenation'; break end
+        to = mp.gold > hp.gold and 'mp' or 'hp'
+      else
+        to = claim.uncovered.mp > 0 and 'mp' or 'hp'
+      end
+      local u = take('rv', 1, c.name)
+      claim.uncovered[to] = claim.uncovered[to] - 1
+      claim.assigned[#claim.assigned + 1] = u.ref
+      claim.rejuvenation[#claim.rejuvenation + 1] = { ref = u.ref, code = u.code, covers = to,
+        grade = s.prices[to] and s.prices[to].code }
+    end
+  end
+  return { claims = claims, order = order, owner = owner, locked = locked, free = free, unknown = unknown }
 end
 
 ------------------------------------------------------------------------------
 -- The floor: the uncovered requirements of the next leg and its fallback.
 ------------------------------------------------------------------------------
--- Returns { R, M, need, uncovered, rejuvenation, locked, reasons }: R the nominal cost of every
--- required unit, M the cost of the uncovered ones at the next usable shop (math.huge when that
--- cannot be bought: no executable vendor or no price), `uncovered` by kind in nominal units,
--- `locked` the item ids the requirement holds (kept from optional spending and sale), and how
--- each rejuvenation was assigned.
+-- { status = 'proved' | 'unknown', R, M, need, uncovered, locked, rejuvenation, allocation, causes }.
+-- An unknown obligation has no M (nil), never zero: without a proved leg, fallback and vendor,
+-- or a price for what is uncovered, nothing is quoted or approved.
+local floor_of
 function economy.floor(s)
   check(s)
-  local need = {}
-  for _, kind in ipairs(REQUIRED) do
-    need[kind] = ((s.leg and s.leg.need[kind]) or 0) + ((s.fallback and s.fallback.need[kind]) or 0)
-  end
-  local _, items = economy.available(s)
-  local uncovered, locked, reasons = {}, {}, {}
-  for _, kind in ipairs(REQUIRED) do
-    if kind == 'tsc' then
-      local held = 0
-      for _, item in ipairs(items.tsc) do
-        if held >= need.tsc then break end
-        local _, n = units_of(item)
-        if n > 0 then held = held + n; locked[#locked + 1] = item.id end
+  return remember(s, 'floor', function() return floor_of(s) end)
+end
+
+floor_of = function(s)
+  local a = economy.allocate(s)
+  local causes = unproved(s)
+  for _, why in ipairs(a.unknown) do causes[#causes + 1] = why end
+  local need, uncovered, rejuvenation = {}, {}, {}
+  for _, kind in ipairs(REQUIRED) do need[kind], uncovered[kind] = 0, 0 end
+  for _, name in ipairs({ 'leg', 'fallback' }) do
+    local c = a.claims[name]
+    if c then
+      for _, kind in ipairs(REQUIRED) do
+        need[kind] = need[kind] + c.need[kind]
+        uncovered[kind] = uncovered[kind] + c.uncovered[kind]
       end
-      uncovered.tsc = math.max(0, need.tsc - held)
-    else
-      local price = s.prices[kind]
-      local nominal = price and amount(s, price.code)
-      if need[kind] > 0 and not nominal then
-        uncovered[kind] = need[kind]
-        reasons[#reasons + 1] = 'no nominal dose for ' .. kind
-      else
-        -- In amounts, exactly: need x nominal less what the held potions restore, best first.
-        local want = need[kind] * (nominal or 0)
-        local list = {}
-        for _, item in ipairs(items[kind]) do list[#list + 1] = item end
-        table.sort(list, function(a, b)
-          local x, y = amount(s, a.code) or 0, amount(s, b.code) or 0
-          if x ~= y then return x > y end
-          return tostring(a.id) < tostring(b.id)
-        end)
-        for _, item in ipairs(list) do
-          if want <= 0 then break end
-          local a = amount(s, item.code)
-          if a and a > 0 then want = want - a; locked[#locked + 1] = item.id end
-        end
-        uncovered[kind] = want > 0 and math.ceil(want / nominal) or 0
-      end
+      for _, r in ipairs(c.rejuvenation) do rejuvenation[#rejuvenation + 1] = r end
     end
-  end
-  -- Rejuvenations: each covers one unit, of the dearer remaining replacement, ties to healing.
-  local rejuvenation = {}
-  for _, item in ipairs(items.rv) do
-    local hp, mp = s.prices.hp and s.prices.hp.gold or 0, s.prices.mp and s.prices.mp.gold or 0
-    local to
-    if uncovered.mp > 0 and (uncovered.hp == 0 or mp > hp) then to = 'mp' elseif uncovered.hp > 0 then to = 'hp' end
-    if not to then break end
-    uncovered[to] = uncovered[to] - 1
-    locked[#locked + 1] = item.id
-    rejuvenation[#rejuvenation + 1] = { id = item.id, covers = to }
   end
   local R, M = 0, 0
   for _, kind in ipairs(REQUIRED) do
     local price = s.prices[kind]
     if need[kind] > 0 then
-      if price then R = R + need[kind] * price.gold else R = math.huge end
+      if price and R then R = R + need[kind] * price.gold else R = nil end
     end
     if uncovered[kind] > 0 then
-      if not price then
-        M = math.huge
-        reasons[#reasons + 1] = 'no price for ' .. kind
-      else
-        M = M + uncovered[kind] * price.gold
-      end
+      if not price then causes[#causes + 1] = 'no price for ' .. kind else M = M + uncovered[kind] * price.gold end
     end
   end
-  if M > 0 and not (s.vendor and s.vendor.reachable) then
-    M = math.huge
-    reasons[#reasons + 1] = 'no executable vendor'
-  end
-  return { R = R, M = M, need = need, uncovered = uncovered, locked = locked, rejuvenation = rejuvenation,
-    reasons = reasons }
+  local proved = #causes == 0
+  return { status = proved and 'proved' or 'unknown', R = proved and R or nil, M = proved and M or nil, need = need,
+    uncovered = uncovered, locked = a.locked, rejuvenation = rejuvenation, allocation = a, causes = causes }
 end
 
 -- x = G - M, the signed distance from the floor in fungible gold, or nil and why.
@@ -275,23 +617,57 @@ function economy.x(s)
   local G, why = economy.settled(s)
   if not G then return nil, why end
   local f = economy.floor(s)
-  if f.M == math.huge then return nil, 'no finite obligation: ' .. table.concat(f.reasons, ', ') end
+  if f.status ~= 'proved' then return nil, 'obligation unknown: ' .. table.concat(f.causes, ', ') end
   return G - f.M, nil, G, f
+end
+
+-- x at the vendor appointment: settled cash less the remnant obligation there, after the leg has
+-- used what is allocated to it (vendor.remnant: the next leg and fallback from the vendor, proved).
+local function vendor_x(s, G)
+  local v = s.vendor
+  if not (v and type(v.remnant) == 'table' and v.remnant.proved == true and type(v.remnant.need) == 'table') then
+    return nil, 'no proved remnant obligation at the vendor'
+  end
+  local a = economy.allocate(s)
+  -- The leg's own units (each potion, each tome charge) are spent by the time she is there; the
+  -- rest stand against the remnant.
+  local spent = {}
+  for ref, name in pairs(a.owner) do if name == 'leg' then spent[ref] = true end end
+  local r = economy.allocate(s, { { name = 'remnant', need = v.remnant.need } }, spent)
+  if #r.unknown > 0 then return nil, table.concat(r.unknown, ', ') end
+  local M = 0
+  for _, kind in ipairs(REQUIRED) do
+    local n = r.claims.remnant.uncovered[kind]
+    if n > 0 then
+      if not s.prices[kind] then return nil, 'no price for ' .. kind .. ' at the vendor' end
+      M = M + n * s.prices[kind].gold
+    end
+  end
+  return G - M, nil, M
 end
 
 ------------------------------------------------------------------------------
 -- The stock target, read by the shop and by ground pickup alike.
 ------------------------------------------------------------------------------
--- { want = { kind = count }, minimum = { kind = count }, basket = { kind = units }, cost }.
--- The incumbent's quantity rule, from the snapshot: base counts plus, for the named kinds,
--- min(cap, step x floor(basis / per)); never less than the contract's requirement.
+-- { want, mandatory, basket, cost, status }: `want` the incumbent's physical-count rule (base
+-- counts, plus for the named kinds min(cap, step x floor(basis / per))); `mandatory` the missing
+-- restoration of the obligation in potions of the offered grade, after the held stock is
+-- allocated; `basket` the larger of the policy's count deficit and the mandatory units. With the
+-- obligation unknown, `mandatory` is nil and `status` says so.
+local target_of
 function economy.target(s)
   check(s)
+  return remember(s, 'target', function() return target_of(s) end)
+end
+
+target_of = function(s)
   local pol = s.policy or {}
   local base, extra = pol.base or {}, pol.extra
   local basis = pol.basis or economy.settled(s) or 0
   local f = economy.floor(s)
-  local want, minimum = {}, {}
+  local count = economy.available(s)
+  local want, mandatory, basket = {}, {}, {}
+  local cost = 0
   for _, kind in ipairs(economy.KINDS) do
     local n = base[kind] or 0
     if extra then
@@ -299,57 +675,62 @@ function economy.target(s)
         if k == kind then n = n + math.min(extra.cap, extra.step * math.floor(basis / extra.per)) end
       end
     end
-    minimum[kind] = f.need[kind] or 0
-    want[kind] = math.max(n, minimum[kind])
-  end
-  local count = economy.available(s)
-  local basket, cost = {}, 0
-  for _, kind in ipairs(economy.KINDS) do
-    basket[kind] = math.max(want[kind] - count[kind], 0)
+    want[kind] = n
+    mandatory[kind] = f.status == 'proved' and (f.uncovered[kind] or 0) or nil
+    basket[kind] = math.max(n - count[kind], mandatory[kind] or 0)
     local price = s.prices[kind]
     if basket[kind] > 0 then cost = price and cost + basket[kind] * price.gold or math.huge end
   end
-  return { want = want, minimum = minimum, basket = basket, cost = cost, basis = basis }
+  return { want = want, mandatory = f.status == 'proved' and mandatory or nil, basket = basket, cost = cost,
+    basis = basis, status = f.status, causes = f.causes }
 end
 
 -- What the target still lacks of a kind: the one answer the shop and the ground both read.
 function economy.short(s, kind)
-  local t = economy.target(s)
-  return t.basket[kind] or 0
+  return economy.target(s).basket[kind] or 0
 end
 
 ------------------------------------------------------------------------------
 -- Honest means.
 ------------------------------------------------------------------------------
--- { cash, sale, scroll, total, doses, sold }: settled cash, what the saleable carried items fetch
--- at their actual quantities (their own quotes; nothing reserved, protected, locked or on the
--- cursor), the price of the return scroll that will be bought when none is held, and the mana
--- doses within those means. An estimate for a visit; never money to spend in the field.
+-- { cash, sale, sold, scroll, total, held, affordable, doses, contract }: settled cash; what the
+-- saleable carried items fetch at their exact current-quantity quotes (nothing reserved,
+-- committed, protected, allocated, on the cursor or already being sold); the price of the return
+-- scroll that will be bought when none is usable, at any stage; the mana doses held, counted
+-- physically as the legacy consumer counts them (mana potions and rejuvenations), less any
+-- rejuvenation the obligation assigned to healing; and those the remainder buys at the mana
+-- price. An estimate for a visit; never money to spend in the field.
 function economy.means(s)
   check(s)
   local G, why = economy.settled(s)
   if not G then return nil, why end
   local f = economy.floor(s)
-  local locked = {}
-  for _, id in ipairs(f.locked) do locked[id] = true end
+  local a = f.allocation
+  local sold_now = {}
+  for _, id in ipairs(s.cash.sold) do sold_now[id] = true end
   local sale, sold = 0, {}
   for _, item in ipairs(s.items or {}) do
-    if item.location == 'pack' and item.sell and not item.reserved and not item.protected and not locked[item.id]
-      and item.sale and item.sale > 0 then
-      sale = sale + item.sale
+    if item.location == 'pack' and item.sell and not item.reserved and not item.committed and not item.protected
+      and not a.locked[item.id] and not sold_now[item.id] and item.sale and item.sale.gold > 0 then
+      sale = sale + item.sale.gold
       sold[#sold + 1] = item.id
     end
   end
-  local count = economy.available(s)
+  local count, by = economy.available(s)
   local scroll = 0
   if count.tsc == 0 then
     if not s.prices.tsc then return nil, 'no price for the return scroll' end
     scroll = s.prices.tsc.gold
   end
+  local to_hp = {}
+  for _, r in ipairs(f.rejuvenation) do if r.covers == 'hp' then to_hp[r.ref] = true end end
+  local held = count.mp
+  for _, u in ipairs(by.rv) do if not to_hp[u.ref] then held = held + 1 end end
   local total = G + sale - scroll
-  local doses = count.mp + count.rv
-  if s.prices.mp and total > 0 then doses = doses + math.floor(total / s.prices.mp.gold) end
-  return { cash = G, sale = sale, scroll = scroll, total = total, doses = doses, sold = sold }
+  local affordable = 0
+  if s.prices.mp and total > 0 then affordable = math.floor(total / s.prices.mp.gold) end
+  return { cash = G, sale = sale, sold = sold, scroll = scroll, total = total, held = held, affordable = affordable,
+    doses = held + affordable, contract = f.status }
 end
 
 ------------------------------------------------------------------------------
@@ -368,25 +749,28 @@ local function grid(s)
   return used, free
 end
 
--- The first free placement of a w x h item (row by row, as the client fills), or nil; and the
--- free cells. Fitting is into free space only: nothing is moved out of the way.
-function economy.fit(s, w, h)
-  check(s)
-  local used, free = grid(s)
-  local cols, rows = s.pack.cols, s.pack.rows
+local function first_fit(used, cols, rows, w, h)
   for y = 0, rows - h do
     for x = 0, cols - w do
       local fits = true
       for dy = 0, h - 1 do for dx = 0, w - 1 do
         if used[(y + dy) * cols + x + dx] then fits = false end
       end end
-      if fits then return { x = x, y = y }, free end
+      if fits then return { x = x, y = y } end
     end
   end
-  return nil, free
 end
 
--- Cells the target's shortfall will need in the pack: what does not go to the belt.
+-- The first free placement of a w x h item (row by row, as the client fills), or nil; and the
+-- free cells. Fitting is into free space only: nothing is moved out of the way.
+function economy.fit(s, w, h)
+  check(s)
+  local used, free = grid(s)
+  return first_fit(used, s.pack.cols, s.pack.rows, w, h), free
+end
+
+-- Cells the target's shortfall will need in the pack: units short that the belt will not take
+-- (scrolls go into a tome only where the snapshot says the merge was observed).
 local function reserved_cells(s)
   local t = economy.target(s)
   local belt = (s.belt and s.belt.free) or {}
@@ -395,6 +779,7 @@ local function reserved_cells(s)
     local n = t.basket[kind]
     if n > 0 then
       if BELTED[kind] then n = math.max(0, n - (belt[kind] or 0)) end
+      if kind == 'tsc' and s.merge and s.merge.tsc then n = 0 end
       cells = cells + n
     end
   end
@@ -402,11 +787,18 @@ local function reserved_cells(s)
 end
 economy.reserved_cells = reserved_cells
 
--- K(F) - K(F - c): the future value of the c free cells a pickup takes, from the measured
+-- Unreserved free cells: free cells less those the target's shortfall needs (can be negative).
+local function unreserved(s)
+  local _, free = grid(s)
+  return free - reserved_cells(s), free
+end
+economy.unreserved = unreserved
+
+-- K(F) - K(F - c): the future value of the c unreserved cells a pickup takes, from the measured
 -- descending per-cell values u (padded with zeros): a cell that would stay free costs nothing.
 local function space_charge(u, F, c)
   local total = 0
-  for k = math.max(F - c, 0) + 1, F do total = total + (u[k] or 0) end
+  for k = math.max(F - c, 0) + 1, math.max(F, 0) do total = total + (u[k] or 0) end
   return total
 end
 economy.space_charge = space_charge
@@ -414,15 +806,17 @@ economy.space_charge = space_charge
 ------------------------------------------------------------------------------
 -- Decision records.
 ------------------------------------------------------------------------------
-local function record(kind, s, chosen, alternatives, inputs)
-  return { decision = kind, version = economy.VERSION, key = s.key, band = s.band, chosen = chosen,
-    alternatives = alternatives, inputs = inputs or {} }
+local function record(kind, s, quoter, chosen, disposition, alternatives, inputs)
+  return { decision = kind, version = economy.VERSION, snapshot = s.version,
+    model = quoter and quoter.version or nil, key = s.key, band = s.band, chosen = chosen,
+    disposition = disposition, alternatives = alternatives, inputs = inputs or {} }
 end
 
 local function show(v)
   if type(v) == 'number' then
     if v == math.huge then return 'inf' end
-    if v == math.floor(v) then return string.format('%d', v) end
+    if v == -math.huge then return '-inf' end
+    if v == math.floor(v) and math.abs(v) < 1e15 then return string.format('%d', v) end
     return string.format('%.3f', v)
   end
   if type(v) == 'table' then
@@ -437,57 +831,69 @@ local function show(v)
   end
   return tostring(v)
 end
+economy.show = show
 
--- One log line: the decision, the chosen alternative and every alternative weighed, with its
--- feasibility, causes and predicted outcome, in a fixed order.
+-- One log line: the decision, its disposition, the module, snapshot and model versions, the
+-- key, the subject (offer GUID), the incumbent's choice where known, the inputs, and every
+-- alternative weighed with its feasibility, support, causes, predicted outcome and branches.
 function economy.format(r)
-  local parts = { string.format('economy: %s -> %s [g%s f%s %s]', r.decision, tostring(r.chosen),
-    tostring(r.key and r.key.game), tostring(r.key and r.key.frame), tostring(r.band)), 'in ' .. show(r.inputs) }
+  local k = r.key or {}
+  local parts = { string.format('economy: %s -> %s (%s) [%s %s %s g%s %s a%s f%s %s]', r.decision, tostring(r.chosen),
+    tostring(r.disposition), tostring(r.version), tostring(r.snapshot), tostring(r.model), tostring(k.game),
+    tostring(k.character), tostring(k.area), tostring(k.frame), tostring(k.owner)) .. ' ' .. tostring(r.band) }
+  if r.subject ~= nil then parts[#parts + 1] = 'subject ' .. tostring(r.subject) end
+  if r.incumbent ~= nil then parts[#parts + 1] = 'incumbent ' .. tostring(r.incumbent) end
+  parts[#parts + 1] = 'in ' .. show(r.inputs)
   for _, a in ipairs(r.alternatives or {}) do
-    parts[#parts + 1] = string.format('%s %s%s %s', a.name, a.feasible and 'ok' or 'no',
-      (a.causes and #a.causes > 0) and ' (' .. table.concat(a.causes, '; ') .. ')' or '', show(a.predicted or {}))
+    parts[#parts + 1] = string.format('%s %s%s%s %s%s', a.name, a.feasible and 'ok' or 'no',
+      a.supported == false and ' unsupported' or '',
+      (a.causes and #a.causes > 0) and ' (' .. table.concat(a.causes, '; ') .. ')' or '', show(a.predicted or {}),
+      a.branches and (' branches ' .. show(a.branches)) or '')
   end
+  if r.yield then parts[#parts + 1] = 'yield ' .. show(r.yield) end
   return table.concat(parts, ' | ')
 end
 
 ------------------------------------------------------------------------------
 -- Hard conditions: the funded-departure certificate and the optional-spend guard.
 ------------------------------------------------------------------------------
--- Holds when the balance is settled, nothing is pending, a checked fallback exists, and every
--- unit the leg and the fallback require is physically held, usable and allocated. Gold counts
--- for nothing at a departure: the next vendor comes after the leg.
+-- Holds when the balance is settled, nothing is pending, the leg, its fallback and the vendor
+-- are proved, and every unit the leg and the fallback require is physically held, usable and
+-- allocated once. Gold counts for nothing at a departure: the next vendor comes after the leg.
 function economy.certify(s)
   check(s)
   local causes = {}
   if s.cash.state == 'stale' then causes[#causes + 1] = 'stale balance' end
-  if pending_count(s) > 0 then causes[#causes + 1] = 'pending commitment' end
-  if not s.leg then causes[#causes + 1] = 'no leg' end
-  if not (s.fallback and s.fallback.executable) then causes[#causes + 1] = 'no checked fallback' end
+  if #s.cash.pending > 0 then causes[#causes + 1] = 'pending commitment' end
   local f = economy.floor(s)
+  for _, why in ipairs(f.causes) do causes[#causes + 1] = why end
   for _, kind in ipairs(REQUIRED) do
     if f.uncovered[kind] > 0 then causes[#causes + 1] = string.format('missing %s x%d', kind, f.uncovered[kind]) end
   end
-  local x, why = economy.x(s)
-  local r = record('certify', s, #causes == 0 and 'depart' or 'hold',
-    { { name = 'depart', feasible = #causes == 0, causes = causes, predicted = { uncovered = f.uncovered } } },
-    { G = economy.settled(s), M = f.M, x = x or why })
+  local G = economy.settled(s)
+  local r = record('certify', s, nil, #causes == 0 and 'depart' or 'hold', 'decided',
+    { { name = 'depart', feasible = #causes == 0, causes = causes,
+        predicted = { uncovered = f.uncovered, assigned = f.allocation.claims } } },
+    { G = G, M = f.M, status = f.status })
   r.ok, r.causes, r.floor = #causes == 0, causes, f
   return r
 end
 
--- Optional spending (staff, hire, identify, repair, optional potions) may use G - M and no more.
+-- Optional spending (staff, hire, identify, repair, optional potions) may use G - M and no more,
+-- and only on a proved obligation and a balance that is not stale.
 function economy.can_spend(s, cost, purpose)
   check(s)
   local causes = {}
-  if not finite(cost) or cost < 0 then causes[#causes + 1] = 'cost is not a nonnegative number' end
+  local typed = finite(cost) and cost >= 0
+  if not typed then causes[#causes + 1] = 'cost is not a nonnegative number' end
   local x, why, G, f = economy.x(s)
   if not x then causes[#causes + 1] = why end
-  if x and finite(cost) and cost > x then
+  if x and typed and cost > x then
     causes[#causes + 1] = string.format('would spend %d of the reserve (spendable %d)', cost - math.max(x, 0), math.max(x, 0))
   end
-  local r = record('spend', s, #causes == 0 and 'spend' or 'keep',
-    { { name = 'spend', feasible = #causes == 0, causes = causes, predicted = { x_after = x and cost and x - cost } } },
-    { purpose = purpose, cost = cost, G = G, M = f and f.M, x = x })
+  local r = record('spend', s, nil, #causes == 0 and 'spend' or 'keep', 'decided',
+    { { name = 'spend', feasible = #causes == 0, causes = causes, predicted = { x_after = (x and typed) and x - cost or nil } } },
+    { purpose = purpose, cost = typed and cost or tostring(cost), G = G, M = f and f.M, x = x })
   r.ok, r.causes, r.spendable = #causes == 0, causes, x and math.max(x, 0) or 0
   return r
 end
@@ -495,235 +901,404 @@ end
 ------------------------------------------------------------------------------
 -- The pickup comparison.
 ------------------------------------------------------------------------------
--- offer = { id, code, w, h, sale (gold at its actual quantity, for vendor loot), detour_s,
--- request_s }. value(band, x0, x1, xp) is the macro's finite difference V(x1) - V(x0) (nil and a
--- code outside support). Stock is wanted by the same shortfall the shop buys to, and is worth
--- the purchase it saves; vendor loot is worth p x [V(x) - V(x + sale)]. Both are charged the
--- detour, the request and the future value of the free cells they take, and fit into free
--- space only. Returns a decision: chosen 'take', 'leave' or 'unknown' (the incumbent decides).
-function economy.pickup(s, offer, value)
+local function time_of(t)
+  if type(t) ~= 'table' then return nil end
+  if not (finite(t.s) and t.s >= 0 and TIMES[t.kind]) then return nil end
+  return t
+end
+
+-- What is wrong with an offer, before any arithmetic: { causes } (empty when it is well formed).
+local function offer_problems(s, offer)
+  local p = {}
+  if type(offer) ~= 'table' then return { 'the offer is not a table' } end
+  if offer.id == nil then p[#p + 1] = 'the offer has no GUID' end
+  for _, item in ipairs(s.items or {}) do
+    if offer.id ~= nil and item.id == offer.id then p[#p + 1] = 'the offer GUID is already held' end
+  end
+  if type(offer.code) ~= 'string' then p[#p + 1] = 'the offer has no code' end
+  if not (whole(offer.w) and whole(offer.h) and offer.w >= 1 and offer.h >= 1 and offer.w <= s.pack.cols and offer.h <= s.pack.rows) then
+    p[#p + 1] = 'the offer is not a valid rectangle'
+  end
+  if not time_of(offer.request) or offer.request.kind ~= 'measured' then
+    p[#p + 1] = 'the request time is not measured nonnegative seconds'
+  end
+  if not time_of(offer.detour) then p[#p + 1] = 'the detour is not typed nonnegative seconds' end
+  if not economy.kind(offer.code) and not (type(offer.sale) == 'table' and whole(offer.sale.gold) and offer.sale.gold > 0
+    and type(offer.sale.context) == 'string') then
+    p[#p + 1] = 'vendor loot needs an exact positive current-quantity quote'
+  end
+  return p
+end
+
+-- offer = { id, code, w, h, sale = { gold, context } (vendor loot: its quote at the actual
+-- quantity), detour = { s, kind = 'measured' | 'lower_bound' }, request = { s, kind = 'measured' },
+-- incumbent }. quoter: pilot.macro's quoter. Returns a decision whose `chosen` is 'take',
+-- 'leave' or 'incumbent' (unsupported: the incumbent decides), with disposition 'invalid',
+-- 'terminal', 'unsupported', 'advisory' or 'decided'.
+function economy.pickup(s, offer, quoter)
   check(s)
-  local stock = economy.kind(offer.code)
-  local alternatives = { { name = 'leave', feasible = true, predicted = { seconds = 0 } } }
-  local take = { name = 'take', feasible = false, causes = {}, predicted = {} }
-  table.insert(alternatives, 1, take)
-  local function done(chosen, inputs)
-    local r = record('pickup', s, chosen, alternatives, inputs)
-    r.offer = offer.id
+  local take = { name = 'take', feasible = false, supported = false, causes = {}, predicted = {} }
+  local alternatives = { take, { name = 'leave', feasible = true, supported = true, predicted = { seconds = 0 } } }
+  local inputs = {}
+  local function done(chosen, disposition, cause)
+    if cause then take.causes[#take.causes + 1] = cause end
+    local r = record('pickup', s, quoter, chosen, disposition, alternatives, inputs)
+    r.subject, r.incumbent = type(offer) == 'table' and offer.id or nil, type(offer) == 'table' and offer.incumbent or nil
     return r
   end
-  local function no(cause, chosen) take.causes[#take.causes + 1] = cause; return done(chosen or 'leave') end
-  local cost = (offer.request_s or 0) + (offer.detour_s or 0)
-  if not finite(offer.detour_s) or not finite(offer.request_s or 0) then
-    return no('no validated approach and rejoin', 'unknown')
+  local bad = offer_problems(s, offer)
+  if #bad > 0 then
+    for _, why in ipairs(bad) do take.causes[#take.causes + 1] = why end
+    return done('incumbent', 'invalid')
   end
-  local x, why = economy.x(s)
-  -- Where it goes: the belt for a potion with a free slot of its kind, else a free rectangle.
+  if terminal(s) then return done('incumbent', 'terminal', 'the goal is proved') end
+  local stock = economy.kind(offer.code)
+  -- Physical feasibility first: where it goes.
   local belt = stock and BELTED[stock] and s.belt and s.belt.free and (s.belt.free[stock] or 0) > 0
-  local cells = 0
-  if not belt then
-    local place = economy.fit(s, offer.w or 1, offer.h or 1)
-    if not place then return no('no free placement (swapping out of a full pack is deferred)') end
-    cells = (offer.w or 1) * (offer.h or 1)
+  local placed = { id = offer.id, code = offer.code }
+  if belt then
+    placed.location = 'belt'
+  else
+    local place = economy.fit(s, offer.w, offer.h)
+    if not place then return done('leave', 'decided', 'no free placement (swapping out of a full pack is deferred)') end
+    placed.location, placed.x, placed.y, placed.w, placed.h = 'pack', place.x, place.y, offer.w, offer.h
     take.predicted.place = place
   end
-  local _, free = grid(s)
-  local reserve = reserved_cells(s)
-  local gain, price
+  local items = {}
+  for i, v in ipairs(s.items or {}) do items[i] = v end
+  items[#items + 1] = placed
+  local beltafter = {}
+  for k, v in pairs((s.belt and s.belt.free) or {}) do beltafter[k] = v end
+  if belt then beltafter[stock] = beltafter[stock] - 1 end
+  local after = with(s, { items = items, belt = { free = beltafter } })
+  check(after)
+  -- Space: unreserved free cells before against after. A pick that fills its own reserved
+  -- shortage, or goes to the belt, takes none.
+  local F0 = unreserved(s)
+  local F1 = unreserved(after)
+  local c = math.max(F0 - F1, 0)
+  inputs.F, inputs.cells = F0, c
+  if F1 < math.min(0, F0) then return done('leave', 'decided', 'takes room the stock target needs') end
+  take.feasible = true
+  -- Support: settled cash, a proved obligation, a measured appointment.
+  local G, gwhy = economy.settled(s)
+  if not G then return done('incumbent', 'unsupported', gwhy) end
+  local f = economy.floor(s)
+  if f.status ~= 'proved' then return done('incumbent', 'unsupported', 'obligation unknown: ' .. table.concat(f.causes, ', ')) end
+  if not xp_agrees(s) then return done('incumbent', 'unsupported', 'experience lags the client level') end
+  local v = s.vendor
+  if v.band ~= s.band then return done('incumbent', 'unsupported', 'the appointment is in another band (no supported common continuation)') end
+  -- The gain, each consequence once: a change of the obligation now, else an avoided purchase at
+  -- the vendor, else (vendor loot) the realized sale at the vendor; a failure branch gains nothing.
+  local g, x0, M0, p, branch
+  local f1 = economy.floor(after)
   if stock then
-    local short = economy.short(s, stock)
-    if short <= 0 then return no('the stock target is met') end
-    price = s.prices[stock] and s.prices[stock].gold
-    if not price then return no('no price for ' .. stock, 'unknown') end
-    -- Its own shortfall's cell was reserved for it: the reserve falls by what it fills.
-    if not belt then reserve = reserve - 1 end
+    local dM = f.M - f1.M
+    if dM > 0 then
+      g, x0, M0, p, branch = dM, G - f.M, f.M, 1, 'obligation'
+    else
+      local short0, short1 = economy.short(s, stock), economy.short(after, stock)
+      local price = s.prices[stock]
+      if short0 <= short1 then return done('leave', 'decided', 'the stock target is met') end
+      if not (price and v.sells and v.sells[stock]) then return done('leave', 'decided', 'no purchase of ' .. stock .. ' it would avoid') end
+      if not finite(v.p_visit) or not v.p_source then return done('incumbent', 'unsupported', 'no measured appointment') end
+      local xv, why, Mv = vendor_x(s, G)
+      if not xv then return done('incumbent', 'unsupported', why) end
+      g, x0, M0, p, branch = (short0 - short1) * price.gold, xv, Mv, v.p_visit, 'avoided purchase'
+    end
   else
-    if not finite(offer.sale) or offer.sale <= 0 then return no('no positive sale quote') end
-    price = offer.sale
+    if not finite(v.p_sale) or not v.p_source then return done('incumbent', 'unsupported', 'no measured sale appointment') end
+    if not finite(v.realized) then return done('incumbent', 'unsupported', 'no measured realized quote fraction') end
+    if v.p_sale <= 0 or v.realized <= 0 then return done('leave', 'decided', 'no supported sale appointment') end
+    local xv, why, Mv = vendor_x(s, G)
+    if not xv then return done('incumbent', 'unsupported', why) end
+    g, x0, M0, p, branch = math.floor(offer.sale.gold * v.realized), xv, Mv, v.p_sale, 'sale'
   end
-  if not belt and free - cells < reserve then return no('takes room the stock target needs') end
-  if not x then return no(why, 'unknown') end
-  local p = stock and 1 or ((s.vendor and finite(s.vendor.p_sale)) and s.vendor.p_sale or 0)
-  if p <= 0 then return no('no supported sale appointment') end
-  local d, _, code = value(s.band, x, x + price, s.experience)
   local space = 0
-  if cells > 0 then
-    if not s.space then return no('no measured future-fill table for the pack', 'unknown') end
-    space = space_charge(s.space.u, math.max(free - reserve, 0), cells)
+  if c > 0 then
+    if not s.space then return done('incumbent', 'unsupported', 'no measured future-fill table for the pack') end
+    space = space_charge(s.space.u, F0, c)
   end
+  local cost = offer.request.s + offer.detour.s
+  inputs.G, inputs.M, inputs.x, inputs.gold, inputs.p, inputs.branch = G, M0, x0, g, p, branch
+  local d, meta, code = quoter.difference(s.band, x0, x0 + g, s.experience, M0)
   if d == nil then
     if code == 'above_support' then
-      -- Beyond the band's top knot the curve's remaining value is below V(hi): a sound bound.
-      local band = s.band
-      local hi = s.bounds and s.bounds[band] and s.bounds[band].hi
-      local bound = s.bounds and s.bounds[band] and s.bounds[band].value_hi
-      if bound and p * bound <= cost + space then
-        take.predicted = { gain_at_most = p * bound, cost = cost, space = space }
-        return no('gold is worth at most ' .. show(p * bound) .. ' s above the support (' .. tostring(hi) .. ')')
+      local tail = quoter.tail(s.band)
+      if tail and x0 >= tail.hi and quoter.decides(s.band) then
+        -- From at or above the top knot no gain exceeds the declared tail's value at hi.
+        local most = p * tail.value_hi
+        take.predicted = { gain_at_most = most, cost = cost, space = space }
+        if most <= cost + space then return done('leave', 'decided', 'gold is worth at most ' .. show(most) .. ' s above the support') end
       end
     end
-    return no('outside the supported cash range', 'unknown')
+    return done('incumbent', 'unsupported', 'quote refused: ' .. tostring(meta) .. ' (' .. tostring(code) .. ')')
   end
-  gain = p * -d
+  local gain = p * -d
   local net = gain - space - cost
-  take.predicted = { gain = gain, space = space, seconds = -net, x_after = x + price,
-    cells = cells, belt = belt and true or false, place = take.predicted.place }
-  if net > 0 then
-    take.feasible = true
-    return done('take', { x = x, price = price, p = p, free = free, reserve = reserve })
+  take.supported = true
+  take.branches = { { name = branch, p = p, gold = g, x_after = x0 + g, seconds = -d },
+    { name = branch == 'obligation' and 'none' or 'no ' .. branch, p = 1 - p, gold = 0, seconds = 0 } }
+  take.predicted = { gain = gain, space = space, cost = cost, seconds = -net, cells = c, belt = belt and true or false,
+    place = take.predicted.place, lower_bound = offer.detour.kind == 'lower_bound' or nil }
+  if net <= 0 then return done('leave', 'decided', 'not worth the time') end
+  if offer.detour.kind == 'lower_bound' then
+    take.supported = false
+    return done('incumbent', 'unsupported', 'the detour is a lower bound: it can only reject')
   end
-  take.causes[#take.causes + 1] = 'not worth the time'
-  return done('leave', { x = x, price = price, p = p, free = free, reserve = reserve })
+  if not meta.decides then
+    take.supported = false
+    return done('incumbent', 'advisory', 'the quote is advisory (' .. tostring(meta.authority) .. ')')
+  end
+  return done('take', 'decided')
 end
 
 ------------------------------------------------------------------------------
--- Baskets, by the finite difference of whole values.
+-- Baskets: real shelf items, a successor each, by the finite difference of whole values.
 ------------------------------------------------------------------------------
--- candidates = { { name, items = { { kind, units, price } }, saving_s } }: what each basket buys
--- and the seconds its optional part is predicted to save (with the caller's provenance). A
--- basket is feasible when the balance is settled with nothing pending, its cost is within G, it
--- leaves no requirement uncovered and it fits (belt slots of its kind first, then free cells).
--- Its score is [V(x') - V(x)] - saving_s, x' = G' - M' after it; required units do not move x.
-function economy.baskets(s, candidates, value)
+-- candidates = { { name, buys = { { id = shelf item id, count } }, incumbent = true|nil,
+-- continuation = { s, model, version } | nil } }: what each basket buys off the live shelf, and
+-- for its optional part the supported continuation it is predicted to save (`s` seconds saved).
+-- A basket is feasible on a live shelf at a reachable vendor, with the balance settled and
+-- nothing pending, a proved obligation, the cost within G, no requirement left uncovered, and
+-- every item placed (the belt for its kind first, then a real rectangle). Its successor's
+-- liquidity is V(x') - V(x); required units do not move x. The order is paid one request at a
+-- time, replanned after each receipt. Without a supported score (an unsupported continuation, an
+-- advisory or refused quote) the incumbent's basket is kept.
+function economy.baskets(s, candidates, quoter)
   check(s)
+  local alternatives = {}
   local G, gwhy = economy.settled(s)
   local f = economy.floor(s)
-  local x = G and f.M ~= math.huge and G - f.M or nil
-  local _, free = grid(s)
-  local alternatives, best = {}, nil
+  local shelf, v = s.shelf, s.vendor
+  local here = {}
+  if not (shelf and shelf.fresh == true and v and shelf.vendor == v.id and shelf.frame == s.key.frame) then
+    here[#here + 1] = 'no live shelf at a reachable vendor'
+  end
+  if not G then here[#here + 1] = gwhy end
+  if #s.cash.pending > 0 then here[#here + 1] = 'pending commitment' end
+  if f.status ~= 'proved' then here[#here + 1] = 'obligation unknown: ' .. table.concat(f.causes, ', ') end
+  local xp_ok = xp_agrees(s)
+  local on_shelf = {}
+  for _, it in ipairs(shelf and shelf.items or {}) do on_shelf[it.id] = it end
+  local x = (G and f.M) and G - f.M or nil
+  local best, incumbent, supported_all, first_ok = nil, nil, true, nil
   for order, c in ipairs(candidates) do
-    local a = { name = c.name, feasible = false, causes = {}, predicted = {} }
+    local a = { name = c.name, feasible = false, supported = true, causes = {}, predicted = {}, incumbent = c.incumbent }
     alternatives[#alternatives + 1] = a
-    local cost, units, bought, cells = 0, 0, {}, 0
-    local belt = {}
-    for k, v in pairs((s.belt and s.belt.free) or {}) do belt[k] = v end
-    for _, item in ipairs(c.items or {}) do
-      cost = cost + item.units * item.price
-      units = units + item.units
-      bought[item.kind] = (bought[item.kind] or 0) + item.units
-      local n = item.units
-      if BELTED[item.kind] then
-        local into = math.min(n, belt[item.kind] or 0)
-        belt[item.kind] = (belt[item.kind] or 0) - into
-        n = n - into
-      end
-      cells = cells + n
-    end
-    if not G then a.causes[#a.causes + 1] = gwhy end
-    if pending_count(s) > 0 then a.causes[#a.causes + 1] = 'pending commitment' end
-    if G and cost > G then a.causes[#a.causes + 1] = string.format('costs %d of %d settled', cost, G) end
-    if cells > free then a.causes[#a.causes + 1] = string.format('needs %d cells of %d free', cells, free) end
-    local Mafter = 0
-    for _, kind in ipairs(REQUIRED) do
-      local left = math.max(0, f.uncovered[kind] - (bought[kind] or 0))
-      if left > 0 then
-        a.causes[#a.causes + 1] = string.format('leaves %s x%d uncovered', kind, left)
-        Mafter = Mafter + left * ((s.prices[kind] and s.prices[kind].gold) or math.huge)
-      end
-    end
-    if f.M == math.huge then a.causes[#a.causes + 1] = 'no finite obligation' end
-    if #a.causes == 0 then
-      local x1 = (G - cost) - Mafter
-      local d, why = value(s.band, x, x1, s.experience)
-      if d == nil then
-        a.causes[#a.causes + 1] = 'outside the supported cash range (' .. tostring(why) .. ')'
+    for _, why in ipairs(here) do a.causes[#a.causes + 1] = why end
+    local cost, units, bought, requests = 0, 0, {}, {}
+    local items = {}
+    for i, it in ipairs(s.items or {}) do items[i] = it end
+    local used = grid(s)
+    local beltfree = {}
+    for k, n in pairs((s.belt and s.belt.free) or {}) do beltfree[k] = n end
+    for i, b in ipairs(c.buys or {}) do
+      local it = type(b) == 'table' and on_shelf[b.id]
+      if not it then a.causes[#a.causes + 1] = 'buy ' .. i .. ' is not on the shelf'
+      elseif not whole(b.count) or b.count < 1 then a.causes[#a.causes + 1] = 'buy ' .. i .. ' has no whole count'
       else
+        local kind = economy.kind(it.code)
+        for n = 1, b.count do
+          cost, units = cost + it.price, units + 1
+          bought[kind] = (bought[kind] or 0) + 1
+          requests[#requests + 1] = { shelf = it.id, code = it.code, price = it.price }
+          local new = { id = 'buy:' .. tostring(it.id) .. ':' .. n, code = it.code }
+          if BELTED[kind] and (beltfree[kind] or 0) > 0 then
+            beltfree[kind] = beltfree[kind] - 1
+            new.location = 'belt'
+          else
+            local place = first_fit(used, s.pack.cols, s.pack.rows, it.w, it.h)
+            if not place then
+              a.causes[#a.causes + 1] = 'no room for ' .. it.code
+            else
+              for dy = 0, it.h - 1 do for dx = 0, it.w - 1 do used[(place.y + dy) * s.pack.cols + place.x + dx] = true end end
+              new.location, new.x, new.y, new.w, new.h = 'pack', place.x, place.y, it.w, it.h
+            end
+          end
+          if new.location then items[#items + 1] = new end
+        end
+      end
+    end
+    if G and cost > G then a.causes[#a.causes + 1] = string.format('costs %d of %d settled', cost, G) end
+    if #a.causes == 0 then
+      -- The successor: the stock bought, the gold spent, the obligation reallocated.
+      local cash = { version = economy.CASH, frame = s.cash.frame, state = 'settled', carried = 0, stash = G - cost, pending = {}, sold = {} }
+      local after = with(s, { items = items, cash = cash, belt = { free = beltfree } })
+      check(after)
+      local f1 = economy.floor(after)
+      for _, kind in ipairs(REQUIRED) do
+        if f1.uncovered[kind] > 0 then a.causes[#a.causes + 1] = string.format('leaves %s x%d uncovered', kind, f1.uncovered[kind]) end
+      end
+      if #a.causes == 0 then
         a.feasible = true
-        a.predicted = { cost = cost, x_after = x1, liquidity_s = d, saving_s = c.saving_s or 0,
-          seconds = d - (c.saving_s or 0), units = units }
-        local better = not best or a.predicted.seconds < best.a.predicted.seconds
-          or (a.predicted.seconds == best.a.predicted.seconds and units < best.a.predicted.units)
-        if better then best = { a = a, order = order } end
+        if not first_ok then first_ok = a end
+        local x1 = (G - cost) - f1.M
+        local transaction = v.trade_s and #requests * v.trade_s or nil
+        a.predicted = { cost = cost, G_after = G - cost, M_after = f1.M, x_after = x1, units = units,
+          stock_after = bought, transaction_s = transaction }
+        a.order, a.replan = requests, 'after each receipt'
+        local optional = x1 < x or (c.continuation ~= nil)
+        local saving = 0
+        if optional then
+          local cont = c.continuation
+          if not (type(cont) == 'table' and finite(cont.s) and type(cont.model) == 'string' and type(cont.version) == 'string') then
+            a.supported = false
+            a.causes[#a.causes + 1] = 'its optional part has no supported continuation'
+          else
+            saving = cont.s
+          end
+        end
+        if transaction == nil then a.supported = false; a.causes[#a.causes + 1] = 'no measured transaction seconds' end
+        if not xp_ok then a.supported = false; a.causes[#a.causes + 1] = 'experience lags the client level' end
+        local d, meta, code = quoter.difference(s.band, x, x1, s.experience, f.M)
+        if d == nil then
+          a.supported = false
+          a.causes[#a.causes + 1] = 'quote refused: ' .. tostring(meta) .. ' (' .. tostring(code) .. ')'
+        elseif not meta.decides then
+          a.supported = false
+          a.causes[#a.causes + 1] = 'the quote is advisory (' .. tostring(meta.authority) .. ')'
+        end
+        if a.supported then
+          a.predicted.liquidity_s, a.predicted.continuation_s = d, saving
+          a.predicted.seconds = d + transaction - saving
+          local better = not best or a.predicted.seconds < best.predicted.seconds
+            or (a.predicted.seconds == best.predicted.seconds and units < best.predicted.units)
+          if better then best = a end
+        else
+          supported_all = false
+        end
+        if c.incumbent then incumbent = a end
       end
     end
   end
-  local r = record('basket', s, best and best.a.name or 'none', alternatives, { G = G, M = f.M, x = x })
-  r.ok = best ~= nil
+  local chosen, disposition
+  if best and supported_all then
+    chosen, disposition = best.name, 'decided'
+  elseif incumbent then
+    chosen, disposition = incumbent.name, 'incumbent'
+  elseif first_ok then
+    -- Mandatory stock stays executable when its physical and cash checks pass: the first
+    -- feasible basket in the incumbent's shop order.
+    chosen, disposition = first_ok.name, 'incumbent'
+  else
+    chosen, disposition = 'none', 'decided'
+  end
+  local r = record('basket', s, quoter, chosen, disposition, alternatives, { G = G, M = f.M, x = x })
+  r.ok = chosen ~= 'none'
   return r
 end
 
 ------------------------------------------------------------------------------
--- The departure, with the bootstrap's bounded earning and recovery option.
+-- The departure, with the bootstrap's bounded earning and checked recovery.
 ------------------------------------------------------------------------------
--- legs = { { name, leg = { need }, fallback = { need, executable }, seconds } }: the candidate
--- departures. The fastest certified one is chosen. With none certified the decision is the
--- executable bootstrap, never empty: earn (the incumbent's earning loop, bounded by
--- s.bootstrap.earn.limit_s, until the cheapest candidate certifies), or, when earning is not
--- executable, recover (a new game: the healer is free and the shop beside her).
+-- legs = { { name, leg, fallback, seconds = { s, kind = 'measured' } } }: the candidate
+-- departures, each certified on the same snapshot. The fastest certified one with comparable
+-- (measured, nonnegative) time is chosen; certified ones without are taken in the order given.
+-- With none certified: `earn` (the incumbent's earning loop, s.bootstrap.earn = { executable,
+-- budget_s, elapsed_s, exit = { proved, kind } }, within its finite game-time budget and toward
+-- the supported candidate with the least uncovered cost); else `reset` (s.bootstrap.reset =
+-- { executable, owner }) only when executable; else `yield`: a typed result for the supervisor,
+-- never an action.
 function economy.depart(s, legs)
   check(s)
-  local alternatives, best, closest = {}, nil, nil
+  local alternatives, best, first, closest = {}, nil, nil, nil
   for _, option in ipairs(legs) do
-    -- The same snapshot with this leg and fallback, validated like any other.
-    local copy = {}
-    for k, v in pairs(s) do copy[k] = v end
-    copy.leg, copy.fallback = option.leg, option.fallback
+    local copy = with(s, { leg = option.leg, fallback = option.fallback })
     local cert = economy.certify(copy)
-    local a = { name = option.name, feasible = cert.ok, causes = cert.causes,
-      predicted = { seconds = option.seconds, uncovered = cert.floor.uncovered, M = cert.floor.M } }
+    local t = time_of(option.seconds)
+    local comparable = t and t.kind == 'measured'
+    local a = { name = option.name, feasible = cert.ok, supported = cert.floor.status == 'proved', causes = cert.causes,
+      predicted = { seconds = comparable and t.s or nil, uncovered = cert.floor.uncovered, M = cert.floor.M } }
+    if cert.ok and not comparable then a.causes[#a.causes + 1] = 'no comparable measured time' end
     alternatives[#alternatives + 1] = a
-    if cert.ok and finite(option.seconds) and (not best or option.seconds < best.predicted.seconds) then best = a end
-    if not cert.ok and cert.floor.M ~= math.huge and (not closest or cert.floor.M < closest.predicted.M) then closest = a end
+    if cert.ok then
+      if not first then first = a end
+      if comparable and (not best or t.s < best.predicted.seconds) then best = a end
+    end
+    if not cert.ok and cert.floor.status == 'proved' and (not closest or cert.floor.M < closest.predicted.M) then closest = a end
   end
   local boot = s.bootstrap or {}
-  local earn = { name = 'earn', feasible = boot.earn and boot.earn.executable or false, causes = {},
-    predicted = { limit_s = boot.earn and boot.earn.limit_s, until_certified = closest and closest.name } }
-  if not earn.feasible then earn.causes[#earn.causes + 1] = 'no executable earning option' end
-  local recover = { name = 'recover', feasible = true, causes = {}, predicted = { action = 'new game' } }
+  local e = boot.earn
+  local earn = { name = 'earn', feasible = false, causes = {}, predicted = {} }
+  if type(e) ~= 'table' or e.executable ~= true then earn.causes[#earn.causes + 1] = 'no executable earning option'
+  else
+    if not (finite(e.budget_s) and e.budget_s > 0) then earn.causes[#earn.causes + 1] = 'no finite game-time budget' end
+    if not (finite(e.elapsed_s) and e.elapsed_s >= 0) then earn.causes[#earn.causes + 1] = 'no elapsed game time' end
+    if not (type(e.exit) == 'table' and e.exit.proved == true) then earn.causes[#earn.causes + 1] = 'no proved exit policy' end
+    if finite(e.budget_s) and finite(e.elapsed_s) and e.elapsed_s >= e.budget_s then earn.causes[#earn.causes + 1] = 'its budget is spent' end
+    if not closest then earn.causes[#earn.causes + 1] = 'no supported candidate to earn toward' end
+    earn.feasible = #earn.causes == 0
+    earn.predicted = { budget_s = e.budget_s, remaining_s = (finite(e.budget_s) and finite(e.elapsed_s)) and e.budget_s - e.elapsed_s or nil,
+      until_certified = closest and closest.name, exit = type(e.exit) == 'table' and e.exit.kind or nil }
+  end
+  local rs = boot.reset
+  local reset = { name = 'reset', feasible = type(rs) == 'table' and rs.executable == true, causes = {},
+    predicted = { owner = type(rs) == 'table' and rs.owner or nil } }
+  if not reset.feasible then reset.causes[#reset.causes + 1] = 'no executable reset' end
   alternatives[#alternatives + 1] = earn
-  alternatives[#alternatives + 1] = recover
-  local chosen = best and best.name or (earn.feasible and 'earn' or 'recover')
-  local r = record('depart', s, chosen, alternatives, { G = economy.settled(s) })
-  r.ok = best ~= nil
+  alternatives[#alternatives + 1] = reset
+  local pick = best or first
+  local chosen = pick and pick.name or earn.feasible and 'earn' or reset.feasible and 'reset' or 'yield'
+  local r = record('depart', s, nil, chosen, chosen == 'yield' and 'yield' or 'decided', alternatives, { G = economy.settled(s) })
+  r.ok = pick ~= nil
+  if chosen == 'yield' then
+    r.yield = { to = 'supervisor', reason = 'no certified departure, no executable earning and no executable reset' }
+  end
   return r
 end
 
 ------------------------------------------------------------------------------
--- The one thin reader of the game (not used by the tests; see the specification, section 2).
+-- Capture: the snapshot from what the adapter reads at the transaction owner.
 ------------------------------------------------------------------------------
--- args: band, leg, fallback, policy, vendor, space, bootstrap, prices (the shelf or the
--- reference), doses (lib/supplies' tables), pending (outstanding trades from the shop's own
--- receipts), ledger (the shop's last vendor answer: { carried, stash }) and stale (true while a
--- trade went out unanswered), belt_free ({ hp, mp, rv } from game.belt_slot over the pack).
--- Returns a snapshot or nil and why.
-function economy.observe(args)
-  local me = game.me and game.me()
-  if not me then return nil, 'no player' end
-  local supplies = require 'lib.supplies'
-  if not args.doses then
-    -- What each grade restores (lib/supplies' tables). Only ratios within a kind are used, so
-    -- the class coefficient, which multiplies every grade of a kind alike, is left out.
-    args.doses = {}
-    for code, v in pairs(supplies.HEALTH_DOSES) do args.doses[code] = v end
-    for code, v in pairs(supplies.MANA_DOSES) do args.doses[code] = v end
-  end
+-- inputs (all explicit; nothing here reads a binding):
+--   me        game.me(): id, class, level, experience, area (gold is the ledger's, not this)
+--   game, frame, character, owner   the frame key (charon.game_id, charon.frame, the save name,
+--                                   the committed owner)
+--   den       the quest phase from the quest record: 'uncleared' | 'pending' | 'credited'
+--   items     game.items() rows: id, code, location ('belt' | 'container' | 'cursor' | ...),
+--             page, grid_x, grid_y, width, height, quantity, max_stack
+--   reserved  { [id] = true } for every item lib/supplies.available refuses
+--   committed { [id] = true } items an action in flight owns (a spare the portal owner holds)
+--   protected { [id] = true } kept: gear she will wear, a rune, a find to read
+--   sellable  { [id] = true } the shop's own disposition (lib/services for_sale)
+--   quotes    { [id] = { gold, context } } exact current-quantity quotes (town.sell_value)
+--   cash      the reconcile() capture of this frame
+--   belt_free, prices, doses, leg, fallback, vendor, shelf, space, bootstrap, callers, policy,
+--   merge, pack ({ cols, rows }: 10 x 4 by default)
+-- Returns a validated snapshot, or nil and why.
+function economy.capture(inputs)
+  local me = inputs.me
+  if type(me) ~= 'table' then return nil, 'no player' end
   local items = {}
-  for _, item in ipairs(game.items()) do
-    local location = item.location == 'belt' and 'belt' or item.location == 'cursor' and 'cursor'
-      or (item.location == 'container' and item.page == 0) and 'pack' or nil
+  for _, row in ipairs(inputs.items or {}) do
+    local location = row.location == 'belt' and 'belt' or row.location == 'cursor' and 'cursor'
+      or (row.location == 'container' and row.page == 0) and 'pack' or nil
     if location then
-      items[#items + 1] = { id = item.id, code = item.code, location = location,
-        x = item.grid_x, y = item.grid_y, w = item.width or 1, h = item.height or 1,
-        quantity = item.quantity, max_stack = item.max_stack,
-        reserved = not supplies.available(item, me),
-        sale = location == 'pack' and town and town.sell_value and town.sell_value(item) or nil,
-        sell = args.sellable and args.sellable(item) or false,
-        protected = args.protected and args.protected(item) or false }
+      local id = row.id
+      items[#items + 1] = { id = id, code = row.code, location = location,
+        x = location == 'pack' and row.grid_x or nil, y = location == 'pack' and row.grid_y or nil,
+        w = location == 'pack' and row.width or nil, h = location == 'pack' and row.height or nil,
+        quantity = row.quantity, max_stack = row.max_stack,
+        reserved = (inputs.reserved or {})[id] == true, committed = (inputs.committed or {})[id] == true,
+        protected = (inputs.protected or {})[id] == true, sell = (inputs.sellable or {})[id] == true,
+        sale = location == 'pack' and (inputs.quotes or {})[id] or nil }
     end
   end
-  local state = args.stale and 'stale' or args.ledger and 'answered' or 'settled'
+  local level = me.level
   local snap = {
     version = economy.SNAPSHOT,
-    key = { game = charon.game_id and charon.game_id() or 0, frame = charon.frame and charon.frame() or 0, player = me.id },
-    class = me.class, band = args.band, experience = me.experience,
-    cash = { carried = me.gold, stash = me.stash_gold or 0, state = state, answered = args.ledger },
-    pending = args.pending or {}, items = items,
-    -- The inventory page: 10 columns by 4 rows (lib/gear.free_cell; the client's grid).
-    pack = { cols = args.cols or 10, rows = args.rows or 4 },
-    belt = { free = args.belt_free or {} },
-    prices = args.prices, doses = args.doses,
-    vendor = args.vendor, leg = args.leg, fallback = args.fallback, policy = args.policy,
-    space = args.space, bootstrap = args.bootstrap, bounds = args.bounds,
+    key = { game = inputs.game, frame = inputs.frame, character = inputs.character, area = me.area, owner = inputs.owner,
+      player = me.id },
+    class = me.class, level = level, experience = me.experience, den = inputs.den,
+    band = (economy.DEN[inputs.den] and whole(level)) and economy.band_of(inputs.den, level) or nil,
+    cash = inputs.cash, items = items,
+    pack = inputs.pack or { cols = 10, rows = 4 },
+    belt = { free = inputs.belt_free or {} },
+    prices = inputs.prices, doses = inputs.doses,
+    leg = inputs.leg, fallback = inputs.fallback, vendor = inputs.vendor, shelf = inputs.shelf,
+    space = inputs.space, bootstrap = inputs.bootstrap, callers = inputs.callers, policy = inputs.policy,
+    merge = inputs.merge,
   }
   local ok, p = economy.validate(snap)
   if not ok then return nil, table.concat(p, '; ') end
