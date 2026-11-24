@@ -1,4 +1,4 @@
--- The Tower at levels 10 and 11 (scripts/pilot/tower1011.lua; build variant `tower1011`).
+-- The Tower at levels 10 and 11 (scripts/pilot/tower1011.lua; pilot arm `tower1011`, scripts/pilot/arms.lua).
 --
 -- 1. The module on its own, over a fake act: through level 9 and from 12 the incumbent's tables
 --    (the same objects); at 10 and 11 only the cellars she can reach, by a known waypoint, a walk to
@@ -48,7 +48,7 @@ end
 local EVERY = { 3, 4, 6, 20, 21, 22, 23, 24, 25, 34 }
 local function world()
   local S = { game = 1, log = {}, kv = {}, known = { [1] = true, [3] = true, [6] = true }, refused = {}, left = nil,
-    mlvl = {}, me = { name = 'T', level = 10, area = 6, in_town = false } }
+    mlvl = {}, me = { name = 'T', level = 10, area = 6, in_town = false }, data = {}, nowp = {} }
   -- From each place, hops to every level (a line: 1-3-6-20-21-...-25, with 4 and 34 off 3).
   local line = { 1, 3, 6, 20, 21, 22, 23, 24, 25 }
   local function hops(from)
@@ -90,6 +90,13 @@ local function make(tower, S, extra)
     prior = function(level) return 1, { monster_level = S.mlvl[level] or 8 } end,
     enter_gap = 1, known = function() return S.known end, refused = function(level) return S.refused[level] end,
     farm_left = function() return S.left end, follows = function() return true end, town = 1,
+    data = function() return S.data end, no_wp = function(level) return S.nowp[level] end,
+    -- PROGRESS.farm_waypoint (pilot/objective.lua), as written there.
+    farm_waypoint = function(in_town, foot_hops, via, onward_hops)
+      local by_waypoint = via and 1 + (onward_hops or math.huge) or math.huge
+      if not in_town and foot_hops ~= nil and foot_hops <= by_waypoint then return nil end
+      return via
+    end,
     store = { get = function(k) return S.kv[k] end, set = function(k, v) S.kv[k] = v end },
     log = function(line) S.log[#S.log + 1] = line end,
     spent = function() return S.m and S.m.data.spent or {} end, -- (read only by the planted fault)
@@ -211,7 +218,7 @@ local function unit_checks(tower)
   m.data.farm_area, m.data.farm_via = 21, { [21] = 6 }
   to = state.tick(m)
   assert(to == 'decide', 'a farm riding from a waypoint the objective no longer uses goes back to decide')
-  assert(find(S.log, 'tower1011: the farm in Tower Cellar Level 1 rides from 6, the objective from nil; back to decide') == 1)
+  assert(find(S.log, 'tower1011: the farm in Tower Cellar Level 1 goes by 6, the objective by nil (from here nil); back to decide') == 1)
   S.refused, S.known = {}, { [1] = true, [3] = true, [6] = true }
   -- A goal outside the assignment (made at level 9 and somehow kept) is dropped too.
   m = machine()
@@ -237,9 +244,9 @@ local function unit_checks(tower)
   S.game = 12 -- a new game, no cellar reached in the last: a miss
   t.all_farms(nil)
   assert(find(S.log, 'tower1011: attempt at level 10 in game 11 missed the cellars; 1 in a row') == 1)
-  local mm = commit(23)
-  S.me.area = 21 -- arrival in any cellar, on a farm frame: the streak is cleared
-  state.tick(mm)
+  commit(23)
+  S.me.area = 21 -- arrival in any cellar, on any playable frame: the streak is cleared
+  t.frame(S.me)
   assert(find(S.log, 'tower1011: game 12 at level 10 reached Tower Cellar Level 1') == 1)
   S.game, S.me.area = 13, 1
   t.all_farms(nil)
@@ -270,6 +277,60 @@ local function unit_checks(tower)
   S.kv['pilot.tower1011.T.attempt'] = '16:10:0'
   t.all_farms(nil)
   assert(find(S.log, 'tower1011: attempt at level 10 in game 16 cleared by the level change to 11') == 1)
+
+  -- A waypoint she lacks whose click was refused, or that was not found (this game or for the
+  -- session), is no anchor to acquire: a walk from the field, nothing from town.
+  S.kv = {}
+  S.me.level, S.me.area, S.me.in_town, S.known = 10, 3, false, { [1] = true, [3] = true }
+  for _, case in ipairs({ { 'click', function() S.data.wp_refused = 6 end, 'waypoint refused' },
+      { 'this game', function() S.data.no_wp = 6 end, 'waypoint not found' },
+      { 'the session', function() S.nowp[6] = true end, 'waypoint not found' } }) do
+    S.data, S.nowp = {}, {}
+    case[2]()
+    every, via, onward = t.all_farms(nil)
+    assert(same(every, { 21, 22, 23, 24, 25 }) and via[21] == nil and onward[21] == S.hops(3)[21],
+      'unknown anchor refused (' .. case[1] .. '): the walk, no ride anchor')
+    S.me.area, S.me.in_town = 1, true
+    every = t.all_farms(nil)
+    assert(every == S.returned.every and find(S.log, '21:' .. case[3]) >= 1,
+      'unknown anchor refused (' .. case[1] .. '), in town: the incumbent list')
+    S.me.area, S.me.in_town = 3, false
+  end
+  -- ... and a cached objective that would acquire it is dropped when that becomes known.
+  S.data, S.nowp = {}, {}
+  m = machine()
+  S.m = m
+  goal = t.objective(m, S.me)
+  assert(goal.area == 21 and goal.via == 6, 'acquire: the objective keeps the waypoint')
+  S.data.no_wp = 6
+  again = t.objective(m, S.me)
+  assert(again ~= goal and again.via == nil, 'the anchor found missing this game: the cache is dropped, the walk taken')
+  S.data = {}
+
+  -- Walk against ride: a walk the executor would take from here stays valid; a walk from town
+  -- where the objective rides does not.
+  S.known = { [1] = true, [3] = true, [6] = true }
+  local walking = t.wrap_farm({ enter = function() end, tick = function() return 'farmed' end })
+  m = machine()
+  S.m, S.me.area, S.me.in_town = m, 6, false
+  goal = t.objective(m, S.me)
+  m.data.farm_area, m.data.farm_via = goal.area, nil -- committed to the walk (foot 2 <= ride 1 + 2)
+  assert(goal.via == 6 and walking.tick(m) == 'farmed', 'walking from the Black Marsh, the objective riding: valid')
+  local town = t.wrap_farm({ enter = function() end, tick = function() return 'farmed' end })
+  S.me.area, S.me.in_town = 1, true
+  assert(town.tick(m) == 'decide', 'in town on foot where the objective rides from its waypoint: back to decide')
+  assert(find(S.log, 'goes by nil, the objective by 6 (from here 6); back to decide') == 1)
+  S.me.area, S.me.in_town = 6, false
+
+  -- Arrival while the farm is preempted (another state, transit): seen on the playable frame.
+  S.kv, S.game = {}, 30
+  commit(24)
+  S.me.area = 22 -- (never a farm tick: a portal, say)
+  t.frame(S.me)
+  assert(find(S.log, 'tower1011: game 30 at level 10 reached Tower Cellar Level 2') == 1, 'preempted arrival is seen')
+  S.game, S.me.area = 31, 1
+  t.all_farms(nil)
+  assert(find(S.log, 'in game 30 missed') == 0, 'and is no miss')
 
   -- Outside the band every wrapper passes straight through.
   S.me.level = 9
@@ -337,10 +398,10 @@ local function world_checks()
   -- Level 9: the arm plays the incumbent's game.
   local base = PW.run('scripts/game/pilot.lua', at_level('level12', 9))
   local arm = PW.run('scripts/game/pilot.lua', at_level('level12+tower1011', 9))
-  assert(find(arm.log, 'pilot: the Tower at levels 10 to 11') == 1 and find(base.log, 'pilot: the Tower') == 0)
+  assert(find(arm.log, 'pilot: arm tower1011') == 1 and find(base.log, 'pilot: arm') == 0)
   PW.compare('tower1011 at level 9', base.requests, arm.requests, 'requests')
   PW.compare('tower1011 at level 9', base.transitions, arm.transitions, 'transitions')
-  assert(find(arm.log, 'tower1011:') == 0, 'level 9: nothing of the arm is said')
+  for _, line in ipairs(arm.log) do assert(line:sub(1, 10) ~= 'tower1011:', 'level 9: nothing of the arm is said: ' .. line) end
   -- Level 10: the baseline farms the first area it can reach; the arm a cellar.
   base = PW.run('scripts/game/pilot.lua', at_level('level12', 10))
   arm = PW.run('scripts/game/pilot.lua', at_level('level12+tower1011', 10))

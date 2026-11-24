@@ -4170,10 +4170,8 @@ int main() {
     // section 5), each suite in a Lua state of its own.
     for (const char* suite : { CHARON_SOURCE_DIR "/tests/script_pilot_units.lua",
                                CHARON_SOURCE_DIR "/tests/script_pilot_diff.lua",
-                               CHARON_SOURCE_DIR "/tests/script_pilot_honestmin.lua",
-                               CHARON_SOURCE_DIR "/tests/script_pilot_lootmem.lua",
-                               CHARON_SOURCE_DIR "/tests/script_pilot_manafirst.lua",
-                               CHARON_SOURCE_DIR "/tests/script_pilot_tower1011.lua" }) {
+                               CHARON_SOURCE_DIR "/tests/script_pilot_tower1011.lua",
+                               CHARON_SOURCE_DIR "/tests/script_pilot_facehold.lua" }) {
         lua_State* L = luaL_newstate();
         luaL_openlibs(L);
         for (const auto& install : Script::ModulesFor(Script::InGame)) install(L);

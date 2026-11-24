@@ -320,21 +320,6 @@ builds.variants = {
     -- three runs in 24 aborted broke at levels 7 and 8 (2026-11-22). The default
     -- is 60 gold a cell (lib/loot).
     loot30 = { loot_sale = { min = 30, per_cell = 30 } },
-    -- Honest means, read only by the pilot (scripts/pilot/honestmin.lua; game/act1.lua never
-    -- reads it): her pack at what it sells for as it is, and the scroll the shop buys first
-    -- taken off before the Den as after it (2026-11-23).
-    honestmin = { honest_min = true },
-    -- Loot memory and mana before the scroll, read only by the pilot (scripts/pilot/lootmem.lua,
-    -- scripts/pilot/manafirst.lua; game/act1.lua never reads them): what she wanted and left is
-    -- walked back for after the fight when the detour is worth it, and before the Den a visit
-    -- that cannot pay for a scroll and four mana potions buys no scroll (2026-11-23). (`mana_first`,
-    -- above, is the potion order and is already the sorceress's.)
-    lootmem = { loot_memory = true },
-    manafirst = { den_mana = true },
-    -- The Tower at levels 10 and 11, read only by the pilot (scripts/pilot/tower1011.lua;
-    -- game/act1.lua never reads it): at those levels the objective scores only the Tower's
-    -- cellars she can reach, with the incumbent's list when none can be (2026-11-24).
-    tower1011 = { tower_levels = { 10, 11 } },
     b35 = { players = { 3, [6] = 5 } },
     -- The count before the Den is done (2026-11-22). Levels 1 to 4 were 566 s
     -- of a 2,357 s run at five players after it, at 300 to 1,600 experience a

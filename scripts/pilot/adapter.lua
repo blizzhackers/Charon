@@ -26,7 +26,9 @@ world = require 'lib.world'
 value = require 'lib.value'
 -- (`act1.build` in the store names a variant of the class's build to try:
 -- see lib/builds. Whoever starts the run sets it; nothing here does.)
-build = builds.for_class(me0.class, store.get('act1.build'))
+-- (pilot: the pilot's own arms are taken out of the string and laid over a copy of the build
+-- here, at construction; with none named this is builds.for_class's own table. pilot/arms.lua)
+build, arms_active = require('pilot.arms').resolve(builds, me0.class, store.get('act1.build'))
 if build.variant then print('act1: build variant ' .. build.variant) end
 combat = combat_lib.new(build)
 combat.neural.deferred_detours = map.begin_path ~= nil and charon.frame ~= nil and charon.wall ~= nil
