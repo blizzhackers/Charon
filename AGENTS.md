@@ -38,7 +38,20 @@ other patches.
   callbacks depend on code paths that the optimizer or linker can remove. Keep
   compiler optimization, whole-program optimization, reference elimination and
   identical-code folding disabled. LuaJIT and the standalone tests may be
-  optimized.
+  optimized. One exception, decided on 2026-11-23 (the maintainer left the
+  decision to the agent running the rewrite, after it was measured): the eleven
+  numeric files that contain no hooks, game pointers, assembly or Lua glue
+  (path finding, navigation fields, the policy scorer, the combat rollout,
+  race and projection, the damage and melee models, Charged Bolt's paths) are
+  built as the static library `charon_numeric`, optimised for speed per file
+  with frame pointers kept and no whole-program optimisation, and linked into
+  the DLL. Its floating-point model, runtime and defines are the DLL's, and
+  Debug stays unoptimised. On 28 workloads and on twelve whole deterministic
+  runs its results are bit for bit those of the unoptimised build; script time
+  on identical frames fell to 0.77 of what it was. Nothing else may join that
+  library without the same proof, and no file with a hook or a game pointer
+  ever. A crash address inside inlined code resolves in `Charon.map` to the
+  enclosing function; the pdb gives the inline chain.
 - **Addresses come from evidence.** Every function, global and structure offset
   must trace back to the game binary. Use the Redivivus Ghidra databases (see
   [Reverse engineering](#reverse-engineering)). Treat decompiled C as a
@@ -1195,6 +1208,21 @@ short-cut past pre-training"), and added a requirement beside speed: she must ne
 - The first milestone (M0) is the new driver around the old combat modules, with parity proved by
   fixtures and replayed traces. Then two separate tracks: the funded opening (economy) and the
   new controller.
+
+Where it stands at the end of that day. Both reviewers rule M0 met with conditions. The pilot is
+the old script's logic moved into modules that run against one shared state table (the layers of
+the design arrive with the tracks, which replace named ported functions with plain modules). On
+twelve paired deterministic runs to level 12 the two scripts are identical in every recorded table
+(requests with their admissions, frames, items, vitals, ground items) and in the client's native
+send and suppress decisions (`game.begin_send_trace`, 52,603 sender calls a run compared); the one
+residual is which of two swing animations the client plays, which differs between two runs of the
+old script as well. A registered checkpoint comparison at normal pacing passed on its second
+registration; the first failed and stays on the record. Before a track is scored: its arms carry
+the same instrumentation, and the absolute frame gate (99th percentile at most 12 ms, no tick over
+16 ms, pinned and normally paced) is still not met by either script (a few dozen ticks over 16 ms
+in forty game minutes, some of them the harness's own recording). Training pools run faster with
+Windows' power throttling off for the game processes (`train-pool.ps1 -ThrottleOff`: 10 to 14% in
+both orders, replay unchanged).
 
 What was measured that day on the 24-seed baseline (mean 2,189 s to level 12; tools `loss.py`,
 `solvency.py`, `gain.py`, `compare.py` in the harness folder): she is under 100 gold for 35% of a

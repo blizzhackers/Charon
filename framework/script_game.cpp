@@ -24,8 +24,189 @@
 #include <cmath>
 #include <cstring>
 #include <utility>
+#include "headers/script_send_trace.h"
+
+// GameLoop.cpp: the game-paced clock the sender reads at 0x478385.
+DWORD __stdcall _senderClock();
+extern "C" IMAGE_DOS_HEADER __ImageBase;
 
 namespace Game {
+
+namespace {
+
+// --- The sender trace (headers/script_send_trace.h has the sender's contract) ---
+// Three call sites are patched while a trace is armed and restored on close,
+// so with no trace the sender runs exactly as it does without this code:
+//   0x478350 entry (the 9-byte prologue; nothing branches into it: the only
+//            xrefs are the 13 typed wrappers' calls to 0x478350 itself),
+//   0x478385 the clock call (Charon's CALL _senderClock; NOP from GameLoop.cpp),
+//   0x478525 the call to 0x52AE50 (stack arguments size, 1, bytes; RET 0xC at
+//            0x52AE5F/0x52AE9D/0x52AEAC) made only on the send path.
+constexpr DWORD SenderEntry = 0x478350, SenderRejoin = 0x478359, SenderClockCall = 0x478385,
+    SenderTransportCall = 0x478525, SenderTransport = 0x52AE50;
+constexpr BYTE SenderStockEntry[] = {0x55,0x8B,0xEC,0x81,0xEC,0x04,0x02,0x00,0x00};
+constexpr BYTE SenderStockTransport[] = {0xE8,0x26,0x29,0x0B,0x00};
+const uint8_t* const SenderLastBuffer = reinterpret_cast<const uint8_t*>(0x7BB3B8); // 512 bytes
+const uint32_t* const SenderLastTick = reinterpret_cast<const uint32_t*>(0x7BB5B8);
+// The client's D2GS totals: bumped after 0x52AE50 accepts (0x47852E, 0x478534) and by
+// the direct senders 0x67..0x6D (0x477D94 .. 0x47830E), so not the sender's alone.
+const uint32_t* const SenderBytesSent = reinterpret_cast<const uint32_t*>(0x7A6AF8);
+const uint32_t* const SenderPacketsSent = reinterpret_cast<const uint32_t*>(0x7A6B00);
+DWORD senderRejoin = SenderRejoin;
+DWORD senderTransport = SenderTransport;
+DWORD senderTraceThread = 0;
+
+struct ClientSendSource {
+    static uint32_t Thread() { return GetCurrentThreadId(); }
+    static bool Install();
+    static void Uninstall();
+    static void ReadState(SendTraceState& state) {
+        state.lastTick = *SenderLastTick;
+        state.packetsSent = *SenderPacketsSent;
+        state.bytesSent = *SenderBytesSent;
+        state.frame = *ClientFrame;
+        state.game = Scripting::CurrentGameId();
+        std::memcpy(state.last,SenderLastBuffer,SendBufferSize);
+    }
+};
+using ClientSendTrace = SendTrace<ClientSendSource>;
+
+bool InCharon(uint32_t address) {
+    const auto base = reinterpret_cast<uintptr_t>(&__ImageBase);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + __ImageBase.e_lfanew);
+    return address >= base && address - base < nt->OptionalHeader.SizeOfImage;
+}
+
+// At the sender's entry: the caller's EBP is the first frame of the chain
+// (the typed wrappers and Charon's own code keep frame pointers). Each step is
+// kept inside this thread's stack and must climb it, or the walk stops.
+void __stdcall SendTraceEnter(uint32_t size, const uint8_t* bytes, uint32_t caller, uint32_t frameBase) noexcept {
+    const uint32_t thread = GetCurrentThreadId();
+    if (thread != senderTraceThread) {
+        ClientSendTrace::recorder.Enter(thread,0,0,nullptr,0,nullptr,0,0,nullptr,0,0);
+        return;
+    }
+    const NT_TIB* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    const auto low = reinterpret_cast<uintptr_t>(&size), high = reinterpret_cast<uintptr_t>(tib->StackBase);
+    uint32_t frames[SendTraceFrames] = {};
+    uint32_t count = 0;
+    uint32_t mask = InCharon(caller) ? 1u : 0u;
+    uintptr_t frame = frameBase;
+    while (count < SendTraceFrames && frame >= low && frame + 8 <= high && !(frame & 3)) {
+        const uint32_t returned = reinterpret_cast<const uint32_t*>(frame)[1];
+        const uintptr_t next = reinterpret_cast<const uint32_t*>(frame)[0];
+        if (InCharon(returned)) mask |= 1u << (count + 1);
+        frames[count++] = returned;
+        if (next <= frame) break;
+        frame = next;
+    }
+    const auto base = uint32_t(reinterpret_cast<uintptr_t>(&__ImageBase));
+    for (uint32_t i = 0; i <= count; ++i) {
+        if (!((mask >> i) & 1)) continue;
+        if (i) frames[i - 1] -= base;
+        else caller -= base;
+    }
+    ClientSendTrace::recorder.Enter(thread,Scripting::CurrentGameId(),*ClientFrame,bytes,size,
+        SenderLastBuffer,*SenderLastTick,caller,frames,count,mask);
+}
+
+void __stdcall SendTraceExit() noexcept { ClientSendTrace::recorder.Exit(GetCurrentThreadId()); }
+
+// Replaces the call at 0x478385: the same clock, kept for the open row.
+// stdcall: EBX, ESI, EDI and EBP are kept, as the sender needs at 0x47838B.
+DWORD __stdcall SenderClockTraced() {
+    const DWORD clock = _senderClock();
+    ClientSendTrace::recorder.Clock(GetCurrentThreadId(),clock);
+    return clock;
+}
+
+// Replaces the call at 0x478525: reaching it is the send decision.
+DWORD __stdcall SenderTransportTraced(uint32_t size, int one, BYTE* bytes) {
+    ClientSendTrace::recorder.Reached(GetCurrentThreadId());
+    const DWORD accepted = reinterpret_cast<DWORD(__stdcall*)(uint32_t,int,BYTE*)>(senderTransport)(size,one,bytes);
+    ClientSendTrace::recorder.Transported(GetCurrentThreadId(),accepted != 0);
+    return accepted;
+}
+
+// The stock function from its first instruction: the relocated prologue, then
+// back at 0x478359. Called with the bytes as its one argument; RET 4 there.
+__declspec(naked) void SenderBody() {
+    __asm {
+        push ebp
+        mov ebp, esp
+        sub esp, 0x204
+        jmp dword ptr [senderRejoin]
+    }
+}
+
+// 0x478350 while armed: [esp] the caller's return, [esp+4] the bytes, EDI the
+// size. Registers and flags are as the stock entry sees them when the body
+// runs, and as the body left them when this returns (RET 4, as the stock).
+__declspec(naked) void SenderEntryTraced() {
+    __asm {
+        pushfd
+        pushad
+        mov eax, esp
+        push ebp                    // frame chain
+        push dword ptr [eax+36]     // caller's return
+        push dword ptr [eax+40]     // bytes
+        push edi                    // size
+        call SendTraceEnter
+        popad
+        popfd
+        push dword ptr [esp+4]
+        call SenderBody
+        pushfd
+        pushad
+        call SendTraceExit
+        popad
+        popfd
+        ret 4
+    }
+}
+
+bool CallTargets(DWORD site, DWORD target) {
+    const auto* slot = reinterpret_cast<const BYTE*>(site);
+    DWORD displacement;
+    std::memcpy(&displacement,slot+1,sizeof(displacement));
+    return *slot == ASM::CALL && site+5+displacement == target;
+}
+
+bool StockAt(DWORD site, const BYTE* bytes, DWORD length) {
+    if (std::memcmp(reinterpret_cast<const void*>(site),bytes,length)) return false;
+    for (DWORD i = 0; i < length; ++i) {
+        const auto saved = OriginalBytes.find(site+i);
+        if (saved != OriginalBytes.end() && saved->second != bytes[i]) return false;
+    }
+    return true;
+}
+
+bool ClientSendSource::Install() {
+    if (!StockAt(SenderEntry,SenderStockEntry,sizeof(SenderStockEntry)) ||
+        !StockAt(SenderTransportCall,SenderStockTransport,sizeof(SenderStockTransport)) ||
+        !CallTargets(SenderClockCall,reinterpret_cast<DWORD>(&_senderClock)) ||
+        reinterpret_cast<const BYTE*>(SenderClockCall)[5] != ASM::NOP)
+        return false;
+    senderTraceThread = GetCurrentThreadId();
+    MemoryPatch(SenderClockCall) << CALL(SenderClockTraced) << BYTES(ASM::NOP, 1);
+    MemoryPatch(SenderTransportCall) << CALL(SenderTransportTraced);
+    MemoryPatch(SenderEntry) << JUMP(SenderEntryTraced);
+    return true;
+}
+
+void ClientSendSource::Uninstall() {
+    // Entry first: no new call can open a row while the other two are put back.
+    if (*reinterpret_cast<const BYTE*>(SenderEntry) == ASM::JUMP) MemoryPatch(SenderEntry) << REVERT(5);
+    if (CallTargets(SenderTransportCall,reinterpret_cast<DWORD>(&SenderTransportTraced)))
+        MemoryPatch(SenderTransportCall) << REVERT(sizeof(SenderStockTransport));
+    if (CallTargets(SenderClockCall,reinterpret_cast<DWORD>(&SenderClockTraced)))
+        MemoryPatch(SenderClockCall) << CALL(_senderClock) << BYTES(ASM::NOP, 1);
+    senderTraceThread = 0;
+}
+
+} // namespace
+
+void StopSendTrace() { ClientSendTrace::Stop(); }
 
 namespace {
 
@@ -1810,12 +1991,14 @@ const bool registered = (Script::RegisterModule(Script::InGame, [](lua_State* L)
         { "missile_path", Script::Bind<GameMissilePath> },
         { "missile_collision", Script::Bind<GameMissileCollision> },
         { "begin_missile_scan_trace", Script::Bind<Game::ClientMissileScanTrace::Begin> },
+        { "begin_send_trace", Script::Bind<Game::ClientSendTrace::Begin> },
         { "umod_constant", Script::Bind<GameUmodConstant> },
         { "locale", Script::Bind<GameLocale> },
         { "to_screen", Script::Bind<GameScreen> },
         { nullptr, nullptr },
     };
     Game::ClientMissileScanTrace::Register(L);
+    Game::ClientSendTrace::Register(L);
     lua_newtable(L);
     luaL_setfuncs(L, functions, 0);
     lua_setglobal(L, "game");

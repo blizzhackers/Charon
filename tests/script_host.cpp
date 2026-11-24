@@ -5,6 +5,7 @@
 #include "headers/script_collision.h"
 #include "headers/script_missile_collision.h"
 #include "headers/script_missile_scan_trace.h"
+#include "headers/script_send_trace.h"
 #include "headers/script_player_path.h"
 #include "headers/script_motion.h"
 #include "headers/arrival_source.h"
@@ -2429,6 +2430,184 @@ static void CheckMissileScanTrace() {
     assert(!Source::installed && Source::installs == 3 && Source::uninstalls == 3);
 }
 
+struct SendTraceTestSource {
+    inline static uint32_t thread = 7;
+    inline static bool stock = true, installed = false;
+    inline static int installs = 0, uninstalls = 0;
+    inline static Game::SendTraceState state{};
+    static uint32_t Thread() { return thread; }
+    static bool Install() {
+        if (!stock) return false;
+        assert(!installed);
+        installed = true;
+        ++installs;
+        return true;
+    }
+    static void Uninstall() {
+        assert(installed);
+        installed = false;
+        ++uninstalls;
+    }
+    static void ReadState(Game::SendTraceState& out) { out = state; }
+};
+
+static void CheckSendTrace() {
+    using namespace Game;
+    // The sender's rule (0x478350): 0x3A always goes; skill opcodes within 50 ms,
+    // others within 200, are dropped when the new packet's bytes equal the start
+    // of the last sent buffer, whatever that packet's own length was.
+    uint8_t last[SendBufferSize] = {0x13,1,0,0,0,9,0,0,0};
+    const uint8_t interact[] = {0x13,1,0,0,0,9,0,0,0};
+    const uint8_t refresh[] = {0x40};
+    const uint8_t cast[] = {0x0C,10,0,20,0};
+    const uint8_t stat[] = {0x3A,0,0};
+    assert(SendWindowMs(0x05) == 50 && SendWindowMs(0x0A) == 50 && SendWindowMs(0x0B) == 200);
+    assert(SendWindowMs(0x0C) == 50 && SendWindowMs(0x11) == 50 && SendWindowMs(0x12) == 200);
+    assert(SendWindowMs(0x3A) == 0 && SendWindowMs(0x01) == 200);
+    assert(SendWouldSuppress(interact,9,last,1199,1000));
+    assert(!SendWouldSuppress(interact,9,last,1200,1000));
+    last[5] = 8;
+    assert(!SendWouldSuppress(interact,9,last,1001,1000));
+    std::memcpy(last,cast,sizeof(cast));
+    assert(SendWouldSuppress(cast,5,last,1049,1000) && !SendWouldSuppress(cast,5,last,1050,1000));
+    last[0] = 0x40; last[1] = 0x77;
+    assert(SendWouldSuppress(refresh,1,last,1000,1000));
+    last[0] = 0x3A;
+    assert(!SendWouldSuppress(stat,1,last,1000,1000));
+    // A clock behind the last tick wraps: far outside any window.
+    std::memcpy(last,interact,sizeof(interact));
+    assert(!SendWouldSuppress(interact,9,last,999,1000));
+    assert(SendTraceHash(nullptr,0) == 2166136261u);
+
+    using Source = SendTraceTestSource;
+    using Trace = SendTrace<Source>;
+    auto& recorder = Trace::recorder;
+    lua_State* L = luaL_newstate();
+    luaL_openlibs(L);
+    Trace::Register(L);
+    lua_register(L,"begin",Script::Bind<Trace::Begin>);
+    const auto run = [&](const char* code) {
+        const int error = luaL_dostring(L,code);
+        if (error) std::fprintf(stderr,"%s\n",lua_tostring(L,-1));
+        assert(!error);
+    };
+    // Nothing is recorded unarmed.
+    recorder.Enter(7,1,1,interact,9,last,0,0x4785A6,nullptr,0,0);
+    recorder.Exit(7);
+    Source::stock = false;
+    run("local t,e=begin(); assert(t==nil and e=='unexpected_sender_bytes'); assert(not pcall(begin,false))");
+    assert(!recorder.Scope().session && !Source::installed);
+    Source::stock = true;
+    run("trace=assert(begin()); local t,e=begin(); assert(t==nil and e=='busy')");
+    const uint32_t frames[] = {0x1000,0x478600,0x2000};
+    std::memset(last,0,sizeof(last));
+    // A send: reached 0x52AE50, accepted.
+    recorder.Enter(7,4,100,interact,9,last,0,0x10,frames,3,0b1011);
+    recorder.Clock(7,4000);
+    recorder.Reached(7);
+    recorder.Transported(7,true);
+    recorder.Exit(7);
+    // The same bytes three frames later: dropped, never reached.
+    std::memcpy(last,interact,sizeof(interact));
+    recorder.Enter(7,4,103,interact,9,last,4000,0x4785A6,frames + 1,1,0);
+    recorder.Clock(7,4120);
+    recorder.Exit(7);
+    // Another thread: counted, not recorded; a nested call completes first.
+    recorder.Enter(8,4,103,interact,9,last,4000,0x4785A6,nullptr,0,0);
+    recorder.Clock(8,1);
+    recorder.Exit(8);
+    recorder.Enter(7,4,104,refresh,1,last,4000,0x4785A6,nullptr,0,0);
+    recorder.Clock(7,4160);
+    recorder.Enter(7,4,104,stat,3,last,4000,0x4786BC,nullptr,0,0);
+    recorder.Clock(7,4160);
+    recorder.Reached(7);
+    recorder.Transported(7,false);
+    recorder.Exit(7);
+    recorder.Reached(7);
+    recorder.Exit(7);
+    // A packet longer than the bytes kept: hashed whole.
+    uint8_t chat[100];
+    for (int i = 0; i < 100; ++i) chat[i] = uint8_t(i + 0x15);
+    recorder.Enter(7,4,105,chat,100,last,4160,0x478823,nullptr,0,0);
+    recorder.Clock(7,4200);
+    recorder.Reached(7);
+    recorder.Transported(7,true);
+    recorder.Exit(7);
+    assert(recorder.Counters().attempts == 5 && recorder.Counters().offThread == 1);
+    lua_pushnumber(L,double(SendTraceHash(chat,100)));
+    lua_setglobal(L,"chat_hash");
+    run(R"(
+        local rows, cursor, latest, lost = trace:read(0,0)
+        assert(#rows==0 and cursor==0 and latest==5 and lost==0)
+        rows, cursor, latest, lost = trace:read()
+        assert(#rows==5 and cursor==5 and latest==5 and lost==0)
+        local a,b,c,d,e=rows[1],rows[2],rows[3],rows[4],rows[5]
+        assert(a.sequence==1 and a.session==1 and a.attempt==1 and a.depth==0 and a.game==4 and a.frame==100)
+        assert(a.size==9 and a.opcode==0x13 and a.bytes=='130100000009000000' and a.last_bytes=='000000000000000000')
+        assert(a.clock==4000 and a.last_tick==0 and a.since_last==4000 and a.window==200)
+        assert(a.predicted=='send' and a.decision=='sent' and a.transported==true and not a.truncated)
+        assert(a.caller=='C+0x10' and a.stack=='C+0x1000 0x478600 C+0x2000')
+        assert(b.predicted=='suppress' and b.decision=='suppressed' and b.transported==nil)
+        assert(b.last_bytes==b.bytes and b.since_last==120 and b.stack=='0x478600' and b.caller=='0x4785a6')
+        assert(c.attempt==4 and c.depth==1 and c.opcode==0x3A and c.window==0 and c.predicted=='send')
+        assert(c.decision=='sent' and c.transported==false and c.bytes=='3a0000' and c.last_bytes=='130100')
+        assert(d.attempt==3 and d.depth==0 and d.bytes=='40' and d.last_bytes=='13' and d.decision=='sent')
+        assert(d.predicted=='send' and d.transported==false)
+        assert(e.truncated and #e.bytes==128 and e.size==100 and e.bytes_hash==chat_hash and e.decision=='sent')
+        assert(e.stack=='' and e.caller=='0x478823')
+        for _,v in ipairs({-1,0.5,0/0,math.huge,"4",6,9007199254740992}) do
+            assert(not pcall(trace.read,trace,v))
+        end
+        for _,v in ipairs({-1,1.5,513,"4"}) do assert(not pcall(trace.read,trace,0,v)) end
+        assert(not pcall(trace.read,{},0))
+        assert(not pcall(trace.state,trace,1))
+    )");
+    Source::state.lastTick = 4200; Source::state.packetsSent = 17; Source::state.bytesSent = 300;
+    Source::state.frame = 106; Source::state.game = 4; Source::state.last[0] = 0xAB;
+    run(R"(
+        local s = assert(trace:state())
+        assert(s.session==1 and s.game==4 and s.frame==106 and s.last_tick==4200)
+        assert(s.packets_sent==17 and s.bytes_sent==300 and s.attempts==5 and s.off_thread==1 and s.overflow==0)
+        assert(#s.last_buffer==1024 and s.last_buffer:sub(1,4)=='ab00')
+    )");
+    // Deeper nesting than is followed: counted, and the stack unwinds whole.
+    for (uint32_t i = 0; i < SendTraceDepth + 2; ++i) recorder.Enter(7,4,107,refresh,1,last,0,1,nullptr,0,0);
+    for (uint32_t i = 0; i < SendTraceDepth + 2; ++i) recorder.Exit(7);
+    recorder.Exit(7);
+    assert(recorder.Counters().overflow == 2);
+    // The ring keeps the last SendTraceCapacity rows; older ones are counted lost.
+    for (uint32_t i = 0; i < SendTraceCapacity; ++i) {
+        recorder.Enter(7,4,200 + i,refresh,1,last,0,1,nullptr,0,0);
+        recorder.Exit(7);
+    }
+    run(R"(
+        local rows, cursor, latest, lost = trace:read(5)
+        assert(latest==4105 and lost==4 and #rows==512 and rows[1].sequence==10 and cursor==521)
+        rows, cursor, latest, lost = trace:read(4100)
+        assert(#rows==5 and cursor==4105 and lost==0 and rows[5].frame==4295)
+        assert(rows[5].clock==nil and rows[5].since_last==nil)
+        trace:close(); trace:close()
+        local gone,err=trace:read()
+        assert(gone==nil and err=='closed')
+        gone,err=trace:state()
+        assert(gone==nil and err=='closed')
+        old, trace = trace, assert(begin())
+        assert(not pcall(trace.read,trace,0))
+        rows,cursor,latest,lost = trace:read()
+        assert(#rows==0 and cursor==4105 and latest==4105 and lost==0)
+        old=nil
+        collectgarbage("collect")
+        local t,e=begin()
+        assert(t==nil and e=='busy')
+    )");
+    // A new session starts its own counters; a dropped handle disarms it.
+    assert(recorder.Counters().attempts == 0);
+    run("trace=nil; collectgarbage('collect'); trace=assert(begin()); trace=nil; collectgarbage('collect')");
+    assert(!recorder.Scope().session);
+    lua_close(L);
+    assert(!Source::installed && Source::installs == 3 && Source::uninstalls == 3);
+}
+
 static void CheckMissileCollisionProbe() {
     using namespace Game;
     struct Fixture {
@@ -2741,6 +2920,7 @@ int main() {
     CheckMissileStepCollision();
     CheckMissilePlayerScan();
     CheckMissileScanTrace();
+    CheckSendTrace();
     CheckMissileCollisionProbe();
     {
         int16_t raw[0x1A8 / 2]{};

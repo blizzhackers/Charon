@@ -1078,6 +1078,8 @@ int AutomaticBeltSlot(Unit* player, uint32_t itemGuid);
 
 // Helpers.
 void StopMissileScanTrace();
+// Disarms game.begin_send_trace (script_game.cpp).
+void StopSendTrace();
 Unit* Player();
 Unit* FindUnit(uint32_t type, uint32_t guid);
 bool Position(Unit* unit, double& x, double& y);

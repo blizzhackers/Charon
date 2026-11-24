@@ -572,7 +572,10 @@ public:
         }
         else if (!gameStopped) ReloadIfChanged(*gameHost, gameReloadCheck);
         gameHost->Tick(++gameFrame, scriptClockMs);
-        if (gameHost->Failed()) Game::StopMissileScanTrace();
+        if (gameHost->Failed()) {
+            Game::StopMissileScanTrace();
+            Game::StopSendTrace();
+        }
     }
 
     bool chatInput(InputStream msg) {

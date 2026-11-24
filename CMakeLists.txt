@@ -122,6 +122,22 @@ set(PROJECT_NAME Charon)
 #)
 
 file(GLOB_RECURSE no_group_source_files RELATIVE ${CMAKE_SOURCE_DIR} "features/*.cpp" "framework/*.cpp")
+# The hook-free numeric code, compiled apart as charon_numeric (below): no game
+# addresses, hooks, bindings or Lua, only the models and searches they call.
+set(CHARON_NUMERIC_SOURCES
+    "framework/pathfinding.cpp"
+    "framework/navigation_fields.cpp"
+    "framework/neural_policy.cpp"
+    "framework/combat_rollout.cpp"
+    "framework/combat_race.cpp"
+    "framework/combat_projection.cpp"
+    "framework/damage_distribution.cpp"
+    "framework/damage_mitigation.cpp"
+    "framework/melee_distribution.cpp"
+    "framework/melee_geometry.cpp"
+    "framework/charged_bolt.cpp"
+)
+list(REMOVE_ITEM no_group_source_files ${CHARON_NUMERIC_SOURCES})
 source_group("" FILES ${no_group_source_files})
 
 set(Source_Files
@@ -232,6 +248,64 @@ if(MSVC)
     )
 endif()
 
+################################################################################
+# The numeric library (scripts/pilot/DESIGN.md section 5, decided 2026-11-23)
+################################################################################
+# The one exception to "optimization stays off for the DLL": these files hold no
+# hooks, assembly or game callbacks, so Release compiles them for speed, with
+# frame pointers kept for crash traces and no whole-program optimization. Every
+# other setting is the DLL's own (runtime, defines, floating point, language,
+# warnings), so that inline and template code shared with the DLL's sources is
+# compiled to the same contract. The DLL's link options are unchanged. Debug
+# stays unoptimised. Measured first in work/bench-o2 (bit-identical outputs).
+add_library(charon_numeric STATIC ${CHARON_NUMERIC_SOURCES})
+source_group("Numeric" FILES ${CHARON_NUMERIC_SOURCES})
+set_target_properties(charon_numeric PROPERTIES
+    MSVC_RUNTIME_LIBRARY ${MSVC_RUNTIME_LIBRARY_STR}
+    INTERPROCEDURAL_OPTIMIZATION_RELEASE "FALSE"
+)
+target_include_directories(charon_numeric PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/."
+)
+# The DLL's definitions, Charon_EXPORTS (which CMake adds to the DLL itself) included.
+target_compile_definitions(charon_numeric PRIVATE
+    "$<$<CONFIG:Debug>:"
+        "_DEBUG"
+    ">"
+    "$<$<CONFIG:Release>:"
+        "NDEBUG"
+    ">"
+    "WIN32;"
+    "CHARON_EXPORTS;"
+    "_WINDOWS;"
+    "_USRDLL;"
+    "UNICODE;"
+    "_UNICODE;"
+    "Charon_EXPORTS"
+)
+if(MSVC)
+    # /EHsc and /Zi are what the DLL's DEFAULT_CXX_* properties expand to.
+    target_compile_options(charon_numeric PRIVATE
+        $<$<CONFIG:Debug>:
+            /Gm-
+        >
+        $<$<CONFIG:Release>:
+            /O2;
+            /Oy-;
+            /GL-
+        >
+        /permissive-;
+        /std:c++17;
+        /sdl;
+        /W4;
+        /Zi;
+        /FAcs;
+        /EHsc;
+        /Y-
+    )
+endif()
+target_link_libraries(${PROJECT_NAME} charon_numeric)
+
 option(CHARON_BUILD_OPENGL_TESTS "Build synthetic native renderer checks (GPU required)" OFF)
 if(CHARON_BUILD_OPENGL_TESTS)
     enable_testing()
@@ -286,45 +360,35 @@ if(CHARON_BUILD_LOCAL_TESTS)
         add_test(NAME ${local_test} COMMAND ${local_test})
         set_tests_properties(${local_test} PROPERTIES TIMEOUT 45)
     endforeach()
-    add_executable(charon_pathfinding_test tests/pathfinding.cpp framework/pathfinding.cpp)
-    target_include_directories(charon_pathfinding_test PRIVATE "${CMAKE_SOURCE_DIR}")
-    target_compile_features(charon_pathfinding_test PRIVATE cxx_std_17)
-    if(MSVC)
-        target_compile_options(charon_pathfinding_test PRIVATE /W4 /EHsc /UNDEBUG /Od
-            $<$<CONFIG:Debug>:/RTC1>)
-    endif()
-    add_test(NAME charon_pathfinding_test COMMAND charon_pathfinding_test)
-    set_tests_properties(charon_pathfinding_test PROPERTIES TIMEOUT 45)
-    add_executable(charon_navigation_fields_test tests/navigation_fields.cpp framework/navigation_fields.cpp framework/melee_geometry.cpp)
-    target_include_directories(charon_navigation_fields_test PRIVATE "${CMAKE_SOURCE_DIR}")
-    target_compile_features(charon_navigation_fields_test PRIVATE cxx_std_17)
-    if(MSVC)
-        target_compile_options(charon_navigation_fields_test PRIVATE /W4 /EHsc /UNDEBUG /Od
-            $<$<CONFIG:Debug>:/RTC1>)
-    endif()
-    add_test(NAME charon_navigation_fields_test COMMAND charon_navigation_fields_test)
-    set_tests_properties(charon_navigation_fields_test PROPERTIES TIMEOUT 45)
-    add_executable(charon_damage_distribution_test tests/damage_distribution.cpp framework/damage_distribution.cpp)
-    target_include_directories(charon_damage_distribution_test PRIVATE "${CMAKE_SOURCE_DIR}")
-    target_compile_features(charon_damage_distribution_test PRIVATE cxx_std_17)
-    if(MSVC)
-        target_compile_options(charon_damage_distribution_test PRIVATE /W4 /EHsc /UNDEBUG /Od
-            $<$<CONFIG:Debug>:/RTC1>)
-    endif()
-    add_test(NAME charon_damage_distribution_test COMMAND charon_damage_distribution_test)
-    set_tests_properties(charon_damage_distribution_test PROPERTIES TIMEOUT 45)
-    add_executable(charon_arrival_capture_test tests/arrival_capture.cpp framework/navigation_fields.cpp framework/melee_geometry.cpp)
+    # The model tests link the numeric library itself, so they check what ships.
+    add_executable(charon_pathfinding_test tests/pathfinding.cpp)
+    add_executable(charon_navigation_fields_test tests/navigation_fields.cpp)
+    add_executable(charon_damage_distribution_test tests/damage_distribution.cpp)
+    add_executable(charon_arrival_capture_test tests/arrival_capture.cpp)
+    add_executable(charon_damage_mitigation_test tests/damage_mitigation.cpp)
+    add_executable(charon_melee_distribution_test tests/melee_distribution.cpp)
+    add_executable(charon_melee_geometry_test tests/melee_geometry.cpp)
+    add_executable(charon_combat_race_test tests/combat_race.cpp)
+    add_executable(charon_charged_bolt_test tests/charged_bolt.cpp)
+    add_executable(charon_combat_rollout_test tests/combat_rollout.cpp)
+    add_executable(charon_combat_projection_test tests/combat_projection.cpp)
+    foreach(model_test charon_pathfinding_test charon_navigation_fields_test charon_damage_distribution_test charon_arrival_capture_test charon_damage_mitigation_test charon_melee_distribution_test charon_melee_geometry_test charon_combat_race_test charon_charged_bolt_test charon_combat_rollout_test charon_combat_projection_test)
+        target_include_directories(${model_test} PRIVATE "${CMAKE_SOURCE_DIR}")
+        target_compile_features(${model_test} PRIVATE cxx_std_17)
+        target_link_libraries(${model_test} PRIVATE charon_numeric)
+        set_target_properties(${model_test} PROPERTIES MSVC_RUNTIME_LIBRARY
+            "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        if(MSVC)
+            target_compile_options(${model_test} PRIVATE /W4 /EHsc /UNDEBUG /Od
+                $<$<CONFIG:Debug>:/RTC1>)
+        endif()
+        add_test(NAME ${model_test} COMMAND ${model_test})
+        set_tests_properties(${model_test} PROPERTIES TIMEOUT 45)
+    endforeach()
+    # These two use none of the library's code.
     add_executable(charon_attack_probability_test tests/attack_probability.cpp)
-    add_executable(charon_damage_mitigation_test tests/damage_mitigation.cpp framework/damage_mitigation.cpp)
-    add_executable(charon_melee_distribution_test tests/melee_distribution.cpp
-        framework/melee_distribution.cpp framework/damage_mitigation.cpp)
     add_executable(charon_cast_animation_test tests/cast_animation.cpp)
-    add_executable(charon_melee_geometry_test tests/melee_geometry.cpp framework/melee_geometry.cpp)
-    add_executable(charon_combat_race_test tests/combat_race.cpp framework/combat_race.cpp)
-    add_executable(charon_charged_bolt_test tests/charged_bolt.cpp framework/charged_bolt.cpp)
-    add_executable(charon_combat_rollout_test tests/combat_rollout.cpp framework/combat_rollout.cpp framework/combat_race.cpp)
-    add_executable(charon_combat_projection_test tests/combat_projection.cpp framework/combat_projection.cpp framework/melee_geometry.cpp)
-    foreach(model_test charon_arrival_capture_test charon_attack_probability_test charon_damage_mitigation_test charon_melee_distribution_test charon_cast_animation_test charon_melee_geometry_test charon_combat_race_test charon_charged_bolt_test charon_combat_rollout_test charon_combat_projection_test)
+    foreach(model_test charon_attack_probability_test charon_cast_animation_test)
         target_include_directories(${model_test} PRIVATE "${CMAKE_SOURCE_DIR}")
         target_compile_features(${model_test} PRIVATE cxx_std_17)
         if(MSVC)
@@ -335,12 +399,10 @@ if(CHARON_BUILD_LOCAL_TESTS)
         set_tests_properties(${model_test} PROPERTIES TIMEOUT 45)
     endforeach()
     add_executable(charon_script_host_test tests/script_host.cpp framework/script_host.cpp
-        framework/navigation_fields.cpp framework/melee_geometry.cpp framework/combat_projection.cpp framework/pathfinding.cpp
-        framework/neural_policy.cpp framework/script_policy.cpp framework/damage_distribution.cpp
-        framework/melee_distribution.cpp framework/damage_mitigation.cpp framework/charged_bolt.cpp framework/combat_rollout.cpp)
+        framework/script_policy.cpp)
     target_include_directories(charon_script_host_test PRIVATE "${CMAKE_SOURCE_DIR}")
     target_compile_features(charon_script_host_test PRIVATE cxx_std_17)
-    target_link_libraries(charon_script_host_test PRIVATE luajit_static)
+    target_link_libraries(charon_script_host_test PRIVATE luajit_static charon_numeric)
     target_compile_definitions(charon_script_host_test PRIVATE CHARON_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
     set_target_properties(charon_script_host_test PROPERTIES MSVC_RUNTIME_LIBRARY
         "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -350,12 +412,11 @@ if(CHARON_BUILD_LOCAL_TESTS)
     endif()
     add_test(NAME charon_script_host_test COMMAND charon_script_host_test)
     set_tests_properties(charon_script_host_test PROPERTIES TIMEOUT 45 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-    add_executable(charon_neural_policy_test tests/neural_policy.cpp framework/neural_policy.cpp
-        framework/script_policy.cpp framework/script_host.cpp framework/damage_distribution.cpp
-        framework/melee_distribution.cpp framework/damage_mitigation.cpp framework/charged_bolt.cpp framework/combat_rollout.cpp)
+    add_executable(charon_neural_policy_test tests/neural_policy.cpp
+        framework/script_policy.cpp framework/script_host.cpp)
     target_include_directories(charon_neural_policy_test PRIVATE "${CMAKE_SOURCE_DIR}")
     target_compile_features(charon_neural_policy_test PRIVATE cxx_std_17)
-    target_link_libraries(charon_neural_policy_test PRIVATE luajit_static)
+    target_link_libraries(charon_neural_policy_test PRIVATE luajit_static charon_numeric)
     target_compile_definitions(charon_neural_policy_test PRIVATE CHARON_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
     set_target_properties(charon_neural_policy_test PROPERTIES MSVC_RUNTIME_LIBRARY
         "MultiThreaded$<$<CONFIG:Debug>:Debug>")
