@@ -30,6 +30,8 @@
 --   portal_scrolls()   services.portal_scrolls
 --   wanted_tsc()       how many town portal scrolls the current visit stocks up to (visit.wanted.tsc)
 --   scroll_gold, mana_gold   SCROLL_GOLD, MANA_POTION_GOLD
+--   log(line)          optional: where a fallback is reported
+--   incumbent(me)      optional: the incumbent's means, for the log line where the figures part
 local honestmin = {}
 
 function honestmin.new(deps)
@@ -38,6 +40,9 @@ function honestmin.new(deps)
   -- refresh's stamp, so that the two figures are always of the same moment and change at
   -- the same frames (a fresher figure alone would part the arms where the arithmetic does not).
   local memo = { at = nil, value = 0 }
+  -- The extra native quotes asked, and the refreshes that fell back to the incumbent's figure.
+  local counts = { quotes = 0, fallbacks = 0 }
+  local log = deps.log or function() end
 
   -- The ported walk (hooks.lua pack_value), item for item and call for call, with the honest
   -- sum kept beside the old one. Returns the old figure, as the ported function does.
@@ -45,14 +50,27 @@ function honestmin.new(deps)
     local t = deps.now()
     if t - cash.at >= deps.check_ms or t < cash.at then
       cash.at, cash.value = t, 0
-      local honest = 0
+      local honest, failed = 0, nil
       for _, item in ipairs(deps.items()) do
         local wearable = deps.wearable()
         if item.location == 'container' and item.page == 0 and deps.sellable(item)
           and not (wearable and wearable(item)) then
           cash.value = cash.value + (deps.quote(item) or 0)
-          honest = honest + (deps.honest(item) or 0)
+          if not failed then
+            counts.quotes = counts.quotes + 1
+            local ok, value = pcall(deps.honest, item)
+            if ok and value ~= nil then honest = honest + value
+            else failed = string.format('item %s (%s): %s', tostring(item.id), tostring(item.code), ok and 'no quote' or tostring(value)) end
+          end
         end
+      end
+      -- A refresh whose extra quote failed publishes the incumbent's figure for the means as well,
+      -- never a partial sum (work/yarb/council/e-min-sol-1.md section 2.1).
+      if failed then
+        counts.fallbacks = counts.fallbacks + 1
+        log(string.format('honestmin: quote failed on %s; the means take the incumbent figure %d this refresh (fallback %d)',
+          failed, cash.value, counts.fallbacks))
+        honest = cash.value
       end
       memo.at, memo.value = cash.at, honest
     end
@@ -79,13 +97,25 @@ function honestmin.new(deps)
 
   -- Mana doses within her means: in hand, within her gold, and within what her pack sells
   -- for as it is, once the scroll that comes before any potion is paid for.
+  -- For the screen's exposure count, and nothing else (it decides nothing): where the figure parts
+  -- from the incumbent's, and where it agrees again, one line each time (deps.incumbent, optional).
+  local shown
   local function means(me)
     pack_value()
     local scroll = scroll_first() and deps.scroll_gold or 0
-    return deps.mana() + math.max(0, math.floor((deps.gold(me) + memo.value - scroll) / deps.mana_gold))
+    local value = deps.mana() + math.max(0, math.floor((deps.gold(me) + memo.value - scroll) / deps.mana_gold))
+    if deps.incumbent then
+      local old = deps.incumbent(me)
+      local pair = value ~= old and (value .. '/' .. old) or nil
+      if pair ~= shown then
+        shown = pair
+        log(pair and string.format("honestmin: means %d against the incumbent's %d", value, old) or 'honestmin: means agree again')
+      end
+    end
+    return value
   end
 
-  return { pack_value = pack_value, means = means, scroll_first = scroll_first,
+  return { pack_value = pack_value, means = means, scroll_first = scroll_first, counts = counts,
     honest_value = function() pack_value(); return memo.value end }
 end
 

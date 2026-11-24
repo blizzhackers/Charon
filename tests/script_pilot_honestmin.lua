@@ -134,6 +134,49 @@ local function unit_checks(honestmin)
     h = fixture({}, { wanted_tsc = 1, mana = 3 })
     assert(h.means({ gold = 50 }) == 3, 'never less than what is in hand')
   end
+  do -- the log line where the figures part (instrumentation): once when they part, once when they agree
+    local cash, logged, old = { at = 0, value = 0 }, {}, 6
+    local h = honestmin.new({
+      items = function() return { KEYS } end, sellable = function() return true end, wearable = function() return nil end,
+      quote = function(item) return scaled(item.quote, item) end, honest = function(item) return item.quote end,
+      cash = cash, check_ms = 2000, now = function() return 100000 end,
+      mana = function() return 0 end, gold = function(me) return me.gold end,
+      portal_scrolls = function() return 1 end, wanted_tsc = function() return 1 end,
+      scroll_gold = 100, mana_gold = 60, log = function(line) logged[#logged + 1] = line end,
+      incumbent = function() return old end })
+    assert(h.means({ gold = 150 }) == 4 and h.means({ gold = 150 }) == 4, 'the figure is unchanged by the log')
+    assert(#logged == 1 and logged[1] == "honestmin: means 4 against the incumbent's 6", 'logged once while they differ')
+    old = 4
+    h.means({ gold = 150 }); h.means({ gold = 150 })
+    assert(#logged == 2 and logged[2] == 'honestmin: means agree again', 'and once when they agree again')
+  end
+  do -- an extra quote that raises or returns nothing: that refresh is the incumbent's figure, counted
+    for _, mode in ipairs({ 'raise', 'nothing' }) do
+      local cash = { at = 0, value = 0 }
+      local t, logged = 100000, {}
+      local h = honestmin.new({
+        items = function() return { STAFF, KEYS, KNIVES } end, sellable = function() return true end,
+        wearable = function() return nil end,
+        quote = function(item) return scaled(item.quote, item) end,
+        honest = function(item)
+          if item.id == KEYS.id then
+            if mode == 'raise' then error('town.sell_value: no such item') end
+            return nil
+          end
+          return item.quote
+        end,
+        cash = cash, check_ms = 2000, now = function() return t end,
+        mana = function() return 0 end, gold = function(me) return me.gold end,
+        portal_scrolls = function() return 1 end, wanted_tsc = function() return 1 end,
+        scroll_gold = 100, mana_gold = 60, log = function(line) logged[#logged + 1] = line end })
+      local old = 400 + 264 + 200
+      assert(h.pack_value() == old, 'the old figure is unchanged by a failed extra quote')
+      assert(h.honest_value() == old, mode .. ': the means take the incumbent figure, never the partial sum')
+      assert(h.counts.fallbacks == 1 and #logged == 1, mode .. ': the fallback is counted and logged')
+      assert(h.counts.quotes == 2, mode .. ': the extra quotes stop at the first failure')
+      assert(h.means({ gold = 0 }) == math.floor(old / 60), mode .. ': means at the incumbent figure')
+    end
+  end
 end
 
 ------------------------------------------------------------------------------
@@ -224,9 +267,11 @@ end
 ------------------------------------------------------------------------------
 local FAULTS = {
   { name = 'the full-stack scaling left in',
-    swap = { 'honest = honest + (deps.honest(item) or 0)', 'honest = honest + (deps.quote(item) or 0)' } },
+    swap = { 'local ok, value = pcall(deps.honest, item)', 'local ok, value = pcall(deps.quote, item)' } },
   { name = 'the scroll not taken off',
     swap = { 'local scroll = scroll_first() and deps.scroll_gold or 0', 'local scroll = 0' } },
+  { name = 'a partial sum published after a failed quote',
+    swap = { '      if failed then', '      if false then' }, unit_only = true }, -- the scripted opening has no failing quote
 }
 
 unit_checks(module_from(nil))
@@ -239,7 +284,7 @@ for _, fault in ipairs(FAULTS) do
   package.preload['pilot.honestmin'] = nil
   print = real_print
   assert(not unit_ok, 'planted fault not caught by the module checks: ' .. fault.name)
-  assert(not world_ok, 'planted fault not caught by the opening: ' .. fault.name)
+  assert(fault.unit_only or not world_ok, 'planted fault not caught by the opening: ' .. fault.name)
   real_print(string.format('honestmin: planted fault caught (%s): %s | %s', fault.name,
     tostring(unit_err):gsub('\n.*', ''), tostring(world_err):gsub('\n.*', '')))
 end
