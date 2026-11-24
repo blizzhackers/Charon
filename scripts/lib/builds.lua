@@ -331,6 +331,10 @@ builds.variants = {
     -- above, is the potion order and is already the sorceress's.)
     lootmem = { loot_memory = true },
     manafirst = { den_mana = true },
+    -- The Tower at levels 10 and 11, read only by the pilot (scripts/pilot/tower1011.lua;
+    -- game/act1.lua never reads it): at those levels the objective scores only the Tower's
+    -- cellars she can reach, with the incumbent's list when none can be (2026-11-24).
+    tower1011 = { tower_levels = { 10, 11 } },
     b35 = { players = { 3, [6] = 5 } },
     -- The count before the Den is done (2026-11-22). Levels 1 to 4 were 566 s
     -- of a 2,357 s run at five players after it, at 300 to 1,600 experience a

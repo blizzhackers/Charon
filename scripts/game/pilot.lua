@@ -129,6 +129,28 @@ if P.build.den_mana then
   print(string.format('pilot: mana before the scroll (den_mana), a rule-change probe: before the Den is credited, no scroll while short of %d mana doses and of a scroll and the doses',
     manafirst.DOSES))
 end
+-- The Tower at levels 10 and 11 (build field `tower_levels`, variant `tower1011`): the ported
+-- all_farms and objective of pilot/objective.lua and the farm state's enter and tick replaced by
+-- reference, each calling the ported one (pilot/tower1011.lua).
+if P.build.tower_levels then
+  local tower = require('pilot.tower1011').new({
+    all_farms = P.all_farms, objective = P.objective,
+    me = function() return game.me() end, game_id = function() return charon.game_id and charon.game_id() or 0 end,
+    levels = P.build.tower_levels, level_name = function(area) return game.level_name(area) end,
+    new_evaluation = function() return P.leveling.new_evaluation() end,
+    hops_from = function(from, evaluation) return P.leveling.hops_from(from, evaluation) end,
+    prior = function(level, player_level, evaluation) return P.leveling.prior(level, P.build, player_level, nil, evaluation) end,
+    enter_gap = P.build.enter_gap,
+    known = function() return P.known_waypoints() end, refused = function(level) return P.wp_refused[level] end,
+    farm_left = function() return P.flag('farm_left') end,
+    follows = function() return P.build.follow_pay and P.quest_done(P.QUEST_DEN) end,
+    town = P.TOWN, store = store, log = print })
+  P.all_farms, P.objective = tower.all_farms, tower.objective
+  tower.wrap_farm(P.bot.states.farm)
+  P.tower_counts = tower.counts
+  print(string.format('pilot: the Tower at levels %d to %d (tower_levels): only its cellars are scored there',
+    P.build.tower_levels[1], P.build.tower_levels[#P.build.tower_levels]))
+end
 -- The pilot's own recorder is opt-in (store key `pilot.capture`): its wrappers cost about
 -- half a millisecond a tick, and the harness records requests from outside on its own.
 local capture = require('pilot.capture')
