@@ -1214,7 +1214,8 @@ the old script's logic moved into modules that run against one shared state tabl
 the design arrive with the tracks, which replace named ported functions with plain modules). On
 twelve paired deterministic runs to level 12 the two scripts are identical in every recorded table
 (requests with their admissions, frames, items, vitals, ground items) and in the client's native
-send and suppress decisions (`game.begin_send_trace`, 52,603 sender calls a run compared); the one
+send and suppress decisions (`game.begin_send_trace`: 87,306 sender calls an arm over the twelve
+seeds, traced in two batches of seven and five seeds, each row compared); the one
 residual is which of two swing animations the client plays, which differs between two runs of the
 old script as well. A registered checkpoint comparison at normal pacing passed on its second
 registration; the first failed and stays on the record. Before a track is scored: its arms carry
