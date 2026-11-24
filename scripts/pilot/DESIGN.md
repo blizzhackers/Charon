@@ -161,10 +161,12 @@ a jointly possible *adverse* history. Effects are conditioned on their actual pr
 order: a refused move or an invalid target cannot spend the dependent cast or claim its kill. The
 adverse history includes a jointly possible hit-recovery outcome when the supported 1.14d hit
 result, hit class, fixed-point damage, victim state and reaction roll permit it, with its
-supported animation lock and cast-release ordering: a cancelled unreleased cast earns no effect;
-effects already released and incoming hits keep their order with dose delivery. (The binary's
-reaction path at 0x57CB00 picks a divisor of 8, 16, 32 or 64 by hit class, compares fixed-point
-damage against tiers and makes separate random checks; a fixed fraction of life is not the rule.)
+supported animation lock and cast-release ordering: a cancelled unreleased cast earns no effect
+and keeps its mana spent, and only a skill that carries the cancel flag can be cancelled this way;
+effects already released and incoming hits keep their order with dose delivery. (The reaction rule
+as read from the binary, tiers of fixed-point damage against her maximum life with separate random
+checks and not a fixed fraction of life, is under "Facts from the binary" at the end of this
+section.)
 Where the reaction or its timing could change the ranking and lacks support, the affected
 histories are carried as unresolved. The rollout includes animation and receipt commitment, route progress, events in
 flight, and pending or active delivery. Each trajectory produces its own elapsed time and joint
@@ -223,8 +225,9 @@ Each side is used only with a supported bound for its life endpoint and for the 
 tail probability, and is tightened when supported ordering permits. Missing support leaves that
 side unconstrained. Zero death from ordinary damage requires a supported maximum below the
 necessary threshold. Damage that the game does not let kill counts toward the upper side and not
-toward the sufficient side (Neon reports that the damage routine at 0x57C6C0 holds a player at
-one point of life under poison; to be confirmed in the binary before it is relied on).
+toward the sufficient side (confirmed in the binary, at another address than first reported: net
+negative life regeneration floors a player at one point in the regeneration tick at 0x580610; the
+damage routine at 0x57C6C0 holds no one. See "Facts from the binary" below).
 
 These constraints apply to the joint weights and the supported conditional total costs. A
 positive lower tail can make stepping out win without observed deaths if it puts the greedy
@@ -278,6 +281,51 @@ only intervals whose totals cannot be reconciled are left out, since dropping ev
 would bias the fit toward light fights. Such windows label totals, not the order of blows. The
 continuation head's knots are tuned by paired checkpoint trials. Each correction is validated on
 held-out seeds for calibration and for its paired effect on play.
+
+**Facts from the binary (amended 2026-11-23).** Read from 1.14d Game.exe after this section was
+signed (evidence and addresses: `work/yarb/council/c0-evidence.md`; wording as ruled in
+`plan3-sol.md`). They correct what the section first said, and the rollout code is written from
+them:
+
+- *Hit recovery.* Only a hit whose result carries bit 4 can start it; result-bit priority and the
+  victim's mode eligibility are part of the rule. The test (0x57CB00) takes the final whole
+  encoded hit class: divisors of 8, 32 and 64 apply only to the listed untagged classes (2, 6, 10
+  and 11; 4 and 8; 5), and the default is 16, which every hit that carries an element takes. With
+  M her maximum life, X the damage the hit applied (both in fixed point) and D the divisor, the
+  chance is 0 for X under one point or under M/D, 3/8 up to M/(D/2), 3/4 up to M/(D/4) and 1
+  from there, on rolls drawn from her server seed: the client can bound them and never predict
+  them. The lock is ceil(256 F / S) server frames, with F the frames of her GetHit record,
+  S = floor(base (50 + e) / 100) and e = floor(120 FHR / (120 + FHR)).
+- *What it does to a cast.* A current skill with the flag set (Skills.txt byte 7, bit 0x80) can be
+  interrupted when the other gates allow it, the Concentration and state exceptions included.
+  With the flag clear and a current skill, GetHit is refused outside Neutral: she keeps casting.
+  A cancel before the do-event loses the effect and any mana already charged; the charge may be
+  deferred to release. Effects already released stay.
+- *Release.* The effect exists exactly n frames after the server admits the request, at the first
+  animation marker of type 1 or 2 (0x5539B0, 0x56F640, 0x580460). Charged Bolt and Frost Nova
+  generate missiles at release; Static Field applies its effect there.
+- *Order within a frame* is limited to the server timer queues observed: missile events, then the
+  player's, then the monsters'.
+- *The floor at one point.* Net negative player life regeneration floors life at one in 0x580610.
+  The exemption is scoped to that tick and to players: a monster dies of poison, and a hit's own
+  total is tested for death as any other.
+- *Potions.* Blending applies to an existing timed list of the same state: the rate becomes
+  (r R + A) / (R + L) and the end now + R + L, with integer truncation, and what is undelivered is
+  lost when life would overflow. A second potion neither adds its rate nor replaces the first.
+- *The swing animation.* The client's own player seed picks attack 1 or attack 2 only for a Basic
+  Attack with a weapon that is not a bow; the server swings in the skill's fixed mode and never
+  sees the choice. Spells do not read it.
+
+Open, each closed by a live read before the slice that rests on it. For the first aim arm: client
+receipt-to-start and start-to-effect attribution, and Charged Bolt's cancel and charge flags and
+start function if credit or mana prediction depends on them (a client animation or missile delta
+includes observation latency and cannot alone establish the server's admission offset; a claim
+that turns on server ordering needs the phase bound). For the dry staff and interrupt-sensitive
+control: the staff's attack 1 and attack 2 lengths, speeds and markers, the timing of the
+server's fixed Basic Attack mode, the skill-row flags of each admitted skill, her GetHit record
+and applied-mode receipt, and missile row flags before missile reactions are admitted. For
+delivery-aware recovery, incoming and shield v1: the Items.txt potion rows, and timing and joint
+exposure validated before any exposure or shield claim.
 
 ### 3.5 Upkeep
 
@@ -428,6 +476,86 @@ the harness notes):
   E's trial of deferring optional spending measures what they cost.
 
 ## 7. After M0
+
+**Amended 2026-11-23 (plan 3).** Ruled on by Sol and Neon once M0 was met
+(`work/yarb/council/plan3.md`, `plan3-sol.md`, `plan3-neon.md`; the text executed is
+`plan3-final.md`, summarised here). The order and method of this amendment replace the sequencing
+of the paragraphs that follow it. Their gates stand: the promotion requirements, the composition
+check, the stop rules and the 48 reserved pairs. Track E's certificates are deferred to the first
+decision that needs one (a funded departure, or a basket bought by finite difference).
+
+Why the order changed. The full wiring of track E (provable cash behind a validity gate) was
+stopped at its sixth review, because a gate written in Lua cannot enumerate the inputs of native
+quotes and gear predicates (`e2-sol-6.md`). Track C's inventory found that nothing native produces
+the distribution of cumulative damage X that section 3.4 dispatches on (`c0-inventory.md`). And a
+measured account of the pilot's baseline (twelve seeds, 2,133 s to level 12) put a run's time in
+cast cycles (about 560 s), travel between places (about 560 s), town (235 s), tactical movement
+(240 s), coverage (176 s), staff blows (165 s) and standing (164 s). The two largest fall with
+damage per cast, the circuit and the number of games, and none of those is the controller's.
+
+Method, binding:
+
+1. Stage 0 before code: one offline pass over archived logs and tables gives each idea a ceiling
+   and a mechanism. An idea under about 50 s a run is dropped there.
+2. A half-page contract (inputs, invariants, first failure mode) before coding anything that
+   touches solvency, the shop's order, pack geometry or who commands in a fight; one check of it.
+3. Screening: a change is a minimal arm, one decision changed on the incumbent's own figures,
+   swapped in by reference and off by default (`pilot/honestmin.lua` is the pattern), with unit,
+   parity and planted-fault tests, one reviewer on the treatment definition, the mechanism check
+   and the endpoint, then a registered discovery screen. One mechanism check and one screen an
+   arm; a failed arm is parked, not tuned.
+4. Adoption, unchanged: only an arm that wins discovery is rewritten as a plain module under
+   section 10 (snapshot in, typed decision out, the replaced branch deleted), reviewed by both
+   reviewers, and passed through the normal-pacing timing gate and the one locked confirmation of
+   one frozen composition.
+5. Two review rounds at most on one design: a structural flaw found in the first stops it
+   (redesign or park); local defects get one fix and one check.
+6. The seeds used for sizing and every inspected archive stay out of discovery and confirmation;
+   checkpoints are not reused across repeated tuning.
+7. An arm that cuts a safety or return reserve reads settled funds, carried stock, free pack
+   geometry and live shelf prices at the shop boundary itself. No arm leaves her without a way
+   home except as a labelled probe, and adopting one needs the maintainer's word.
+
+Order:
+
+1. The opening economy: honest valuation, loot memory, the opening's players count; then one of
+   ground potion caps or cheap saleable loot, whichever Stage 0 shows more exposure for.
+2. The staff with levels to Charged Bolt. First a ledger of offers, prices, settled funds,
+   optional spending and pack room by visit. Then a purchase-only arm: one early +1 under a frozen
+   price cap and a last eligible level, with a floor after the purchase that still covers a basic
+   restock and the return. The upgrade looked at before the optional extra potions comes only if
+   the ledger shows spending that can be suppressed. Later, in the macro network, the staff is a
+   discrete power state beside the liquidity spline.
+3. Games a run. The low-life, no-potion restarts are diagnosed first (settled funds, active and
+   queued healing, usable stock, portal access); then the best supported single change is raced
+   against the unchanged parent, with both crossings and the service charged.
+4. Campaign circuits, as assigned whole policies (entry, when to move on, blocked legs, renewal),
+   from the credited-Den anchor as well as level 8, on checkpoints harvested again after 1 to 3
+   are composed. Results feed macro network v1 as option transitions.
+5. The mover's stop-and-go, only if Stage 0 finds more than about 35 to 40 s a run of same-leg
+   stops with a legal earlier send.
+6. Track C: data only while 1 to 4 run, then the slice C1.
+
+**C1, the controller's first slice**, in place of the first controller of "Track C" below, whose
+checkpoint families, parity bar and stop rules apply to it. Scope: the aim point of Charged Bolt
+casts the incumbent has already admitted, from where she stands, with skill, target, origin,
+commitment and the incumbent's gates fixed. One currency: expected seconds to the kill plus a
+declared price of mana times expected mana, logged beside chosen and rejected candidates. Before
+it steers: the bolt-contact constants calibrated against live shots; a typed decision from a
+read-only snapshot placed before the single executor; the incumbent's state producer kept at its
+real cadence, and its sender never run to obtain a gate; parity with the switch off; a set number
+of actually changed dispatches on several seeds; the normal-pacing gate with the retained scorer
+running. Its claim about risk is only that the same shield v0 logic applies to the same immediate
+commitment, with recovery outcomes measured in the tested scope. Anything that raises exposure
+(where she casts from, the choice of target or spell) is a separately defined step that waits for
+the damage distribution and the two-sided bound of section 3.4. C1 grows toward the full
+controller only if, after items 1 to 4 are frozen and measured again, the prize left in tactical
+movement, chickens and positioning is over about 120 s a run and lies in trade-offs C1 may not
+touch. The track stops if that prize is under about 100 s, if the full-table batch and the live
+reads cannot reconcile two-to-three-second exposure windows, or if C1 fails on matched checkpoints
+or the timing gate after one cycle.
+
+*As first signed* (the gates stand; the sequencing above governs):
 
 **Track E, the funded opening.** Changes the funded opening only: the economy module, the
 opening's service, loot and earning choices, funded baskets, macro network v0. Combat, build, gear
