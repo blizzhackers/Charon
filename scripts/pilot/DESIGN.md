@@ -477,6 +477,14 @@ the harness notes):
 
 ## 7. After M0
 
+**Superseded in part, 2026-11-24 (plan 4; `work/yarb/council/plan4-final.md`).** The opening arms
+were screened and parked, and offline sizing put the rest of the order below under 100 s a run.
+What is executed now is plan 4: campaign arms raced from the Den's exit (a funded healing top-up,
+the Tower at levels 10 and 11), with the purse and the forced exit as the states to change. By the
+same ruling the macro and micro networks, the dynamic-programming solve, the certificates and track
+C are set aside until plain rules beat the incumbent by 150 s or more; the method below and
+section 10 still bind. This section is not amended further until then.
+
 **Amended 2026-11-23 (plan 3).** Ruled on by Sol and Neon once M0 was met
 (`work/yarb/council/plan3.md`, `plan3-sol.md`, `plan3-neon.md`; the text executed is
 `plan3-final.md`, summarised here). The order and method of this amendment replace the sequencing
