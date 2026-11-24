@@ -20,6 +20,22 @@ local P = require('pilot.state').new()
 for _, name in ipairs({ 'rules', 'scope', 'adapter', 'requests', 'hooks', 'objective', 'machine', 'supervisor', 'trail', 'upkeep' }) do
   require('pilot.' .. name)(P)
 end
+-- Honest means (build field `honest_min`, variant `honestmin`): two ported functions of
+-- pilot/hooks.lua replaced by reference, here and nowhere else (pilot/honestmin.lua).
+if P.build.honest_min then
+  local honest = require('pilot.honestmin').new({
+    -- (Looked up at each call, as the ported function looks them up.)
+    items = function() return game.items() end, sellable = function(item) return P.loot_lib.sellable(item) end,
+    wearable = function() return P.cash.wearable end,
+    quote = function(item) return P.loot_lib.sell_value(item) end, honest = function(item) return town.sell_value(item) end,
+    cash = P.cash, check_ms = P.CASH.check_ms, now = P.now,
+    mana = function() return P.stock.mana() end, gold = function(me) return P.stock.gold(me) end,
+    portal_scrolls = function() return P.services.portal_scrolls() end,
+    wanted_tsc = function() return P.visit and P.visit.wanted and P.visit.wanted.tsc end,
+    scroll_gold = P.SCROLL_GOLD, mana_gold = P.MANA_POTION_GOLD })
+  P.pack_value, P.means = honest.pack_value, honest.means
+  print('pilot: honest means (honest_min): the pack at its own quotes, the scroll off whenever the shop buys one first')
+end
 -- The pilot's own recorder is opt-in (store key `pilot.capture`): its wrappers cost about
 -- half a millisecond a tick, and the harness records requests from outside on its own.
 local capture = require('pilot.capture')
