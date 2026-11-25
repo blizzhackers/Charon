@@ -43,6 +43,7 @@ return {
       if portal then
         if world.distance(me, portal) <= WAYPOINT.beside and map.line_of_sight(me.x, me.y, portal.x, portal.y) then
           if not act.ready() then return end -- in the middle of something: asked when she can act
+          if PORTAL.wait(m, me, portal) then return end
           m.data.return_step = PORTAL.through(portal, 2)
           stepped, step_why = m.data.return_step:tick()
           if stepped == 'failed' then

@@ -200,6 +200,7 @@ return {
           return
         end
         if not act.ready() then return end -- in the middle of something: asked when she can act
+        if PORTAL.wait(m, me, portal) then return end
         m.data.portal_back = PORTAL.through(portal, m.data.from_area)
         return PORTAL.reconcile_back(m, me)
       end
@@ -235,6 +236,11 @@ return {
       -- An old portal across the fight costs more life than opening one here.
       if portal and (nearby or not scroll) then
         if not act.ready() then
+          combat:dodge(me)
+          return
+        end
+        -- Not into the state in which the client will not use a town portal (PORTAL.held).
+        if PORTAL.wait(m, me, portal) then
           combat:dodge(me)
           return
         end

@@ -122,6 +122,34 @@ function PORTAL.read()
   }
 end
 
+-- Whether the client will not use this portal now, and why (nil when it will). Stepping
+-- through a town portal (Objects_OperateFn15_Portal, 0x584870) gives the player the state
+-- just_portaled (102) on a stat list that ends 0x4B = 75 frames later (0x584C8A-0x584CD7), and
+-- the client's own click on a unit (PLAYER_InteractWithUnitByType, 0x461DC0) refuses an object
+-- of class 0x3B, a town portal, while she has it (0x461E19-0x461E2E): in range it does nothing,
+-- out of range it walks her toward the portal and never asks the server. Nothing is sent, so
+-- nothing is answered. Seen 2026-11-24 in batch scr2 on four seeds: she came out of a portal,
+-- read a scroll 4 to 56 frames later, asked twice to cross within the 75 frames, and the policy
+-- ended the game ("her town portal would not take her"). The state is the client's
+-- (game.state); the request waits until it ends.
+function PORTAL.held(me, portal)
+  if portal and portal.class_id == 59 and game.state('player', me.id, 102) then
+    return 'she has just come through a portal (state 102): the client will not use a town portal until it ends'
+  end
+end
+
+-- A crossing waits while PORTAL.held: true while it holds, the wait logged once a portal.
+function PORTAL.wait(m, me, portal)
+  local held = PORTAL.held(me, portal)
+  if not held then return false end
+  if m.data.portal_held ~= portal.id then
+    m.data.portal_held = portal.id
+    print(string.format('portal: waiting to step through portal %s at (%d,%d), %.1f away: %s', tostring(portal.id),
+      portal.x, portal.y, world.distance(me, portal), held))
+  end
+  return true
+end
+
 -- Stepping through a portal, as a request proved from the client: the
 -- game's own click, which walks her up to it as a player's does. Proof: she
 -- is in another level. A matching deferred interaction retains the request,
@@ -132,6 +160,8 @@ function PORTAL.through(portal, destination)
     name = 'step through a portal',
     ready = function()
       if not game.unit('object', portal.id) then return false, 'the client no longer holds the portal' end
+      local held = PORTAL.held(game.me(), portal)
+      if held then return false, held end -- (callers wait for it to end first: PORTAL.held)
       return true
     end,
     send = function()
@@ -149,9 +179,14 @@ function PORTAL.through(portal, destination)
     tries = WAYPOINT.clicks,
     seen = function()
       local me, unit = game.me(), game.unit('object', portal.id)
-      return string.format('portal %s at (%d,%d) mode %s, she at (%.1f,%.1f) in %s, mode %s, %.1f away', tostring(portal.id),
-        portal.x, portal.y, tostring(unit and unit.mode), me.x, me.y, game.level_name(me.area), tostring(me.mode),
-        world.distance(me, portal))
+      -- (And where the client's walk to it stands: a body in the only way there cut one short at
+      -- 4.5 subtiles on seed 837009, and the client drops a second click on the same portal.)
+      local motion = game.motion and game.motion() or nil
+      return string.format('portal %s at (%d,%d) mode %s, she at (%.1f,%.1f) in %s, mode %s, %.1f away, just portaled %s, walk %s',
+        tostring(portal.id), portal.x, portal.y, tostring(unit and unit.mode), me.x, me.y, game.level_name(me.area),
+        tostring(me.mode), world.distance(me, portal), tostring(game.state('player', me.id, 102)),
+        motion and string.format('active=%s goal=%s,%s end=%s,%s', tostring(motion.active), tostring(motion.goal_x),
+          tostring(motion.goal_y), tostring(motion.end_x), tostring(motion.end_y)) or 'none')
     end,
   }
 end
