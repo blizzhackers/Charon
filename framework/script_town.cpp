@@ -363,7 +363,176 @@ int TownHire(lua_State* L) {
     return 0;
 }
 
-// town.mercenary() -> { id, class_id, area, life_percent, dead, near, hireling, skills } for our hireling, or nil.
+auto const DeadHirelingWord = reinterpret_cast<const uint16_t*>(0x725494); // (also DeadHirelingName below)
+
+// Our living hireling's unit, while the client has her in sight; or null.
+Unit* OurHireling(Unit* player) {
+    int guard = 0;
+    for (const PetRecord* pet = *reinterpret_cast<PetRecord* const*>(0x7BB5BC); pet && guard++ < 64; pet = pet->next) {
+        if (pet->type == 7 && pet->owner == player->guid && pet->removed == FALSE) return FindUnit(UnitType::Monster, pet->guid);
+    }
+    return nullptr;
+}
+
+// WHEN THE SERVER IGNORES A REQUEST ABOUT HER. Its handler of request 0x61 (SCMD_0x61_MercEquipItem,
+// 0x54D430: handing her gear, a potion, or taking gear off her) returns without any answer when
+// (in its order):
+//   1. the player has a skill in progress: GetCurrentSkill (0x620250, at 0x54D47B), the skill list's
+//      `current` (SkillList+0x10; the client keeps the same field, 0x6439A7, but not in step with
+//      the server's: not gated, see HirelingRequestBlock);
+//   2. the player is dying or dead (CheckForModeZeroDeath 0x5541B0, at 0x54D490);
+//   3. she does not exist for the server (SERVER_GetUnitPetByTypeId 0x574EC0, type 7, at 0x54D4A0);
+//   4. she is dying or dead (CheckForModeZeroDeath, at 0x54D4AD);
+//   5. she is not in the player's room or one next to it (AreUnitsInNeighboredRooms 0x65A590 at
+//      0x54D4B8: the player's room's list of neighbours is searched for hers).
+// CheckForModeZeroDeath: the ISDEAD bit (byte 0xC6 bit 0 of the flags at 0xC4, so 0x10000), or
+// mode 0, or mode 17 for a player and 12 for a monster (0x5541B8-0x5541EE).
+// Past those, MERC_CanEquipItem (0x54D230) is also silent for an unidentified or broken item, which
+// the client's own check (INV_CanHirelingEquipItem, HirelingCanWear below) already refuses.
+bool DyingOrDead(const Unit* unit) {
+    if (!unit) return true;
+    if (unit->flags & 0x10000) return true;
+    if (unit->mode == 0) return true;
+    return unit->type == UnitType::Player ? unit->mode == 17 : unit->mode == 12;
+}
+
+// Condition 5 as the client holds it: her room and the player's room's neighbour list (Room1
+// nearRooms/nearCount), compared by pointer only.
+bool HirelingBeside(Unit* player, Unit* hireling) {
+    Room1* mine = UnitRoom(player);
+    Room1* hers = hireling ? UnitRoom(hireling) : nullptr;
+    if (!mine || !hers) return false;
+    if (mine == hers) return true;
+    for (int i = 0; mine->nearRooms && i < mine->nearCount && i < 64; ++i)
+        if (mine->nearRooms[i] == hers) return true;
+    return false;
+}
+
+// Condition 3 as the client can see it: the server took her out of the world. When the player has
+// gone far enough from her that her room is no longer shown, the server hides the room (packet
+// 0x08) and removes her from the client (0x0A) in the same frame; the client's 0x0A handler
+// (0x45CC10) ignores a removal of the player's own hireling (roster pet type 7), so her unit stays,
+// frozen where she was. Once the room has been idle for ten passes of CleanupIdleRooms (0x52D240,
+// every 12 frames; DRLGROOM_GetIdleTicks 0x61A790), her unit is unlinked from it and kept, roomless
+// (UNITS_ProcessDeadOrInactiveMonster 0x5431F0: PETS_HandleDeadPet 0x5752B0 keeps a type-7 pet, then
+// DRLGROOM_ClearUnitRoomLink), and every request about her is condition 3/5 until the server places
+// her again. Seen 2026-11-24 (seed 115483, game 6: removal and hide at f4959, hand-over ignored at
+// f6018 with her client unit beside the player). The client's evidence is its record of what the
+// server sent (Game::NetEvents, features/PacketsClient.cpp): her removal in this game, at the frame
+// the room under her client unit was hidden, and her client unit unchanged (the same unit, position
+// and mode) since the first time it was looked at after that removal. A server that sends her again
+// moves or remakes that unit.
+struct HirelingWatch {
+    uint64_t game = 0;
+    uint32_t guid = 0, removal = 0, frame = 0; // removal: the event's place in the record (its running count)
+    const Unit* unit = nullptr;
+    double x = 0, y = 0;
+    uint32_t mode = 0;
+    bool gone = false;
+};
+HirelingWatch Watch;
+
+// The latest removal of our hireling in this game, and the room hides of that frame: false if none.
+// The record holds several games; one's events end where frame counts rise going back.
+bool LatestRemoval(uint32_t guid, uint32_t& at, uint32_t& frame, std::vector<NetEvent>& hides) {
+    const uint32_t count = NetEventCount, held = count < NetEventCapacity ? count : NetEventCapacity;
+    uint32_t newer = *ClientFrame;
+    bool found = false;
+    for (uint32_t k = 0; k < held; ++k) {
+        const uint32_t index = count - 1 - k;
+        const NetEvent& event = NetEvents[index % NetEventCapacity];
+        if (event.frame > newer) break; // the game before this one
+        newer = event.frame;
+        if (!found && event.op == 0x0A && event.type == UnitType::Monster && event.guid == guid) {
+            found = true; at = index; frame = event.frame;
+        }
+        if (found && event.frame < frame) break;
+        if (found && event.op == 0x08 && event.frame == frame) hides.push_back(event);
+    }
+    if (!found) return false;
+    for (uint32_t index = at + 1; index < count && index + NetEventCapacity > count; ++index) {
+        const NetEvent& event = NetEvents[index % NetEventCapacity];
+        if (event.frame != frame) break;
+        if (event.op == 0x08) hides.push_back(event);
+    }
+    return true;
+}
+
+// Whether the server has taken her out of the world (see above). Updates the watch.
+bool HirelingGone(Unit* player, Unit* hireling, uint32_t& frame) {
+    frame = 0;
+    if (!hireling) return false;
+    uint32_t at = 0;
+    std::vector<NetEvent> hides;
+    if (!LatestRemoval(hireling->guid, at, frame, hides)) { Watch.game = 0; return false; }
+    double x = -1, y = -1;
+    Position(hireling, x, y);
+    const uint64_t game = Scripting::CurrentGameId();
+    if (Watch.game != game || Watch.guid != hireling->guid || Watch.removal != at) {
+        // First look since this removal: gone only if the room under her was hidden with it.
+        bool hidden = false;
+        Room1* room = UnitRoom(player);
+        const Level* level = room && room->room2 ? room->room2->level : nullptr;
+        for (const Room2* cell = level ? level->firstRoom : nullptr; cell && !hidden; cell = cell->next) {
+            if (x < cell->tileX * 5 || x >= (cell->tileX + cell->tileWidth) * 5
+                || y < cell->tileY * 5 || y >= (cell->tileY + cell->tileHeight) * 5) continue;
+            for (const NetEvent& hide : hides)
+                if (hide.type == (uint32_t)level->id && hide.x == cell->tileX && hide.y == cell->tileY) hidden = true;
+            break;
+        }
+        Watch = HirelingWatch{ game, hireling->guid, at, frame, hireling, x, y, hireling->mode, hidden };
+    } else if (Watch.gone && (Watch.unit != hireling || Watch.x != x || Watch.y != y || Watch.mode != hireling->mode)) {
+        Watch.gone = false; // the server has sent her again
+    }
+    return Watch.gone;
+}
+
+// Why the server would ignore request 0x61 about her now, as far as the client can tell (conditions
+// 2 to 5); empty when it would be handled.
+std::string HirelingRequestBlock(Unit* player, Unit* hireling) {
+    // (Condition 1 is not gated: the client's own `current` skill does not tell it. On seed 594017
+    // (game 8, f1041) a potion handed over while the client showed her casting, mode 10 with
+    // `current` set, was answered in one frame; the line of a hand-over still logs it.)
+    if (DyingOrDead(player)) return "the player is dying or dead";
+    if (!hireling) return "no hireling in sight";
+    if (DyingOrDead(hireling)) return "the hireling is dying or dead";
+    uint32_t frame = 0;
+    if (HirelingGone(player, hireling, frame))
+        return "the server took the hireling out of the world at frame " + std::to_string(frame) + " and has not sent her since";
+    if (!HirelingBeside(player, hireling)) return "the hireling is not in the player's room or one next to it";
+    return std::string();
+}
+
+// What the client holds of each of those conditions, for the log line of a hand-over.
+std::string HirelingConditions(Unit* player, Unit* hireling) {
+    char text[640];
+    double px = -1, py = -1, hx = -1, hy = -1;
+    Position(player, px, py);
+    Room1* mine = UnitRoom(player);
+    int len = snprintf(text, sizeof(text), " me=[mode=%u flags=%08X skill=%s at=%.1f,%.1f room=%d,%d near=%d]",
+        player->mode, player->flags, player->skills && player->skills->current ? "yes" : "no", px, py,
+        mine ? mine->x : -1, mine ? mine->y : -1, mine ? mine->nearCount : -1);
+    if (hireling) {
+        Position(hireling, hx, hy);
+        uint32_t frame = 0;
+        const bool gone = HirelingGone(player, hireling, frame);
+        len += snprintf(text + len, sizeof(text) - len, " merc=[mode=%u flags=%08X life=%d/128 at=%.1f,%.1f beside=%d removed_at=%s gone=%d]",
+            hireling->mode, hireling->flags, GetUnitStat(hireling, 6, 0) >> 8, hx, hy, HirelingBeside(player, hireling) ? 1 : 0,
+            frame ? std::to_string(frame).c_str() : "none", gone ? 1 : 0);
+    } else len += snprintf(text + len, sizeof(text) - len, " merc=[no unit]");
+    int guard = 0;
+    for (const PetRecord* pet = *reinterpret_cast<PetRecord* const*>(0x7BB5BC); pet && guard++ < 64; pet = pet->next) {
+        if (pet->type != 7 || pet->owner != player->guid) continue;
+        len += snprintf(text + len, sizeof(text) - len, " roster=[id=%u life=%d%% removed=%d area=%d]",
+            pet->guid, pet->lifePercent, pet->removed ? 1 : 0, pet->area);
+        break;
+    }
+    snprintf(text + len, sizeof(text) - len, " dead_word=%04X", *DeadHirelingWord);
+    return text;
+}
+
+// town.mercenary() -> { id, class_id, area, life_percent, dead, near, gone, gone_frame, mode, blocked, hireling, skills }
+// for our hireling, or nil.
 // (hireling and skills by the rows of the difficulty she is in now. Her character level and
 // the rest of what she is are the unit's: game.unit('monster', id), while she is in sight.)
 int TownMercenary(lua_State* L) {
@@ -378,21 +547,21 @@ int TownMercenary(lua_State* L) {
         Script::SetField(L, "life_percent", pet->lifePercent < 0 ? 0 : pet->lifePercent > 100 ? 100 : pet->lifePercent);
         Script::SetField(L, "dead", pet->removed != FALSE);
         // Whether she stands where the server takes gear from the cursor to her: in the
-        // player's room or one in its list of neighbours (SCMD_0x61_MercEquipItem 0x54D430
-        // asks AreUnitsInNeighboredRooms 0x65A590 and otherwise ignores the request without
-        // an answer). The client holds the same lists (Room1.nearRooms, nearCount).
-        bool beside = false;
-        if (pet->removed == FALSE) {
-            Unit* merc = FindUnit(UnitType::Monster, pet->guid);
-            Room1* mine = UnitRoom(player);
-            Room1* hers = merc ? UnitRoom(merc) : nullptr;
-            if (mine && hers) {
-                beside = mine == hers;
-                for (int i = 0; !beside && mine->nearRooms && i < mine->nearCount && i < 64; ++i)
-                    beside = mine->nearRooms[i] == hers;
-            }
-        }
+        // player's room or one in its list of neighbours (condition 5 above).
+        Unit* merc = pet->removed == FALSE ? FindUnit(UnitType::Monster, pet->guid) : nullptr;
+        const bool beside = merc && HirelingBeside(player, merc);
         Script::SetField(L, "near", beside);
+        // Whether the server would ignore a request about her now (the conditions above), and why;
+        // `gone` when it has taken her out of the world and not sent her since.
+        if (pet->removed == FALSE) {
+            uint32_t removed = 0;
+            const bool gone = HirelingGone(player, merc, removed);
+            Script::SetField(L, "gone", gone);
+            if (gone) Script::SetField(L, "gone_frame", (double)removed);
+            if (merc) Script::SetField(L, "mode", (int)merc->mode);
+            const std::string block = HirelingRequestBlock(player, merc);
+            if (!block.empty()) Script::SetField(L, "blocked", block);
+        }
         HireData data = {};
         const BOOL expansion = *ExpansionGame;
         const int act = GetMercAct(expansion, pet->classId, (uint32_t)pet->nameId & 0xFFFF);
@@ -400,15 +569,6 @@ int TownMercenary(lua_State* L) {
         return 1;
     }
     return 0;
-}
-
-// Our living hireling's unit, while the client has her in sight; or null.
-Unit* OurHireling(Unit* player) {
-    int guard = 0;
-    for (const PetRecord* pet = *reinterpret_cast<PetRecord* const*>(0x7BB5BC); pet && guard++ < 64; pet = pet->next) {
-        if (pet->type == 7 && pet->owner == player->guid && pet->removed == FALSE) return FindUnit(UnitType::Monster, pet->guid);
-    }
-    return nullptr;
 }
 
 // Whether a hireling may wear an item, by the check her own inventory screen
@@ -451,14 +611,21 @@ int TownMercenaryWears(lua_State* L) {
 // click on her inventory screen does once its check has passed (0x48B7C0:
 // request 0x61 with a zero; the server puts the item where it goes, and what
 // she wore there comes back on the cursor). False, with nothing sent, when
-// she may not wear it or is not in sight.
+// she may not wear it, is not in sight, or the server would ignore the request
+// without an answer (HirelingRequestBlock above; the refusal is logged with why).
 int TownMercenaryEquip(lua_State* L) {
     auto* host = Script::HostFor(L);
     Unit* player = RequirePlayer();
     Unit* held = player->inventory ? player->inventory->cursorItem : nullptr;
     if (!held) throw Script::Error("the cursor holds no item");
     Unit* hireling = OurHireling(player);
-    const bool wears = hireling && HirelingCanWear(hireling, held) != 0;
+    bool wears = hireling && HirelingCanWear(hireling, held) != 0;
+    const std::string block = wears ? HirelingRequestBlock(player, hireling) : std::string();
+    if (!block.empty()) {
+        if (host) host->Log("mercenary-equip: not sent, " + block + ": item=" + std::to_string(held->guid)
+            + HirelingConditions(player, hireling));
+        wears = false;
+    }
     if (wears) {
         const uint64_t game = Scripting::CurrentGameId();
         const uint32_t frame = *ClientFrame, playerId = player->guid, hirelingId = hireling->guid, itemId = held->guid;
@@ -471,7 +638,7 @@ int TownMercenaryEquip(lua_State* L) {
         }
         if (host) host->Log("mercenary-equip: game=" + std::to_string(game) + " frame=" + std::to_string(frame)
             + " player=" + std::to_string(playerId) + " hireling=" + std::to_string(hirelingId)
-            + " item=" + std::to_string(itemId) + " transport=" + transport);
+            + " item=" + std::to_string(itemId) + " transport=" + transport + HirelingConditions(player, hireling));
     }
     lua_pushboolean(L, wears);
     return 1;
@@ -482,7 +649,8 @@ int TownMercenaryEquip(lua_State* L) {
 // her an item (0x61 with a zero): the server uses a healing, thawing or
 // antidote potion on her and takes it off the cursor (MERC_CanEquipItem,
 // 0x54D230). False, with nothing sent, when the cursor item is none of those
-// (Misc.txt codes hp1 to hp5, yps, wms) or she is not in sight.
+// (Misc.txt codes hp1 to hp5, yps, wms), she is not in sight, or the server
+// would ignore the request (HirelingRequestBlock above).
 int TownMercenaryDrink(lua_State* L) {
     Unit* player = RequirePlayer();
     Unit* held = player->inventory ? player->inventory->cursorItem : nullptr;
@@ -490,7 +658,11 @@ int TownMercenaryDrink(lua_State* L) {
     const uint8_t* txt = GetItemsTxt((uint32_t)held->classId);
     const bool potion = txt && ((txt[0x80] == 'h' && txt[0x81] == 'p' && txt[0x82] >= '1' && txt[0x82] <= '5')
         || memcmp(txt + 0x80, "yps", 3) == 0 || memcmp(txt + 0x80, "wms", 3) == 0);
-    const bool given = potion && OurHireling(player) != nullptr;
+    Unit* hireling = potion ? OurHireling(player) : nullptr;
+    const std::string block = hireling ? HirelingRequestBlock(player, hireling) : std::string();
+    if (!block.empty())
+        if (auto* host = Script::HostFor(L)) host->Log("mercenary-drink: not sent, " + block + ":" + HirelingConditions(player, hireling));
+    const bool given = hireling && block.empty();
     if (given) {
         const uint8_t packet[3] = { 0x61, 0, 0 };
         SendPacket(packet, sizeof(packet));
@@ -507,7 +679,10 @@ int TownMercenaryUnequip(lua_State* L) {
     if (player->inventory && player->inventory->cursorItem) throw Script::Error("the cursor already holds an item");
     const int slot = Script::ArgInt(L, 1);
     if (slot < 1 || slot > 10) throw Script::Error("body location must be 1 to 10");
-    if (!OurHireling(player)) throw Script::Error("no hireling in sight");
+    Unit* hireling = OurHireling(player);
+    if (!hireling) throw Script::Error("no hireling in sight");
+    const std::string block = HirelingRequestBlock(player, hireling);
+    if (!block.empty()) throw Script::Error("the server would ignore it: " + block);
     const uint8_t packet[3] = { 0x61, (uint8_t)slot, 0 };
     SendPacket(packet, sizeof(packet));
     return 0;

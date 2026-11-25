@@ -2653,4 +2653,28 @@ restore the settings you changed, and check that no harness processes are left.
   "No server modifications. We're leaving the behavior exactly as-is"):
   the bot deals with it from the client, as it must in a game hosted
   elsewhere.
+- **A hireling the server has taken out of the world** (found 2026-11-24 by
+  exact replay of a run it had ended; until then "a hand-over the server never
+  answered". The maintainer: "Considering the server is our game, it's likely
+  a bug with detecting the equip or a blocking state we're not detecting").
+  When the player has gone far enough from her that her room is no longer
+  shown, the server hides the room and removes her from the client in the same
+  frame. The client's handler (0x45CC10) ignores the removal of its own
+  hireling, so her unit stays where it was, standing, alive on the roster with
+  her last life figure. After ten idle passes (CleanupIdleRooms, 0x52D240) the
+  server unlinks her from the room and keeps her, roomless, and every request
+  about her (0x61: gear, a potion) is dropped without an answer, because
+  SCMD_0x61_MercEquipItem (0x54D430) finds her in no neighbouring room. The
+  handler is silent in five states in all (listed in
+  `framework/script_town.cpp`); every other refusal sends an event.
+  `town.mercenary()` gives `gone` and `blocked` from the client's own record
+  of room and unit packets, the bindings send nothing while it holds, and a
+  hand-over that still goes unanswered is put back in the pack, proved by the
+  placement's answer, where it used to end the run. Seen once in 212
+  hand-overs. Not known: when the server places her again (taken to be the
+  next change of level), so for the rest of that stay the sorceress is
+  without her. A
+  request that gets no answer is read this way from now on: the handler's
+  silent returns are listed from the binary, and the one that held is shown by
+  replay.
 - The Visual Studio project is behind CMake (see above).

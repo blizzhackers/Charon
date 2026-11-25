@@ -16,6 +16,7 @@ return {
       m.data.gear_owned, m.data.gear_recovery, m.data.gear_displaced = nil, nil, nil
       m.data.gear_lineage = nil
       m.data.gear_refused, m.data.gear_equipped = nil, nil
+      m.data.gear_held_why = nil
     end,
     tick = function(m)
       local me = game.me()
@@ -92,10 +93,19 @@ return {
           if not me.in_town and not item and not act.ready() then return end
           -- The server takes gear from the cursor to her only while she stands in the
           -- player's room or a neighbouring one, and ignores it otherwise without an
-          -- answer (town.mercenary().near): nothing is lifted until she is there.
+          -- answer (town.mercenary().near); nor while anything else the client can see
+          -- would make it ignore the request (town.mercenary().blocked: either of them
+          -- dying, or the server having taken her out of the world,
+          -- framework/script_town.cpp): nothing is lifted until she can take it.
           if change.hireling and not item then
             local merc = town.mercenary()
-            if not (merc and merc.near and not merc.dead) then return end
+            if not (merc and merc.near and not merc.dead and not merc.blocked) then
+              if merc and merc.blocked and m.data.gear_held_why ~= merc.blocked then
+                m.data.gear_held_why = merc.blocked
+                print('gear: the Rogue cannot take ' .. tostring(change.item.name) .. ' now (' .. merc.blocked .. '); nothing is lifted')
+              end
+              return
+            end
           end
           m.data.gear_owned = change.item.id
           m.data.gear_recovery = { id = change.item.id, page = change.item.page,
@@ -140,6 +150,7 @@ return {
                   if change.hireling then
                     local merc = town.mercenary()
                     if not (merc and merc.near and not merc.dead) then return false, 'the Rogue is not beside her' end
+                    if merc.blocked then return false, 'the server would ignore it: ' .. merc.blocked end
                   end
                   return true
                 end,
@@ -172,11 +183,18 @@ return {
                     now_action, any_action = ok_now and a1 or 'error', ok_any and a2 or 'error'
                   end
                   local live = game.me()
-                  return string.format('item=%s owner=%s slot=%s/%s cursor=%s action=%s/%s str=%s dex=%s mode=%s',
+                  local rogue = ''
+                  if change.hireling then
+                    local merc = town.mercenary()
+                    rogue = merc and string.format(' rogue=[near=%s dead=%s gone=%s mode=%s life=%s%% blocked=%s]', tostring(merc.near),
+                      tostring(merc.dead), tostring(merc.gone), tostring(merc.mode), tostring(merc.life_percent), tostring(merc.blocked))
+                      or ' rogue=none'
+                  end
+                  return string.format('item=%s owner=%s slot=%s/%s cursor=%s action=%s/%s str=%s dex=%s mode=%s%s',
                     tostring(change.item.id), tostring(change.hireling and change.hireling.id or me.id),
                     tostring(worn and worn.body_location), tostring(change.slot), tostring(cursor and cursor.id),
                     tostring(now_action), tostring(any_action), tostring(live and live.strength), tostring(live and live.dexterity),
-                    tostring(live and live.mode))
+                    tostring(live and live.mode), rogue)
                 end,
               }
             end
@@ -190,12 +208,20 @@ return {
             -- follows proves the equip was refused, not pending: had it applied
             -- late, that placement would not be answered as one. Once in 218
             -- equips; it had ended the run.
+            -- The same holds for a hand-over to the Rogue (request 0x61, SCMD_0x61_MercEquipItem
+            -- 0x54D430, ignored without an answer under the conditions town.mercenary().blocked
+            -- reads): a late success would have swapped clones of both items (0x54CED0), so the
+            -- item's own id would be gone from the cursor and from her; with that id still on the
+            -- cursor and not on her, the answered placement proves the hand-over was ignored.
+            -- Once in 212 hand-overs (seed 115483, game 6); it had ended the run.
             local request = m.data.gear_equip
-            if not change.hireling and request.state ~= 'failed' then
+            if request.state ~= 'failed' then
               local status, why = request:tick()
               if status == 'failed' and request.sends > 0 then
-                local cursor, worn = held(), owned(change.item.id)
-                if cursor and cursor.id == change.item.id and not (worn and worn.location == 'equipped') then
+                local cursor = held()
+                local worn = owned(change.item.id, change.hireling)
+                local on = worn and (change.hireling or worn.location == 'equipped')
+                if cursor and cursor.id == change.item.id and not on then
                   print('gear: equip of ' .. tostring(change.item.name) .. ' went unanswered (' .. tostring(why)
                     .. '); it is still on the cursor, so it goes back to the pack')
                   m.data.gear_refused, m.data.gear_step = true, 'stow'

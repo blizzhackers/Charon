@@ -4171,7 +4171,8 @@ int main() {
     for (const char* suite : { CHARON_SOURCE_DIR "/tests/script_pilot_units.lua",
                                CHARON_SOURCE_DIR "/tests/script_pilot_diff.lua",
                                CHARON_SOURCE_DIR "/tests/script_pilot_tower1011.lua",
-                               CHARON_SOURCE_DIR "/tests/script_pilot_facehold.lua" }) {
+                               CHARON_SOURCE_DIR "/tests/script_pilot_facehold.lua",
+                               CHARON_SOURCE_DIR "/tests/script_pilot_mercgate.lua" }) {
         lua_State* L = luaL_newstate();
         luaL_openlibs(L);
         for (const auto& install : Script::ModulesFor(Script::InGame)) install(L);
