@@ -4,6 +4,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "headers/script_host.h"
+#include "headers/thread_cpu.h"
 #include <cmath>
 #include <cstdio>
 
@@ -420,6 +421,7 @@ void ScriptHost::Tick(uint32_t frame, double ms) {
     if (!Running()) return;
     LARGE_INTEGER start, end, frequency;
     QueryPerformanceCounter(&start);
+    const uint64_t cyclesStart = ThreadCpu::Cycles();
 
     std::vector<Event> pending;
     pending.swap(events);
@@ -435,8 +437,11 @@ void ScriptHost::Tick(uint32_t frame, double ms) {
     static ULONGLONG lastWarning = 0;
     if (elapsed > TickBudgetMs && GetTickCount64() - lastWarning > 5000) {
         lastWarning = GetTickCount64();
-        char text[96];
-        sprintf_s(text, "warning: frame took %.1f ms (budget %.1f ms)", elapsed, TickBudgetMs);
+        // The thread's own processor time beside the wall time: a frame far over its CPU
+        // time waited for its processor (headers/thread_cpu.h).
+        const double cpu = ThreadCpu::CyclesToMs(ThreadCpu::Cycles() - cyclesStart);
+        char text[128];
+        sprintf_s(text, "warning: frame took %.1f ms (cpu %.1f ms, budget %.1f ms)", elapsed, cpu, TickBudgetMs);
         Log(text);
     }
 }

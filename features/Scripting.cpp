@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <memory>
 #include "headers/work_deadline.h"
+#include "headers/thread_cpu.h"
 
 namespace Scripting {
 
@@ -323,6 +324,16 @@ int CharonWall(lua_State* L) {
     return 1;
 }
 
+// charon.cpu() -> milliseconds of processor time the calling thread (the game's main thread, where
+// every script runs) has used since it started, user and kernel mode (headers/thread_cpu.h). The
+// difference across a span is the time the thread ran in it; wall time above that is time it
+// waited. Real time on every clock setting, so for measuring only, never for deciding: under
+// -deterministic its value differs from run to run.
+int CharonCpu(lua_State* L) {
+    lua_pushnumber(L, ThreadCpu::Ms());
+    return 1;
+}
+
 // Game.exe's private bytes: everything it has committed for itself, game and Charon alike.
 size_t ProcessBytes() {
     PROCESS_MEMORY_COUNTERS_EX counters = {};
@@ -396,6 +407,7 @@ const bool registered = (Script::RegisterModule(Script::AnyContext, [](lua_State
         { "game_id", Script::Bind<CharonGameId> },
         { "now", Script::Bind<CharonNow> },
         { "wall", Script::Bind<CharonWall> },
+        { "cpu", Script::Bind<CharonCpu> },
         { "log", Script::Bind<CharonLog> },
         { "overlay", Script::Bind<CharonOverlay> },
         { "memory", Script::Bind<CharonMemory> },
@@ -420,6 +432,7 @@ public:
         QueryPerformanceCounter(&clockStart);
         QueryPerformanceFrequency(&clockFrequency);
         clockWallMs = NowMs();
+        ThreadCpu::Start(); // the cycle rate's calibration runs from here
 
         int argc = 0;
         std::wstring logToken;
@@ -444,6 +457,14 @@ public:
             if (error) WriteLog("log transport: pipe startup failed (Win32 " + std::to_string(error) + "); using lua.log");
         }
         AddVectoredExceptionHandler(1, CrashTracer);
+        // Where charon.wall's zero lies on the machine's performance counter, so that a record kept
+        // outside the process on that counter (the harness's load sampler) lines up with this one.
+        {
+            char line[96];
+            sprintf_s(line, "clock: charon.wall 0 at performance counter %.3f ms",
+                double(clockStart.QuadPart) * 1000.0 / double(clockFrequency.QuadPart));
+            WriteLog(line);
+        }
         // Where each loaded module sits, once: an address seen from outside the
         // process (a sampling profiler, a debugger) resolves against this list
         // and Charon.map. Modules loaded later (a driver on first draw) are not in it.
