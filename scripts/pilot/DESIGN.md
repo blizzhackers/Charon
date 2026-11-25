@@ -509,7 +509,7 @@ Method, binding:
    touches solvency, the shop's order, pack geometry or who commands in a fight; one check of it.
 3. Screening: a change is a minimal arm, one decision changed on the incumbent's own figures,
    swapped in by reference and off by default (`pilot/arms.lua` names the switches, which are the
-   pilot's own and never enter `lib/builds.lua`; `pilot/tower1011.lua` is the pattern), with unit,
+   pilot's own and never enter `lib/builds.lua`; `pilot/p8floor.lua` is the pattern; the first arm to win, `tower1011`, has since been rewritten as the plain module `pilot/circuit.lua` under section 10), with unit,
    parity and planted-fault tests, one reviewer on the treatment definition, the mechanism check
    and the endpoint, then a registered discovery screen. One mechanism check and one screen an
    arm; a failed arm is parked, not tuned.

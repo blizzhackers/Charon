@@ -23,14 +23,17 @@ end
 -- The pilot's own arms (pilot/arms.lua: named in the run's build string, taken out of it by
 -- pilot/adapter.lua and laid over the pilot's copy of the build). Each replaces ported or
 -- incumbent functions by reference, calling them unchanged; with no arm named nothing here runs.
--- The Tower at levels 10 and 11 (arm `tower1011`, field `tower_levels`): the ported all_farms and
--- objective of pilot/objective.lua, the farm state's enter and tick, and the per-frame
--- observation, each calling the ported one (pilot/tower1011.lua).
+-- The Tower at levels 10 and 11 (arm `tower1011`, field `tower_levels`): the decision is
+-- pilot/circuit.lua's, taken and applied by pilot/circuit_driver.lua, which the pilot's own code
+-- calls through `CIRCUIT` at the end of all_farms and the top of objective (pilot/objective.lua),
+-- at the farm state's enter and tick (pilot/states/farm.lua), and after the observation (below).
 if P.build.tower_levels then
-  local tower = require('pilot.tower1011').new({
-    all_farms = P.all_farms, objective = P.objective,
+  P.CIRCUIT = require('pilot.circuit_driver').new({
+    levels = P.build.tower_levels,
+    all_farms = function(evaluation) return P.all_farms(evaluation) end,
+    objective = function(m, me) return P.objective(m, me) end,
     me = function() return game.me() end, game_id = function() return charon.game_id and charon.game_id() or 0 end,
-    levels = P.build.tower_levels, level_name = function(area) return game.level_name(area) end,
+    level_name = function(area) return game.level_name(area) end,
     new_evaluation = function() return P.leveling.new_evaluation() end,
     hops_from = function(from, evaluation) return P.leveling.hops_from(from, evaluation) end,
     prior = function(level, player_level, evaluation) return P.leveling.prior(level, P.build, player_level, nil, evaluation) end,
@@ -41,15 +44,7 @@ if P.build.tower_levels then
     farm_left = function() return P.flag('farm_left') end,
     follows = function() return P.build.follow_pay and P.quest_done(P.QUEST_DEN) end,
     town = P.TOWN, store = store, log = print })
-  P.all_farms, P.objective = tower.all_farms, tower.objective
-  tower.wrap_farm(P.bot.states.farm)
-  local observe = P.ADAPTER.observe
-  P.ADAPTER.observe = function(me, ...)
-    local result = observe(me, ...)
-    tower.frame(me)
-    return result
-  end
-  P.tower_counts = tower.counts
+  P.tower_counts = P.CIRCUIT.counts
   print(string.format('pilot: arm tower1011: at levels %d to %d only the Tower cellars she can reach are scored',
     P.build.tower_levels[1], P.build.tower_levels[#P.build.tower_levels]))
 end
@@ -94,12 +89,14 @@ if P.build.rich_players then require('pilot.p8floor').install(P) end
 local capture = require('pilot.capture')
 capture = store.get('pilot.capture') and capture.install(P) or capture.off()
 local ADAPTER, SUPERVISOR, UPKEEP, SCOPE, bot = P.ADAPTER, P.SUPERVISOR, P.UPKEEP, P.SCOPE, P.bot
+local CIRCUIT = P.CIRCUIT
 
 local function control(frame, ms)
   if not game.ready() then return ADAPTER.not_ready() end -- C1
   local me = game.me()
   capture:epoch(me)
   ADAPTER.observe(me, frame, ms) -- C2-C4
+  if CIRCUIT then CIRCUIT.frame(me) end -- (arm tower1011: arrival in a cellar, on every playable frame)
   P.GEAR.check(me, bot) -- C5
   UPKEEP.supplies(me) -- C6
   UPKEEP.leveling(me) -- C7

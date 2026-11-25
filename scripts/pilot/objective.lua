@@ -243,6 +243,7 @@ function all_farms(evaluation)
       end
     end
   end
+  if CIRCUIT then return CIRCUIT.farms(evaluation, candidates, via, onward, from) end -- (arm tower1011: pilot/circuit_driver.lua)
   return candidates, via, onward, from
 end
 
@@ -634,6 +635,7 @@ function PROGRESS.log_route_time(comparison, area, score, timing)
 end
 
 function objective(m, me, evaluation, entering_farm)
+  if CIRCUIT then evaluation = CIRCUIT.objective(m, me, evaluation) end -- (arm tower1011: pilot/circuit_driver.lua)
   m.data.spent = m.data.spent or {}
   local goal = m.data.objective
   local doses = supplies(me)

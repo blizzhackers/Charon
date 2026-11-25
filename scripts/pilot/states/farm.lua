@@ -47,6 +47,7 @@ return {
         else
           trip:discard_leg_resume()
         end
+        if CIRCUIT then CIRCUIT.entered(m) end -- (arm tower1011: pilot/circuit_driver.lua)
         return
       end
       trip:discard_leg_resume()
@@ -170,8 +171,13 @@ return {
         print('farming ' .. why .. (ranking and ranking ~= '' and ' (scores: ' .. ranking .. ')' or ''))
         if area ~= me.area then trip:to(area) end
       end
+      if CIRCUIT then CIRCUIT.entered(m) end -- (arm tower1011: pilot/circuit_driver.lua)
     end,
     tick = function(m)
+      if CIRCUIT then -- (arm tower1011: pilot/circuit_driver.lua)
+        local to, why = CIRCUIT.farm_tick(m)
+        if to then return to, why end
+      end
       local me = game.me()
       local area = m.data.farm_area
       local staging = m.data.boss_supply_stage

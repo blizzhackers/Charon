@@ -15,7 +15,7 @@
 local arms = {}
 
 arms.FIELDS = {
-  -- The Tower at levels 10 and 11 (pilot/tower1011.lua).
+  -- The Tower at levels 10 and 11 (pilot/circuit.lua, pilot/circuit_driver.lua).
   tower1011 = { tower_levels = { 10, 11 } },
   -- The step beside the target finished before the volley (pilot/facehold.lua).
   facehold = { close_hold = true },
