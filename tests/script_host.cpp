@@ -4169,6 +4169,7 @@ int main() {
     // The pilot's modules, and the pilot against the incumbent (scripts/pilot/ADAPTER.md
     // section 5), each suite in a Lua state of its own.
     for (const char* suite : { CHARON_SOURCE_DIR "/tests/script_pilot_units.lua",
+                               CHARON_SOURCE_DIR "/tests/script_pilot_p8floor.lua",
                                CHARON_SOURCE_DIR "/tests/script_pilot_closefirst.lua",
                                CHARON_SOURCE_DIR "/tests/script_pilot_diff.lua",
                                CHARON_SOURCE_DIR "/tests/script_pilot_tower1011.lua",

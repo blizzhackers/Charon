@@ -23,6 +23,8 @@ arms.FIELDS = {
   -- (pilot/closefirst.lua): below the side cell's `heavy` exposure knee, or below `grave` alone.
   closefirst = { close_step = 'first' },
   closeall = { close_step = 'all' },
+  -- Eight players for a sortie that leaves town on a funds floor (pilot/p8floor.lua).
+  p8floor = { rich_players = { count = 8, gold = 1000 } },
 }
 -- Arms that would both drive the combat instance's choose: at most one of them in a run.
 arms.EXCLUSIVE = { close_hold = 'choose', close_step = 'choose' }

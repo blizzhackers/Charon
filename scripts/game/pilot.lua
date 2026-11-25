@@ -87,6 +87,8 @@ if P.build.close_step then
   print(string.format('pilot: arm %s: the step beside the target before a Charged Bolt from beyond %.1f, unless %s',
     arm.name, require('pilot.closefirst').FAR, P.build.close_step == 'all' and 'grave' or 'heavy or grave'))
 end
+-- Eight players behind a funds floor (arm `p8floor`, field `rich_players`; pilot/p8floor.lua).
+if P.build.rich_players then require('pilot.p8floor').install(P) end
 -- The pilot's own recorder is opt-in (store key `pilot.capture`): its wrappers cost about
 -- half a millisecond a tick, and the harness records requests from outside on its own.
 local capture = require('pilot.capture')
