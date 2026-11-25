@@ -312,10 +312,27 @@ end
 -- stood 180 s a run between tries while what she would not fight hurt her.
 function worth_filter(me)
   local pinned = combat:is_pinned(me)
+  local through = route_through(false)
   return function(unit)
     local distance = world.distance(me, unit)
+    -- A pack kept off that the search's route cannot go around is fought from range, on
+    -- purpose, rather than walked into, if it pays: as travel_filter has it for the trip's.
+    if through and avoided[unit.id] and not avoided[unit.id].pass and AVOID.paying(me, unit) then return true end
     return pinned and distance <= build.range or distance <= AVOID.near(me) and AVOID.upon(me, unit) or worth(me, unit)
   end
+end
+
+-- Whether the route she follows goes through kept-off ground for want of a way round (lib/move's
+-- `through`, set when map.path was given the zones and could not avoid them): the trip's, and
+-- while levelling the search's as well. Only the trip's was asked until 2026-11-24, when on seed
+-- 201418 (Tower Cellar Level 2, game 3, f13234 to f20979) the search's route to the ground left,
+-- planned `through` a Dark Archer pack it had no way round, took her a step into the pack's
+-- ground and leave_reach walked her a step out: 590 search moves and 933 steps out in turn, no
+-- subtile gained, until four minutes without gain ended the game.
+function route_through(travelling)
+  if trip.mover.through then return true end
+  if travelling then return false end
+  return explorer ~= nil and explorer.mover ~= nil and explorer.mover.through == true
 end
 
 -- Judges the elites in sight. True when there is something new to plan around.
@@ -553,8 +570,8 @@ function reflexes(me, sight, worth, only)
   loot.valuable_radius = sight == TRAVEL_SIGHT and 12 or nil
   if loot:approach(me, function(item) return combat:loot_safe(me, item) end) then return true end
   local travelling = sight == TRAVEL_SIGHT
-  -- Not where everything must die, nor where the only way leads through.
-  if (travelling or worth) and not trip.mover.through and leave_reach(me) then return true end
+  -- Not where everything must die, nor where the only way leads through (route_through).
+  if (travelling or worth) and not route_through(travelling) and leave_reach(me) then return true end
   local accept = travelling and travel_filter(me) or worth and worth_filter(me) or nil
   -- `only`: the caller's own limit on what is fought, on top of that.
   if only then
