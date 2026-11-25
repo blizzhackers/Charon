@@ -19,7 +19,13 @@ arms.FIELDS = {
   tower1011 = { tower_levels = { 10, 11 } },
   -- The step beside the target finished before the volley (pilot/facehold.lua).
   facehold = { close_hold = true },
+  -- The step beside the target taken first, where the incumbent would cast from range
+  -- (pilot/closefirst.lua): below the side cell's `heavy` exposure knee, or below `grave` alone.
+  closefirst = { close_step = 'first' },
+  closeall = { close_step = 'all' },
 }
+-- Arms that would both drive the combat instance's choose: at most one of them in a run.
+arms.EXCLUSIVE = { close_hold = 'choose', close_step = 'choose' }
 
 local function copy(value)
   if type(value) ~= 'table' then return value end
@@ -41,8 +47,14 @@ function arms.resolve(builds, class, variant)
   local build = {}
   for field, value in pairs(base) do build[field] = value end
   build.variant = variant
+  local owner = {}
   for _, name in ipairs(active) do
-    for field, value in pairs(arms.FIELDS[name]) do build[field] = copy(value) end
+    for field, value in pairs(arms.FIELDS[name]) do
+      local seat = arms.EXCLUSIVE[field] or field
+      if owner[seat] then error('pilot arms ' .. owner[seat] .. ' and ' .. name .. ' cannot be played together', 2) end
+      owner[seat] = name
+      build[field] = copy(value)
+    end
   end
   return build, active
 end

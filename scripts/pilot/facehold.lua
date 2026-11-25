@@ -49,6 +49,14 @@
 --   state()                        the machine's state and when it was entered (two values)
 --   line_clear(x1, y1, x2, y2)     map.line_clear
 --   log(line)
+-- and, for an arm that shares this hold (pilot/closefirst.lua), all optional; without them the
+-- hold is exactly the one above:
+--   name                           the arm's name, the prefix of every line (`facehold`)
+--   begin()                        called first in each choose, before the incumbent's decide
+--   substitute(policy, c, me, target, decision)   on a local decision no hold has just taken or
+--                                  released: an action of the decision's own candidates to
+--                                  execute in place of its winner, or nil for the winner
+--   leg_note(action)               text appended to a `close leg` line (where the step came from)
 local facehold = {}
 
 facehold.PACE = 9.4        -- her walking pace, subtiles a second (lib/neural_combat KITE)
@@ -65,6 +73,7 @@ local function cell(v) return v and math.floor(v) end
 
 function facehold.new(deps)
   local log = deps.log
+  local name = deps.name or 'facehold'
   local hold, episode
   local episodes = 0
   local counts = { legs = 0, episodes = 0, held = 0, casts = 0, uncast = 0, released = {} }
@@ -82,7 +91,7 @@ function facehold.new(deps)
     local h = hold
     hold = nil
     counts.released[cause] = (counts.released[cause] or 0) + 1
-    log(string.format('facehold: released (%s) episode %d target=%s at %.1f from it, %d frames, %d held',
+    log(string.format(name .. ': released (%s) episode %d target=%s at %.1f from it, %d frames, %d held',
       cause, h.episode, tostring(h.target), target and target.x and distance(me, target) or -1,
       (deps.frame() or h.frame) - h.frame, h.held))
   end
@@ -91,7 +100,7 @@ function facehold.new(deps)
     if not episode then return end
     if cause == 'cast' then return end
     counts.uncast = counts.uncast + 1
-    log(string.format('facehold: no cast episode %d target=%s (%s)', episode.n, tostring(episode.target), cause))
+    log(string.format(name .. ': no cast episode %d target=%s (%s)', episode.n, tostring(episode.target), cause))
     episode = nil
   end
 
@@ -158,23 +167,27 @@ function facehold.new(deps)
         sent = { x = c.plan.sent_x, y = c.plan.sent_y }, last_action = c.last_action, state = state, entered = entered,
         area = me.area, life = me.life, frame = deps.frame() or 0, best = d, best_frame = deps.frame() or 0,
         due = t + math.min(facehold.CAP_MS, 1000 * d / facehold.PACE + facehold.ADMIT_MS), band = band(c, me, spot), held = 0 }
-      log(string.format('facehold: close leg episode %d target=%s to (%.1f,%.1f): %.1f from the spot, %.1f from the target, deadline %d ms',
-        episode.n, tostring(target.id), spot.x, spot.y, d, distance(spot, target), math.floor(hold.due - t + 0.5)))
+      log(string.format(name .. ': close leg episode %d target=%s to (%.1f,%.1f): %.1f from the spot, %.1f from the target, deadline %d ms',
+        episode.n, tostring(target.id), spot.x, spot.y, d, distance(spot, target), math.floor(hold.due - t + 0.5))
+        .. (deps.leg_note and deps.leg_note(a) or ''))
       return
     end
     -- A cast started at the episode's target (execute's receipt advanced the action clock).
     if episode and a.attack and target.id == episode.target and result == true and c.last_action == t and c.last_action ~= before then
       counts.casts = counts.casts + 1
-      log(string.format('facehold: cast episode %d %s at target=%s from %.1f, %d ms after the first leg',
+      log(string.format(name .. ': cast episode %d %s at target=%s from %.1f, %d ms after the first leg',
         episode.n, tostring(a.name), tostring(target.id), distance(me, target), t - episode.at))
       episode = nil
     end
   end
 
   local function choose(self, c, me, target, global, heading)
+    if deps.begin then deps.begin() end
     local decision = self:decide(c, me, target, global, heading)
     local a = decision and decision.action
+    local passed -- (a hold ended this tick: the incumbent's decision of the tick stands)
     if hold then
+      passed = true
       local eligible = not global and a and a.family == 'bolt' and a.name == 'Charged Bolt'
       if not eligible then
         release(global and 'dodge' or ('policy:' .. (a and a.name or 'none')), me, target)
@@ -185,12 +198,16 @@ function facehold.new(deps)
         else
           hold.held = hold.held + 1
           counts.held = counts.held + 1
-          log(string.format('facehold: held %s at target=%s (incumbent pick), %.1f from the spot, frame %d of the hold, episode %d',
+          log(string.format(name .. ': held %s at target=%s (incumbent pick), %.1f from the spot, frame %d of the hold, episode %d',
             a.name, tostring(target.id), distance(me, hold.spot), deps.frame() - hold.frame, hold.episode))
           decision.action = nil
           return self:execute(c, me, target, decision)
         end
       end
+    end
+    if deps.substitute and not passed and not global and decision then
+      local swap = deps.substitute(self, c, me, target, decision)
+      if swap then decision.action, a = swap, swap end
     end
     local before = c.last_action
     local result = self:execute(c, me, target, decision)

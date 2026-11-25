@@ -68,6 +68,25 @@ if P.build.close_hold then
   P.facehold_counts = hold.counts
   print('pilot: arm facehold: a dispatched step beside the target is walked before a Charged Bolt at it')
 end
+-- The step beside the target taken first (arms `closefirst` and `closeall`, field `close_step`): the
+-- combat instance's rank (lib/neural_combat.lua neural:rank) shadowed to read what it ranked, and its
+-- choose by facehold's shared hold with the substitution (pilot/closefirst.lua).
+if P.build.close_step then
+  local arm = require('pilot.closefirst').new({
+    variant = P.build.close_step,
+    weights = (require('lib.residual').apply(require('lib.combat_weights'), store.get('train.residual'))),
+    rank = require('lib.neural_combat').rank,
+    now = function() return charon.now() end, frame = function() return charon.frame and charon.frame() end,
+    game_id = function() return charon.game_id and charon.game_id() or 0 end,
+    motion = function() return game.motion and game.motion() end,
+    unit = function(id) return game.unit('monster', id) end,
+    state = function() return P.bot.state, P.bot.entered end,
+    line_clear = function(...) return map.line_clear(...) end, log = print })
+  P.combat.neural.rank, P.combat.neural.choose = arm.rank, arm.choose
+  P.closefirst_counts = arm.counts
+  print(string.format('pilot: arm %s: the step beside the target before a Charged Bolt from beyond %.1f, unless %s',
+    arm.name, require('pilot.closefirst').FAR, P.build.close_step == 'all' and 'grave' or 'heavy or grave'))
+end
 -- The pilot's own recorder is opt-in (store key `pilot.capture`): its wrappers cost about
 -- half a millisecond a tick, and the harness records requests from outside on its own.
 local capture = require('pilot.capture')
