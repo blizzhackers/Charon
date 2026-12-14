@@ -1,0 +1,12 @@
+-- Why the next movement request is asked, for the record and nothing else.
+--
+--   local intent = require 'lib.intent'
+--   intent.purpose, intent.step = 'loot:approach', nil  -- immediately before act.move / act.interact
+--
+-- `purpose` is 'kind:detail' (travel, coverage, hunt, approach, retreat, dodge,
+-- detour, loot, container, waypoint, errand, corpse, avoid, position); `step` says
+-- how the request relates to the one before it on the same leg ('resend', 'replan',
+-- 'door', 'break'), or nil. The training harness reads both when it records a
+-- request and clears them, so a request nobody labelled is recorded as unlabelled.
+-- Nothing in the bot reads them: a label must never decide anything.
+return { purpose = nil, step = nil }

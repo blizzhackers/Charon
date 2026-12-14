@@ -4,6 +4,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "headers/script_host.h"
+#include "headers/thread_cpu.h"
 #include <cmath>
 #include <cstdio>
 
@@ -383,6 +384,61 @@ void ScriptHost::Unload() {
     }
 }
 
+bool TickTiming::Record(uint32_t frame, double elapsedMs) {
+    ++count;
+    if (elapsedMs > 8.0) ++over8Ms;
+    if (elapsedMs > 16.0) ++over16Ms;
+    if (elapsedMs <= double(LastBin) / BinsPerMs) {
+        int bin = int(elapsedMs * BinsPerMs);
+        if (elapsedMs > double(bin) / BinsPerMs) ++bin;
+        ++histogram[bin];
+    }
+    if (count != 1 && elapsedMs <= maxMs) return false;
+    maxMs = elapsedMs;
+    maxFrame = frame;
+    return true;
+}
+
+int TickTiming::P99UpperBin() const {
+    if (!count) return -1;
+    const uint64_t rank = count - count / 100;
+    uint64_t cumulative = 0;
+    for (int bin = 0; bin <= LastBin; ++bin) {
+        cumulative += histogram[bin];
+        if (cumulative >= rank) return bin;
+    }
+    return LastBin + 1;
+}
+
+void ScriptHost::BeginGameTickTiming(uint64_t gameId) {
+    if (tickTimingGameId == gameId) return;
+    FinishGameTickTiming();
+    tickTiming = {};
+    maxTickCycles = 0;
+    tickTimingGameId = gameId;
+}
+
+void ScriptHost::FinishGameTickTiming() {
+    if (!tickTimingGameId) return;
+    const uint64_t gameId = tickTimingGameId;
+    tickTimingGameId = 0;
+
+    char maximum[100] = "max_ms=na max_frame=na max_cpu_ms=na";
+    if (tickTiming.count) {
+        sprintf_s(maximum, "max_ms=%.6f max_frame=%u max_cpu_ms=%.6f",
+            tickTiming.maxMs, tickTiming.maxFrame, ThreadCpu::CyclesToMs(maxTickCycles));
+    }
+    const int p99Bin = tickTiming.P99UpperBin();
+    const bool saturated = p99Bin > TickTiming::LastBin;
+    char p99Upper[16] = "na";
+    if (p99Bin >= 0 && !saturated) sprintf_s(p99Upper, "%.1f", double(p99Bin) / TickTiming::BinsPerMs);
+
+    char line[256];
+    sprintf_s(line, "tick_timing game_id=%llu count=%llu %s over_8ms=%llu over_16ms=%llu p99_upper_ms=%s p99_saturated=%u failed=%llu",
+        gameId, tickTiming.count, maximum, tickTiming.over8Ms, tickTiming.over16Ms, p99Upper, unsigned(saturated), tickTiming.failed);
+    Log(line);
+}
+
 bool ScriptHost::ProtectedCall(int args) {
     const int base = lua_gettop(L) - args;
     lua_pushcfunction(L, Traceback);
@@ -420,23 +476,37 @@ void ScriptHost::Tick(uint32_t frame, double ms) {
     if (!Running()) return;
     LARGE_INTEGER start, end, frequency;
     QueryPerformanceCounter(&start);
+    const uint64_t cyclesStart = ThreadCpu::Cycles();
 
-    std::vector<Event> pending;
-    pending.swap(events);
-    for (const Event& event : pending) {
-        if (!CallGlobal(("on_" + event.name).c_str(), event.args)) return;
+    bool success = true;
+    {
+        std::vector<Event> pending;
+        pending.swap(events);
+        for (const Event& event : pending) {
+            success = CallGlobal(("on_" + event.name).c_str(), event.args);
+            if (!success) break;
+        }
+        if (success) success = CallGlobal("tick", { Value(double(frame)), Value(ms) });
+        if (success) lua_gc(L, LUA_GCSTEP, 0);
     }
-    if (!CallGlobal("tick", { Value(double(frame)), Value(ms) })) return;
-    lua_gc(L, LUA_GCSTEP, 0);
 
+    // The pending event storage has been destroyed. The timing reporter and warning follow.
     QueryPerformanceCounter(&end);
     QueryPerformanceFrequency(&frequency);
     const double elapsed = double(end.QuadPart - start.QuadPart) * 1000.0 / double(frequency.QuadPart);
+    const bool newMaximum = tickTimingGameId && tickTiming.Record(frame, elapsed);
+    if (!success && tickTimingGameId) ++tickTiming.failed;
     static ULONGLONG lastWarning = 0;
-    if (elapsed > TickBudgetMs && GetTickCount64() - lastWarning > 5000) {
+    const bool warn = elapsed > TickBudgetMs && GetTickCount64() - lastWarning > 5000;
+    const uint64_t cycles = newMaximum || warn ? ThreadCpu::Cycles() - cyclesStart : 0;
+    if (newMaximum) maxTickCycles = cycles;
+    if (warn) {
         lastWarning = GetTickCount64();
-        char text[96];
-        sprintf_s(text, "warning: frame took %.1f ms (budget %.1f ms)", elapsed, TickBudgetMs);
+        // The thread's own processor time beside the wall time: a frame far over its CPU
+        // time waited for its processor (headers/thread_cpu.h).
+        const double cpu = ThreadCpu::CyclesToMs(cycles);
+        char text[128];
+        sprintf_s(text, "warning: frame took %.1f ms (cpu %.1f ms, budget %.1f ms)", elapsed, cpu, TickBudgetMs);
         Log(text);
     }
 }

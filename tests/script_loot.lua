@@ -21,6 +21,22 @@ do
   local armor={id=102,class_id=3,code='lea',quality=2,width=2,height=3}
   price=240
   assert(loot.sellable(armor) and picker:wanted(armor,10),'an underfunded opening can sell leather armor for four mana potions')
+  local cheap={id=103,class_id=4,code='axe',quality=2,width=2,height=3}
+  price=30
+  assert(not loot.sellable(cheap))
+  loot.fund_den=true
+  me.area=2
+  assert(loot.sellable(cheap) and not picker:wanted(cheap,9),'cheap gear leaves four free cells')
+  me.area=8
+  assert(not loot.sellable(cheap),'no expansion once the Den begins')
+  cheap.location,cheap.page='container',0
+  assert(not loot.sellable(cheap),'the low sale price also expires away from the opening')
+  me.in_town=true
+  assert(loot.sellable(cheap),'opening vendor loot can be sold even when sufficient gold arrives')
+  me.in_town=nil
+  price=240
+  me.area=2
+  loot.fund_den=nil
   me.gold=300
   assert(not loot.sellable(armor),'available funds restore the normal value-per-cell filter')
   me.gold=0; me.level=5
@@ -45,6 +61,9 @@ end
 assert(picker:wanted({code='tsc'},1),'a free portal scroll avoids a purchase')
 game.items=function() return {{code='tsc',location='container',page=0}} end
 assert(not picker:wanted({code='tsc'},1),'portal pickup is bounded')
+picker.reserve = {tsc=2}
+assert(picker:wanted({code='tsc'},1) and not picker:wanted({code='tsc'},0))
+picker.reserve = nil
 local carried = {}
 game.items=function() return carried end
 for _,family in ipairs({{prefix='hp',codes={'hp1','hp2','hp3','hp4','hp5'},cap=4},
@@ -67,6 +86,24 @@ for _,family in ipairs({{prefix='hp',codes={'hp1','hp2','hp3','hp4','hp5'},cap=4
     assert(not picker:wanted({code=code},40),'all tiers share the carried family cap: '..code)
   end
   assert(picker:wanted({code='gld'},0),'gold is always wanted at potion cap')
+  picker.reserve = {hp=8,mp=10}
+  assert(picker:wanted({code=family.codes[1]},1)==(family.prefix=='hp'))
+  picker.reserve = nil
+end
+do
+  local frame, reads = 1234567, 0
+  local supplies = require 'lib.supplies'
+  charon.frame = function() return frame end
+  game.inventory_slots = function()
+    reads = reads + 1
+    return {{code='hp1',location='belt'}}
+  end
+  assert(supplies.healing() == 1)
+  assert(picker:wanted({code='hp5'},1) and picker:wanted({code='mp2'},1) and reads == 1,
+    'ground potion scoring shares the current frame stock with combat')
+  frame = frame + 1
+  assert(picker:wanted({code='hp1'},1) and reads == 2)
+  charon.frame, game.inventory_slots = nil, nil
 end
 carried = {{code='hp1',location='belt'},{code='hp1',location='belt'},
   {code='hp1',location='belt'},{code='hp1',location='belt'}}
@@ -186,6 +223,25 @@ do
   t=t+12001
   assert(not picker:approach(me,safe_item) and picker.ignored[ring.id]>t,
     'an approach that never succeeds must stop retrying finitely')
+  quick.fund_den=true
+  me.class,me.area,me.level='sorceress',2,2
+  ring.id,ring.class_id,ring.x=509,12,1
+  t=t+2000
+  assert(picker:grab(me) and not quick.found_here(ring),'a sent pickup is not an owned item')
+  local worn={id=509,class_id=12,code='rin',location='equipped'}
+  ground,carried={}, {worn}
+  t=t+40
+  picker:nearby(me)
+  assert(quick.found_here(worn) and not quick.found_here({id=509,code='amu',class_id=13}))
+  assert(not quick.found_here({id=508,code='rin',class_id=12}),'protect pre-existing gear')
+  me.level,ring.id=4,510
+  ground,carried={ring},{}
+  t=t+2000
+  assert(picker:grab(me))
+  ground,carried={},{{id=510,class_id=12,code='rin',location='equipped'}}
+  t=t+40
+  picker:nearby(me)
+  assert(not quick.found_here(carried[1]),'stop recording jewelry once past the opening')
 end
 do
   package.loaded['lib.loot']=nil
@@ -242,6 +298,62 @@ do
   assert(fallbacks==9 and requests==4,'a refusal must not start the successful-pickup pacing for another fresh item')
 end
 
+-- Both inventory APIs feed the same filters and fresh, once-per-frame receipts.
+do
+  local saved_game,saved_charon,saved_town,saved_act,saved_print,saved_loot =
+    game,charon,town,act,print,package.loaded['lib.loot']
+  for _,compact in ipairs{false,true} do
+    package.loaded['lib.loot']=nil
+    local probe=require 'lib.loot'
+    local picker,other=probe.new(),probe.new()
+    local now,frame,reads=100000,1,0
+    local player={x=0,y=0,class='sorceress',level=2,gold=14}
+    local inventory={
+      {code='vps',location='container',page=0,width=2,height=3},
+      {code='vps',location='container',page=1,width=2,height=3},
+      {code='mp1',location='container',page=0},
+      {code='mp2',location='belt'},{code='mp3',location='belt'},{code='mp4',location='cursor'},
+    }
+    local function read() reads=reads+1; return inventory end
+    charon={now=function() return now end,frame=function() return frame end}
+    game={me=function() return player end,units=function() return {} end,items=read}
+    if compact then
+      game.inventory_slots=read
+      game.items=function() error('loot slot reads must use the compact API when present') end
+    end
+    town={sell_value=function() return 240 end}
+    act={pickup=function() return true end}
+    local acks={}
+    print=function(line)
+      local id=line:match('ack carried id=(%d+)')
+      if id then acks[tonumber(id)]=true end
+    end
+    local armor={id=900,code='lea',width=2,height=3}
+    assert(probe.used_cells()==7 and probe.supply_count('vps')==1 and probe.sellable(armor) and reads==3)
+    inventory[6].location='belt'
+    assert(not probe.sellable(armor) and reads==4,'opening stock is read fresh even within a frame')
+
+    assert(picker:pickup({id=1,class_id=20,code='rin',x=2,y=0},true) and reads==4)
+    now,frame=now+500,frame+1
+    assert(other:pickup({id=2,class_id=21,code='amu',x=2,y=0},true) and reads==5)
+    inventory={{id=1,class_id=99,code='rin',location='belt'},{id=2,class_id=21,code='amu',location='cursor'}}
+    now,frame=now+40,frame+1
+    picker:nearby(player); other:nearby(player)
+    assert(reads==6 and not next(acks),'two pending items share one read and require exact carried identity')
+    inventory[1].class_id,inventory[1].code=20,'amu'
+    inventory[2].location,inventory[2].page='container',0
+    picker:nearby(player)
+    assert(reads==6 and not next(acks),'observation stays once per frame across callers')
+    now,frame=now+40,frame+1; other:nearby(player)
+    assert(reads==7 and not acks[1] and acks[2],'fresh carried state confirms only the matching code and class')
+    inventory[1].code='rin'
+    now,frame=now+40,frame+1; picker:nearby(player)
+    assert(reads==8 and acks[1])
+  end
+  game,charon,town,act,print,package.loaded['lib.loot'] =
+    saved_game,saved_charon,saved_town,saved_act,saved_print,saved_loot
+end
+
 -- Requests require ownership receipts; missing ground units and gold deltas are not ID receipts.
 do
   package.loaded['lib.loot']=nil
@@ -284,7 +396,8 @@ do
   carried={}
 
   local ring={id=601,code='rin',location='ground',x=2,y=0,price=120}
-  advance(1500); ground={ring}; assert(other:grab(me))
+  ground={ring}
+  assert(other:grab(me),'a confirmed pickup releases the shared guard for a different drop next frame')
   carried={{id=601,code='rin',location='container',page=0}}
   ground={}; advance(40); picker:nearby(me)
   assert(logged('ack carried id=601'),'inventory identity confirms a pickup across instances')
@@ -360,5 +473,220 @@ do
   assert(bounded:grab(me),'expired tracking records must release capacity')
   charon.frame=nil
   print=original_print
+end
+-- In-flight consumable cursor ownership starts before the cursor snapshot changes.
+do
+  local original={game=game,act=act,charon=charon,town=town,map=map,store=store}
+  local supplies=require 'lib.supplies'
+  local ledger,clock,trace={},1000000000,{}
+  local me={id=70,name='LootOwner',alive=true,in_town=false,cursor_item=false,x=0,y=0,gold=0}
+  local inventory={{id=900,code='hp1',class_id=1,location='container',page=0,grid_x=0,grid_y=0,width=1,height=1}}
+  local ground={{id=901,code='gld',location='ground',x=2,y=0}}
+  local calls={pick=0,pickup=0,move=0,hand=0}
+  local merc={id=71,dead=false}
+  charon={now=function() return clock end,frame=function() return clock end,game_id=function() return 901 end}
+  store={get=function(k) return ledger[k] end,set=function(k,v) ledger[k]=v end}
+  game={me=function() return me end,items=function() return inventory end,units=function() return ground end,
+    cursor_trace=function() return trace,clock,#trace end}
+  town={mercenary=function() return merc end,mercenary_drink=function() calls.hand=calls.hand+1; return true end}
+  map={line_of_sight=function() return true end}
+  act={ready=function() return true end,pick_item=function() calls.pick=calls.pick+1 end,
+    pickup=function() calls.pickup=calls.pickup+1; return true end,
+    move=function() calls.move=calls.move+1; return true end}
+  local picker=loot.new()
+  picker.mover={stop=function() error('owned consumable cursor cannot start a loot route') end}
+  assert(supplies.use(me,inventory[1],'merc_heal',merc) and not me.cursor_item)
+  assert(not picker:pickup(ground[1],true) and not picker:grab(me)
+    and not picker:approach(me,function() return true end),'all nearby pickup entry points honor the in-flight cursor owner')
+  ground[1].x=5
+  assert(not picker:approach(me,function() return true end) and picker:tick(me)=='looting'
+    and calls.pickup==0 and calls.move==0 and calls.pick==1,
+    'loot must not begin approach movement or packet pickup before the cursor lift even arrives')
+  clock=clock+40; inventory[1].location='cursor'; me.cursor_item=true; supplies.upkeep(me)
+  clock=clock+40; supplies.upkeep(me)
+  clock=clock+40; inventory={}; me.cursor_item=false
+  trace[1]={sequence=1,game=901,frame=clock,player=70,item=900,class_id=1}
+  supplies.upkeep(me)
+  assert(supplies.poll(me,'merc_heal')=='done' and not supplies.cursor_owned(me))
+  ground[1].x=2
+  assert(picker:grab(me) and calls.pickup==1 and calls.move==0,'normal pickup resumes after exact ownership settlement')
+  game,act,charon,town,map,store=original.game,original.act,original.charon,original.town,original.map,original.store
+end
+-- Every judgement gives its reason, and the recorder's trace changes no decision.
+do
+  local original={game=game,charon=charon,town=town,map=map,act=act}
+  local held={}
+  charon={now=function() return 70000 end}
+  game={items=function() return held end,me=function() return nil end}
+  town={sell_value=function(item) return item.price end}
+  local judge=loot.new()
+  local function why(item,free) return select(2,judge:wanted(item,free)) end
+  assert(why({code='gld'},0)=='gold')
+  assert(why({id=500,code='rin',price=30,width=1,height=1},10)=='under the minimum sale')
+  assert(why({id=501,code='axe',price=100,width=2,height=3},10)=='under the per-cell price')
+  assert(why({id=502,code='axe',price=600,width=2,height=3},10)=='to sell')
+  assert(why({id=503,code='axe',price=600,width=2,height=3},9)=='no room')
+  assert(why({id=504,code='isc'},10)=='not a kind she sells')
+  assert(why({id=505,code='qqq',quality=2,width=2,height=2},10)=='no quote and not a known kind')
+  assert(why({id=506,code='qqq',quality=4,width=1,height=1},10)=='to sell unquoted: small magic')
+  assert(why({code='tsc'},0)=='no room' and why({code='r01'},1)=='rune')
+  held={{code='hp1',location='belt'},{code='hp1',location='belt'},{code='hp1',location='belt'},{code='hp1',location='belt'}}
+  assert(why({code='hp2'},10)=='potion cap reached' and why({code='mp1'},10)=='potion')
+  held={}
+  local ground={{id=510,code='rin',location='ground',x=1,y=0,price=30},{id=511,code='gld',location='ground',x=2,y=0}}
+  game.units=function() return ground end
+  local traced={}
+  loot.trace=function(event,item,wanted,reason,terms,picker)
+    traced[#traced+1]={event=event,id=item.id,wanted=wanted,reason=reason,quote=terms and terms.quote,
+      minimum=terms and terms.min_sale,radius=picker and picker.radius}
+  end
+  local chosen=judge:nearby({x=0,y=0})
+  assert(chosen==ground[2] and #traced==2,'each judged ground item is traced once a pass')
+  assert(traced[1].id==510 and traced[1].wanted==false and traced[1].reason=='under the minimum sale'
+    and traced[1].quote==30 and traced[1].minimum==60 and traced[1].radius==12,'a trace carries the thresholds in force')
+  assert(traced[2].id==511 and traced[2].wanted==true and traced[2].reason=='gold' and traced[2].quote==nil)
+  judge.ignored[510]=80000
+  judge:nearby({x=0,y=0})
+  assert(traced[3].id==510 and traced[3].reason=='ignored after a failed approach')
+  loot.trace=nil
+  assert(judge:nearby({x=0,y=0})==chosen,'without a recorder the same item is chosen')
+  game,charon,town,map,act=original.game,original.charon,original.town,original.map,original.act
+end
+-- The pilot's routine grab can consider a wanted outer drop without taking
+-- movement ownership. The extended radius uses the current item list once.
+do
+  local original={game=game,act=act,charon=charon,town=town}
+  local armed, arms=require('pilot.arms').resolve(require('lib.builds'), 'sorceress', 'level12+reachloot')
+  assert(armed.reach_loot and arms[1]=='reachloot')
+  assert(not require('pilot.arms').resolve(require('lib.builds'), 'sorceress', 'level12').reach_loot)
+
+  local now, scans, checked, sent, quoted = 2000000000,0,{},{},{}
+  local me={x=0,y=0,alive=true,mode=10}
+  local function drop(id,x,y,price)
+    return {id=id,x=x,y=y,location='ground',code='spc',width=1,height=1,price=price or 120}
+  end
+  local near, junk = drop(1001,3,0), drop(1002,3.01,0,0)
+  local blocked, found = drop(1003,3.3,0), drop(1004,3.57,0)
+  local boundary, diagonal = drop(1005,4,0), drop(1006,3,3)
+  local items={diagonal,boundary,found,blocked,junk,near}
+  charon={now=function() return now end}
+  game={me=function() return me end,items=function() return {} end,
+    units=function(kind) assert(kind=='item'); scans=scans+1; return items end}
+  town={sell_value=function(item) quoted[#quoted+1]=item.id; return item.price end}
+  local function probe(item)
+    checked[#checked+1]=item.id
+    return item~=blocked
+  end
+  act={pickup_in_reach=probe,
+    ready=function() error('routine pickups do not require readiness') end,
+    move=function() error('routine pickups do not take movement ownership') end,
+    pickup=function(item, cursor, nearby)
+      assert(cursor==false and nearby==true)
+      sent[#sent+1]=item.id
+      return true
+    end}
+  package.loaded['lib.loot']=nil
+  local quick=require 'lib.loot'
+  local picker,gather=quick.new(),quick.new(30)
+  picker.reach_pickup=armed.reach_loot
+
+  assert(picker:grab(me) and scans==1 and sent[1]==near.id and #checked==0)
+  assert(#quoted==1 and quoted[1]==near.id,'do not price outer items while an incumbent candidate wins')
+  items={diagonal,boundary,found,blocked,junk}
+  assert(not picker:grab(me) and #checked==0,'shared pacing precedes outer checks')
+  now=now+500
+  assert(not gather:grab(me) and #checked==0,'the separate gatherer retains the incumbent radius')
+  act.pickup_in_reach=nil
+  assert(not picker:grab(me) and #sent==1,'an older host retains the incumbent radius')
+  act.pickup_in_reach=probe
+  me.cursor_item=true
+  assert(not picker:grab(me) and #checked==0,'cursor guards precede any reach check')
+  me.cursor_item=false
+  assert(picker:grab(me) and sent[2]==found.id)
+  assert(#checked==2 and checked[1]==blocked.id and checked[2]==found.id,
+    'check wanted outer drops nearest first, skipping an unvalued drop and refusing the blocked one')
+  items={diagonal,boundary,found}
+  now=now+500
+  assert(picker:grab(me) and sent[3]==boundary.id and #checked==3 and checked[3]==boundary.id,
+    'the exact outer boundary is tested, and a pending item cannot hold it')
+  items={diagonal}
+  now=now+500
+  assert(not picker:grab(me) and #checked==3 and #sent==3,'the outer limit is Euclidean')
+
+  local quote_count=#quoted
+  items={}
+  for i=1,9 do items[i]=drop(1010+i,3+i/10,0) end
+  assert(not picker:grab(me) and #quoted==quote_count and #checked==3,
+    'an overflowing outer band skips all optional valuation and reach checks')
+
+  local wall=10
+  charon.wall=function() return wall end
+  items={drop(1030,3.5,0)}
+  assert(not picker:grab(me,10) and #quoted==quote_count and #checked==3,
+    'an expired deadline skips all optional valuation and reach checks')
+  wall=9
+  town.sell_value=function(item) wall=10; quoted[#quoted+1]=item.id; return item.price end
+  assert(not picker:grab(me,10) and #quoted==quote_count+1 and #checked==3,
+    'valuation that uses the remaining budget cannot start a reach check')
+  items={drop(1031,2.9,0)}
+  assert(picker:grab(me,10) and #sent==4 and sent[4]==1031 and #checked==3,
+    'an expired optional budget preserves the incumbent pickup')
+  package.loaded['lib.loot']=loot
+  game,act,charon,town=original.game,original.act,original.charon,original.town
+end
+do -- Outer reach failures must not evict saturated pickup history.
+  local original={game=game,act=act,charon=charon,print=print}
+  local intent=require 'lib.intent'
+  local clock, scans, ground, sent, checks = 3000000000,0,{},{},{}
+  local me={x=0,y=0,alive=true,mode=10}
+  charon={now=function() return clock end}
+  game={me=function() return me end,items=function() return {} end,
+    units=function(kind) assert(kind=='item'); scans=scans+1; return ground end}
+  local native_reach=false
+  act={pickup_in_reach=function(item) checks[#checks+1]=item.id; return native_reach end,
+    pickup=function(item,cursor,nearby)
+      assert(not cursor and nearby)
+      sent[#sent+1]={id=item.id, step=intent.step}
+      return true
+    end}
+  print=function() end
+  package.loaded['lib.loot']=nil
+  local picker=require('lib.loot').new()
+  picker.reach_pickup=true
+  local function drop(id,x) return {id=id,code='gld',location='ground',x=x,y=0} end
+  local outstanding={}
+  for id=1,64 do
+    outstanding[id]=drop(id,2)
+    ground={outstanding[id]}
+    assert(picker:grab(me))
+    clock=clock+500
+  end
+
+  local new, other=drop(65,3.2),drop(66,3.4)
+  ground,scans={new,other},0
+  assert(not picker:grab(me) and scans==1 and #checks==2 and #sent==64,
+    'blocked outer drops must share the initial scan and leave the pending table alone')
+  native_reach=true
+  outstanding[1].x=3.7
+  ground,scans={outstanding[1]},0
+  assert(picker:grab(me) and scans==1 and sent[65].id==1 and sent[65].step=='resend',
+    'a rejected outer probe must not evict the oldest record')
+
+  clock=clock+500
+  for _, item in ipairs(outstanding) do item.x=5 end
+  outstanding[2].x=3.8
+  ground,scans,checks=outstanding,0,{}
+  ground[#ground+1],ground[#ground+2]=new,other
+  assert(picker:grab(me) and scans==1 and sent[66].id==2 and sent[66].step=='resend',
+    'a nearer new drop with no tracking slot must yield to a valid tracked retry')
+  assert(#checks==2 and checks[1]==new.id and checks[2]==2,
+    'after a failed capacity check, skip other new drops and still probe the tracked drop')
+
+  clock=clock+500
+  ground,scans={new},0
+  assert(picker:grab(me) and scans==1 and sent[67].id==new.id and sent[67].step==nil,
+    'a reachable drop can evict absent history using the same scan')
+  package.loaded['lib.loot']=loot
+  game,act,charon,print=original.game,original.act,original.charon,original.print
 end
 print('loot value and opportunistic pickup regressions passed')

@@ -15,8 +15,8 @@ local stock={
 }
 local saved={}
 store={get=function(k) return saved[k] end,set=function(k,v) saved[k]=v end}
-charon={now=function() return t end}
-game={me=function() return me end,items=function(v) return v and stock or items end,
+charon={game_id=function() return 1 end,now=function() return t end}
+game={belt_slot=function() return 0 end,me=function() return me end,items=function(v) return v and stock or items end,
   ui=function(p) if p then return false end; return {} end}
 town={price=function() return 10 end,close=function() end,buy=function(_,item)
   buys[#buys+1]=item.code; me.gold=me.gold-town.price(item)
@@ -38,7 +38,7 @@ do
   local akara={id=90,class_id=148,x=0,y=0}
   local market={{id=91,code='hp1',price=30}}
   local carried,requests,selected,menu,shop,refuse
-  game={me=function() return me end,items=function(v) return v and market or carried end,
+  game={belt_slot=function() return 0 end,me=function() return me end,items=function(v) return v and market or carried end,
     units=function(kind) assert(kind=='monster'); return {akara} end,
     ui=function(name) return name=='npc_menu' and menu or name=='npc_shop' and shop or false end}
   act={ready=function() return true end,
@@ -46,7 +46,7 @@ do
       assert(npc==akara); menu=true; me.life,me.mana=me.max_life,me.max_mana
     end,
     to_belt=function(potion) potion.location='belt' end}
-  town={price=function(potion,npc,mode)
+  town={dialog=function() return shop and 'shop' or (menu and 'menu' or nil) end,price=function(potion,npc,mode)
       assert(npc==akara and mode=='buy'); return potion.price
     end,
     trade=function(npc) assert(npc==akara); requests=requests+1; menu,shop=false,true end,
@@ -234,28 +234,25 @@ do
   visit=buying({vps=2,yps=1},{'vps','yps'})
   local n=#buys
   visit:tick(me)
-  for i=1,9 do t=t+100; visit:tick(me) end
+  for i=1,9 do t=t+40; visit:tick(me) end
   assert(#buys==n+1 and not visit.buy_refused.vps,'late purchase reply is neither duplicated nor refused early')
   items={item(200,'vps')}
-  t=t+100; visit:tick(me)
+  t=t+40; visit:tick(me)
   assert(#buys==n+2 and buys[#buys]=='vps','late acknowledged purchase continues toward stock')
   items[#items+1]=item(201,'vps')
-  t=t+239; visit:tick(me)
-  assert(#buys==n+2,'immediate purchase acknowledgement still respects minimum cadence')
-  t=t+1; visit:tick(me)
-  assert(#buys==n+3 and buys[#buys]=='yps','acknowledged purchase permits the next kind after 240ms')
+  t=t+40; visit:tick(me)
+  assert(#buys==n+3 and buys[#buys]=='yps',
+    'another kind is not an identical request: it goes as soon as the last purchase is acknowledged')
   -- Another kind arriving, or a changed gold balance, cannot acknowledge yps.
   items[#items+1]=item(202,'vps'); me.gold=490
-  t=t+1499; visit:tick(me)
+  t=t+400; visit:tick(me)
   assert(#buys==n+3 and visit.buy_pending,'only the requested carried kind acknowledges a purchase')
   t=t+1; visit:tick(me)
   assert(#buys==n+3 and visit.buy_refused.yps and visit.step=='belt','refused purchase finishes finitely without duplicate stock')
-  t=t+100; visit:tick(me)
-  assert(visit.step=='belt','closing the shop keeps the ordinary 700ms delay')
 
   items={}; visit=buying({mp=2,vps=4},{'vps','mp'})
   n=#buys; visit:tick(me)
-  t=t+1499; visit:tick(me)
+  t=t+400; visit:tick(me)
   assert(#buys==n+1 and visit.buy_pending,'missing reserve waits for acknowledgement')
   t=t+1; visit:tick(me)
   assert(#buys==n+1 and visit.buy_refused.mp and visit.step=='belt','refused reserve preserves optional supply budget')
@@ -268,22 +265,20 @@ do
   items={sale(210),sale(211),sale(212)}
   visit=buying({},{}); visit.step='sell'
   visit:tick(me)
-  for i=1,9 do t=t+100; visit:tick(me) end
+  for i=1,9 do t=t+40; visit:tick(me) end
   assert(#sells==1 and visit.step=='sell','request success cannot acknowledge a sale or skip remaining loot')
   table.remove(items,1)
-  t=t+100; visit:tick(me)
+  t=t+40; visit:tick(me)
   assert(#sells==2 and sells[2]==211,'late sale acknowledgement permits the next item')
   table.remove(items,1)
-  t=t+239; visit:tick(me)
-  assert(#sells==2,'immediate sale acknowledgement respects minimum cadence')
-  t=t+1; visit:tick(me)
-  assert(#sells==3 and sells[3]==212,'acknowledged sale permits the next item after 240ms')
-  t=t+1499; visit:tick(me)
+  t=t+40; visit:tick(me)
+  assert(#sells==3 and sells[3]==212,'each sale is of another item, so none waits out the identical-request window')
+  t=t+400; visit:tick(me)
   assert(#sells==3 and visit.sell_pending,'sale is not refused before its acknowledgement deadline')
   items[#items+1]=sale(213)
   t=t+1; visit:tick(me)
   assert(#sells==4 and sells[4]==213 and visit.sell_refused[212],'refused sale skips only that identity')
-  t=t+1500; visit:tick(me)
+  t=t+401; visit:tick(me)
   assert(#sells==4 and visit.step=='belt','refused sales finish finitely without repeat requests')
   town.sell=nil
 
@@ -298,9 +293,11 @@ do
   end
   assert(visit:tick(me)=='busy' and closes==0,'timeout waits for owned cursor recovery')
   settled=true
-  assert(visit:tick(me)=='done' and closes==1,'timeout closes only after cursor recovery')
+  assert(visit:tick(me)=='busy' and closes==0,'a closed vendor requires no teardown after cursor recovery')
+  assert(visit:tick(me)=='done','timeout completes after confirmed closure')
   town.close=close
 end
+
 
 -- The real high-resolution clock advances between calls within one Lua tick.
 do
@@ -337,55 +334,59 @@ do
   visit=buying({mp=2},{'mp'})
   visit:tick(me)
   items={item(230,'mp1')}
-  t=t+700; visit:tick(me)
+  t=t+120; visit:tick(me)
   assert(requests==1 and visit.buy_pending and visit.step=='buy','inventory-first purchase must wait for its debit')
-  t=t+500; visit:tick(me)
+  t=t+120; visit:tick(me)
   assert(requests==1,'stale combined balance must not fund a second mana potion')
   me.stash_gold=0
-  t=t+100; visit:tick(me)
+  t=t+40; visit:tick(me)
   assert(requests==1 and visit.step=='belt','updated carried plus stash balance decides actual affordability')
 
   -- A debit larger than the quote also settles; equality is unnecessary.
   items={}; me.gold=200
   visit=buying({vps=2},{'vps'}); visit:tick(me)
   items={item(231,'vps')}; me.gold=139
-  t=t+700; visit:tick(me)
+  t=t+240; visit:tick(me)
   assert(requests==3,'a balance below the expected post-purchase amount permits progress')
 
   items={item(232,'jav')}; me.gold=1
   visit=buying({mp=1},{'mp'}); visit.step='sell'; visit:tick(me)
   items={}
-  t=t+700; visit:tick(me)
+  t=t+120; visit:tick(me)
   assert(sales==1 and requests==3 and visit.step=='sell','inventory-first sale must wait before affordability checks')
   me.stash_gold=61
-  t=t+100; visit:tick(me)
+  t=t+120; visit:tick(me)
   assert(requests==4 and visit.step=='buy','sale credit into stash, including a larger balance, funds the next purchase')
 
   items={}; me.gold,me.stash_gold=200,0
   visit=buying({vps=2},{'vps'}); visit:tick(me)
   items={item(233,'vps')}
-  t=t+1499; visit:tick(me)
-  assert(requests==5 and visit.buy_pending,'received item waits within the existing balance deadline')
-  t=t+1; visit:tick(me)
+  t=t+400; visit:tick(me)
+  assert(requests==5 and visit.buy_pending,'received item starts its gold settlement phase')
+  t=t+1200; visit:tick(me)
+  assert(requests==5 and visit.buy_pending,'thirty settlement frames remain within the reply allowance')
+  t=t+40; visit:tick(me)
   assert(requests==5 and visit.step=='belt' and not visit.buy_refused.vps and not visit.buy_pending,
     'missing debit ends trading finitely without calling the received purchase refused')
 
   items={item(234,'jav'),item(235,'jav')}
   visit=buying({mp=1},{'mp'}); visit.step='sell'; visit:tick(me)
   table.remove(items,1)
-  t=t+1499; visit:tick(me)
-  assert(sales==2 and visit.sell_pending,'received sale waits for its credit')
-  t=t+1; visit:tick(me)
+  t=t+400; visit:tick(me)
+  assert(sales==2 and visit.sell_pending,'received sale starts its gold settlement phase')
+  t=t+1200; visit:tick(me)
+  assert(sales==2 and visit.sell_pending,'a received sale waits through the bounded vitals cycle')
+  t=t+40; visit:tick(me)
   assert(sales==2 and requests==5 and visit.step=='belt' and not visit.sell_refused[234] and not visit.sell_pending,
     'missing credit ends trading without another sale or stale affordability check')
 
   town.price=function() return 0 end
   items={}; visit=buying({vps=2},{'vps'}); visit:tick(me)
-  items={item(236,'vps')}; t=t+700; visit:tick(me)
+  items={item(236,'vps')}; t=t+240; visit:tick(me)
   assert(requests==7,'zero-price purchase needs no balance change')
   items={item(237,'jav'),item(238,'jav')}
   visit=buying({},{}); visit.step='sell'; visit:tick(me)
-  table.remove(items,1); t=t+700; visit:tick(me)
+  table.remove(items,1); t=t+240; visit:tick(me)
   assert(sales==4,'zero-price sale needs no balance change')
   town.buy,town.price,town.sell=buy,price,nil
 end
@@ -411,8 +412,8 @@ me.alive=false; t=t+60000
 assert(not services.prepare_antidote(me),'dead players cannot prepare')
 do
   local t,escapes=10000,0
-  charon={now=function() return t end}
-  game={items=function() return {} end,ui=function(name)
+  charon={game_id=function() return 1 end,now=function() return t end}
+  game={belt_slot=function() return nil end,items=function() return {} end,ui=function(name)
     if name then return name=='quest_log' end
     return {quest_log=true}
   end}
@@ -420,7 +421,7 @@ do
   local visit=require('lib.services').new()
   visit.step='belt'
   visit.stasher={wanted=function() return false end}
-  assert(visit:tick({in_town=true})=='done' and escapes==0,
+  assert(visit:tick({in_town=true,alive=true})=='done' and escapes==0,
     'quest notification alone must not open the pause menu')
 end
 do
@@ -431,16 +432,17 @@ do
   game.items=function() return carried end
   game.ui=function() return false end
   act.to_belt=function() error('full starter belt must not receive a transfer') end
+  game.belt_slot=function() return nil end
   assert(world.starter_belt_full())
   local visit=services.new()
   visit.step='belt'; visit.stasher={wanted=function() return false end}
-  assert(visit:tick({in_town=true})=='done','full starter belt must not delay leaving town')
+  assert(visit:tick({in_town=true,alive=true})=='done','full starter belt must not delay leaving town')
   carried[#carried+1]={location='equipped',body_location=8}
   assert(not world.starter_belt_full(),'equipped belt rows must not be guessed from starter capacity')
 end
 do
-  -- Equipped belt capacity is unknown; one refused transfer per kind is enough.
-  charon={now=function() return t end}
+  -- Eligible requests still need their receipts; an unproved kind is bounded.
+  charon={game_id=function() return 1 end,now=function() return t end}
   local carried={{id=300,location='equipped',body_location=8}}
   for id=301,318 do
     local code=id<307 and 'hp1' or id<313 and 'mp1' or 'rvs'
@@ -448,42 +450,42 @@ do
   end
   game.items=function() return carried end
   game.ui=function() return false end
+  game.belt_slot=function() return 0 end
   local sends={}
   act.to_belt=function(potion) sends[#sends+1]=potion.id end
   local visit=services.new()
   visit.step='belt'; visit.stasher={wanted=function() return false end}
   for i=1,4 do
-    local status=visit:tick({in_town=true})
+    local status=visit:tick({in_town=true,alive=true})
     assert(status==(i==4 and 'done' or 'busy'))
     t=t+700
   end
   assert(#sends==3,'full equipped belt attempts at most one potion of each kind')
   -- A later pass resets kind refusals but keeps each item's retry cooldown.
-  visit.step='belt'; visit:tick({in_town=true})
+  visit.step='belt'; visit:tick({in_town=true,alive=true})
   assert(#sends==4 and sends[4]~=sends[1],'later visit retries the kind without flooding the same item')
   t=t+700
-  visit:tick({in_town=true})
+  visit:tick({in_town=true,alive=true})
   t=t+700
-  visit:tick({in_town=true})
+  visit:tick({in_town=true,alive=true})
   t=t+700
-  assert(visit:tick({in_town=true})=='done')
-  visit.step='belt'; visit:tick({in_town=true})
-  assert(sends[#sends]==sends[1],'original item becomes eligible again after its retry cooldown')
+  assert(visit:tick({in_town=true,alive=true})=='done')
+  visit.step='belt'; visit:tick({in_town=true,alive=true})
+  assert(sends[#sends]~=sends[1],'unanswered original item remains reserved beyond its retry cooldown')
 
+  t=t+700 -- the previous pending transfer reaches its explicit failure before this fresh visit
   carried={{id=320,location='equipped',body_location=8},item(321,'hp1'),item(322,'hp1')}
   sends={}
   visit=services.new(); visit.step='belt'; visit.stasher={wanted=function() return false end}
-  visit:tick({in_town=true})
-  t=t+300; visit:tick({in_town=true})
+  visit:tick({in_town=true,alive=true})
+  t=t+300; visit:tick({in_town=true,alive=true})
   assert(#sends==1 and visit.belt_pending,'fresh ticks wait for the belt receipt')
   carried[2].location='belt'
-  t=t+399; visit:tick({in_town=true})
-  assert(#sends==1,'delayed belt receipt still respects action cadence')
-  t=t+1; visit:tick({in_town=true})
-  assert(#sends==2 and sends[2]==322,'successful belt receipt permits the next transfer')
+  t=t+40; visit:tick({in_town=true,alive=true})
+  assert(#sends==2 and sends[2]==322,'proved belt receipt permits the next transfer without a settling delay')
   carried[3].location='belt'
   t=t+700
-  assert(visit:tick({in_town=true})=='done' and #sends==2,'successful transfers finish once inventory potions are gone')
+  assert(visit:tick({in_town=true,alive=true})=='done' and #sends==2,'successful transfers finish once inventory potions are gone')
 end
 do
   game.items=function() return {} end
@@ -495,3 +497,482 @@ do
   assert(visit:tick({in_town=true,life=100,max_life=100,mana=100,max_mana=100,gold=500})=='done' and stashed==1)
 end
 print('supply regressions passed')
+
+
+-- Exact potion ownership survives Lua reload and proves each phase from client items.
+do
+  local original={game=game,town=town,act=act,charon=charon,store=store}
+  local gear=require 'lib.gear'
+  local free_cell=gear.free_cell
+  gear.free_cell=function() return 3,1 end
+  local supplies=require 'lib.supplies'
+  local ledger,epoch,t,items,sent,merc,me,trace,sequence
+  local function reset()
+    ledger,epoch,t,items,sent={},71,10000,{}, {use=0,lift=0,hand=0,place=0}
+    me={id=7,name='Ownership',alive=true,in_town=false,cursor_item=false}
+    merc={id=9,dead=false,life_percent=40}
+    trace,sequence={},0
+    charon={now=function() return t end,frame=function() return t end,game_id=function() return epoch end}
+    store={get=function(k) return ledger[k] end,set=function(k,v) ledger[k]=v end}
+    game={me=function() return me end,items=function() return items end,state=function() return false end,
+      cursor_trace=function() return trace,t,sequence end}
+    town={mercenary=function() return merc end,mercenary_drink=function() sent.hand=sent.hand+1; return true end}
+    act={ready=function() return true end,use_item=function() sent.use=sent.use+1 end,
+      use_belt=function(slot,for_merc) sent.use=sent.use+1; sent.slot,sent.for_merc=slot,for_merc end,
+      pick_item=function() sent.lift=sent.lift+1 end,
+      place_item=function(_,_,x,y) sent.place=sent.place+1; sent.x,sent.y=x,y end}
+  end
+  local function potion(id,code,location,x)
+    return {id=id,class_id=10,code=code or 'hp1',location=location or 'container',page=0,grid_x=x or 0,grid_y=0,width=1,height=1}
+  end
+  local function destroyed(fields)
+    sequence=sequence+1
+    local event={sequence=sequence,game=epoch,frame=t,player=me.id,item=100,class_id=10}
+    for key,value in pairs(fields or {}) do event[key]=value end
+    trace[#trace+1]=event
+  end
+  local function handoff()
+    items={potion(100)}
+    assert(supplies.use(me,items[1],'merc_heal',merc))
+    items[1].location='cursor'; me.cursor_item=true; t=t+40; supplies.poll(me,'merc_heal')
+    t=t+40; supplies.poll(me,'merc_heal')
+  end
+  for _,compact in ipairs{false,true} do
+    reset()
+    t=compact and 22000 or 21000
+    local read_full,reads=game.items,0
+    if compact then
+      game.items=function() error('supplies asked for full item descriptions') end
+      game.inventory_slots=function()
+        reads=reads+1
+        local rows={}
+        for i,source in ipairs(read_full()) do
+          local row={}
+          for _,key in ipairs{'id','type_id','class_id','code','mode','location','page','grid_x','grid_y','width','height'} do
+            row[key]=source[key]
+          end
+          rows[i]=row
+        end
+        return rows
+      end
+    end
+    local item=potion(100)
+    item.type_id,item.width,item.height,item.name=4,2,3,'Healing Potion'
+    items={item,potion(101,'mp2','belt'),potion(102,'yps','cursor'),potion(103,'tsc')}
+    items[4].page=4
+    local counts=supplies.carried()
+    assert(counts.hp==1 and counts.mp==1 and counts.yps==0 and counts.tsc==0 and counts.codes.mp2==1)
+    table.remove(items,3) -- The unrelated cursor item is put away before taking ownership.
+    act.pick_item=function(row)
+      assert(row.id==100 and row.type_id==4 and row.location=='container')
+      if compact then assert(row.name==nil) end
+      sent.lift=sent.lift+1
+    end
+    act.place_item=function(row,page,x,y)
+      assert(row.id==100 and row.type_id==4 and row.location=='cursor' and page=='inventory')
+      sent.place=sent.place+1
+      sent.x,sent.y=x,y
+    end
+    gear.free_cell=function(w,h) assert(w==2 and h==3); return 3,1 end
+    assert(not compact or reads==1)
+    assert(supplies.use(me,item,'merc_heal',merc) and sent.lift==1)
+    item.location='cursor'; me.cursor_item=true
+    local reads_after_send=reads
+    assert(supplies.carried()==counts and reads==reads_after_send,'counts keep their existing same-tick cache')
+    merc.dead=true
+    t=t+40
+    assert(supplies.carried().hp==0,'the next count reads the current cursor')
+    assert(supplies.poll(me,'merc_heal')=='pending' and sent.hand==0 and sent.place==0)
+    t=t+40
+    assert(supplies.poll(me,'merc_heal')=='pending' and sent.place==1)
+    item.location,item.grid_x,item.grid_y='container',2,1
+    me.cursor_item=false
+    t=t+40
+    assert(supplies.poll(me,'merc_heal')=='pending','a different slot cannot prove return')
+    item.grid_x=3
+    t=t+40
+    local state,receipt=supplies.poll(me,'merc_heal')
+    assert(state=='done' and not receipt.consumed and sent.lift==1 and sent.place==1)
+    assert(supplies.poll(me,'merc_heal')==nil and not supplies.cursor_owned(me))
+  end
+  gear.free_cell=function() return 3,1 end
+  reset(); items={potion(100,'yps')}
+  assert(supplies.use(me,items[1],'antidote') and sent.use==1 and not supplies.available(items[1],me))
+  package.loaded['lib.supplies']=nil; supplies=require 'lib.supplies'
+  t=t+40; assert(supplies.poll(me,'antidote')=='pending' and sent.use==1,'reload retains the exact pending request')
+  items={}; t=t+40
+  local state,receipt=supplies.poll(me,'antidote')
+  assert(state=='done' and receipt.id==100 and receipt.consumed and supplies.poll(me,'antidote')==nil,
+    'one exact disappearance yields one receipt')
+  items={potion(100,'yps')}; assert(supplies.use(me,items[1],'antidote'))
+  epoch=epoch+1; items={potion(100,'yps')}
+  assert(supplies.available(items[1],me) and supplies.poll(me,'antidote')==nil,'new-game GUID reuse is neither claimed nor credited')
+  for key in pairs(ledger) do assert(not key:find('^supplies%.potion%.%d+%.'),'old-game item fields must be removed during scope reset') end
+
+  reset(); items={potion(100),potion(101)}
+  assert(supplies.use(me,items[1],'health') and not supplies.use(me,items[2],'health'),
+    'only one ordinary consume per kind can be actively pending')
+  t=t+440; assert(supplies.poll(me,'health')=='failed')
+  assert(not supplies.available(items[1],me) and supplies.use(me,items[2],'health') and sent.use==2,
+    'an unanswered item remains quarantined while an alternative dose stays usable')
+  table.remove(items,1); t=t+40
+  assert(supplies.poll(me,'health')=='done' and supplies.poll(me,'health')=='pending',
+    'late old consumption is receipted once without consuming the new request')
+
+  reset(); items={potion(100)}
+  act.to_belt=function() sent.belt=(sent.belt or 0)+1 end
+  assert(supplies.belt(me,items[1]) and sent.belt==1 and not supplies.use(me,items[1],'health'),
+    'a pending exact belt transfer excludes consumption of the same still-visible inventory dose')
+  t=t+440; assert(supplies.poll(me,'belt')=='failed' and not supplies.available(items[1],me))
+  items[1].location='belt'; t=t+40
+  state,receipt=supplies.poll(me,'belt')
+  assert(state=='done' and not receipt.consumed and sent.belt==1 and supplies.available(items[1],me),
+    'a late exact belt receipt releases the claim without another transfer or a consumption credit')
+  assert(supplies.use(me,items[1],'health') and not supplies.belt(me,items[1]),
+    'a pending exact drink also excludes transfer selection in the other direction')
+
+  reset(); items={potion(100)}
+  me.life,me.max_life,me.mana,me.max_mana,me.class,me.x,me.y=20,100,100,100,'sorceress',0,0
+  merc.life_percent=100
+  local threatened=require('lib.combat').new({})
+  local transfer_count=0
+  game.belt_slot=function() return 0 end
+  act.to_belt=function() transfer_count=transfer_count+1 end
+  threatened:refill_belt(me)
+  assert(transfer_count==1 and not supplies.available(items[1],me))
+  items[1].location='belt'; items[1].grid_x=0; t=t+40
+  threatened.observe_life=function() end
+  threatened.observe_missiles=function() end
+  threatened.spend_points=function() end
+  threatened.threat=function() return true end
+  threatened:upkeep(me)
+  assert(sent.use==1 and sent.slot==0 and transfer_count==1
+    and supplies.poll(me,'belt')==nil and not supplies.available(items[1],me),
+    'a threat-frame exact belt receipt is drained before emergency drinking, without a second transfer or receipt')
+
+  reset(); items={potion(100)}
+  assert(supplies.use(me,items[1],'merc_heal',merc) and sent.lift==1)
+  t=t+40; assert(supplies.poll(me,'merc_heal')=='pending' and sent.hand==0)
+  items[1].location='cursor'; me.cursor_item=true; t=t+40
+  assert(supplies.poll(me,'merc_heal')=='pending' and sent.hand==0,'exact cursor receipt finishes only the lift')
+  t=t+40; assert(supplies.poll(me,'merc_heal')=='pending' and sent.hand==1)
+  t=t+440; assert(supplies.poll(me,'merc_heal')=='failed' and sent.place==0
+    and supplies.cursor_owned(me) and not supplies.available(items[1],me),'an unanswered handoff never rolls back or releases its cursor owner')
+  package.loaded['lib.supplies']=nil; supplies=require 'lib.supplies'
+  items={}; destroyed(); me.cursor_item=false; me.in_town=true; t=t+40
+  supplies.upkeep(me)
+  assert(not supplies.cursor_owned(me),'town upkeep settles the durable owner without generic cursor adoption')
+  items={potion(101)}
+  act.to_belt=function() sent.belt=(sent.belt or 0)+1 end
+  assert(supplies.belt(me,items[1]) and sent.belt==1,'an unpolled completed cursor receipt cannot block another inventory request')
+  state,receipt=supplies.poll(me,'merc_heal')
+  assert(state=='done' and receipt.consumed and sent.hand==1 and sent.place==0,
+    'same-game reload can receive a late handoff without resending')
+
+  for _,refuse_return in ipairs{false,true} do
+    reset(); items={potion(100)}
+    town.mercenary_drink=function() sent.hand=sent.hand+1; return false end
+    act.place_item=function(_,_,x,y) sent.place=sent.place+1; sent.x,sent.y=x,y; return not refuse_return end
+    assert(supplies.use(me,items[1],'merc_heal',merc))
+    items[1].location='cursor'; me.cursor_item=true; t=t+40; supplies.poll(me,'merc_heal')
+    t=t+40; assert(supplies.poll(me,'merc_heal')=='pending' and sent.hand==1)
+    t=t+40; supplies.poll(me,'merc_heal')
+    assert(sent.place==1 and not supplies.available(items[1],me),'rollback send retains ownership, including explicit refusal')
+    t=t+440; assert(supplies.poll(me,'merc_heal')=='failed' and not supplies.available(items[1],me))
+    items[1].location='container'; items[1].grid_x=sent.x; items[1].grid_y=sent.y; me.cursor_item=false; t=t+40
+    state,receipt=supplies.poll(me,'merc_heal')
+    assert(state=='done' and not receipt.consumed and supplies.available(items[1],me),
+      'only exact returned placement releases rollback ownership and never credits a drink')
+  end
+
+  reset(); items={potion(100,'hp1','belt',0),potion(101,'hp1','belt',1),potion(102,'hp1','belt',2)}
+  local fighter=require('lib.combat').new({})
+  assert(supplies.use(me,items[1],'health'))
+  t=t+40; fighter:tend(me)
+  assert(sent.use==2 and sent.slot==1 and sent.for_merc and not fighter.tended_at,
+    'hireling care excludes the exact delayed player drink and does not credit its own send')
+  table.remove(items,1); t=t+40; supplies.poll(me,'health'); fighter:tend(me)
+  assert(not fighter.tended_at,'player consumption cannot prove the different reserved hireling dose')
+  table.remove(items,1); t=t+40; fighter:tend(me)
+  assert(fighter.tended_at==t,'only the exact hireling dose disappearance advances its care timer')
+
+  reset(); items={potion(100,'yps'),potion(101,'yps'),potion(102,'yps'),potion(103,'yps')}
+  fighter=require('lib.combat').new({})
+  game.state=function(kind) return kind=='monster' end
+  act.pick_item=function(item) sent.lift=sent.lift+1; sent.lift_item=item.id end
+  assert(services.prepare_antidote(me) and sent.use==1)
+  t=t+40; fighter:tend(me)
+  assert(sent.lift_item==101 and not fighter.cured_at,
+    'the pending player antidote is never lifted for the hireling even while still visible')
+  table.remove(items,1); t=t+40; services.prepare_antidote(me)
+  local budget='services.antidote.'..epoch..'.'..me.id..'.'..me.name..'.count'
+  assert(ledger[budget]==1 and not fighter.cured_at,'only the player-owned antidote credits the player budget')
+  package.loaded['lib.services']=nil
+  local reloaded_services=require 'lib.services'
+  t=t+40; reloaded_services.prepare_antidote(me)
+  assert(ledger[budget]==1,'reload cannot credit the old player antidote twice')
+  epoch=epoch+1
+  items={potion(100,'yps')}; me.cursor_item=false
+  assert(reloaded_services.prepare_antidote(me) and ledger['services.antidote.'..epoch..'.'..me.id..'.'..me.name..'.count']==0,
+    'a new game starts a new antidote budget without attributing a reused GUID')
+
+  reset(); items={potion(100,'yps'),potion(101,'yps'),potion(102,'yps'),potion(103,'yps')}
+  game.inventory_slots=game.items
+  game.items=function() error('antidote selection should only need inventory slots') end
+  assert(services.prepare_antidote(me) and sent.use==1)
+  t=t+440; assert(services.prepare_antidote(me) and sent.use==2)
+  for _=1,3 do t=t+440; assert(not services.prepare_antidote(me) and sent.use==2) end
+  assert(supplies.outstanding(me,'antidote')==2,'two unanswered sends exhaust the preparation allowance')
+  table.remove(items,1); t=t+40
+  assert(not services.prepare_antidote(me) and sent.use==2 and supplies.outstanding(me,'antidote')==1)
+  package.loaded['lib.services']=nil; reloaded_services=require 'lib.services'
+  t=t+40; assert(not reloaded_services.prepare_antidote(me) and sent.use==2)
+  table.remove(items,1); t=t+40
+  assert(not reloaded_services.prepare_antidote(me) and sent.use==2
+    and supplies.outstanding(me,'antidote')==0,'late exact receipts shift potential doses to credits without adding allowance')
+
+  reset(); items={potion(100,'yps'),potion(101,'yps'),potion(102,'yps')}
+  act.use_item=function(item) sent.use=sent.use+1; return item.id~=100 end
+  assert(services.prepare_antidote(me) and sent.use==2 and supplies.available(items[1],me)
+    and supplies.outstanding(me,'antidote')==1,'explicit pre-send refusal leaves allowance for a different potion')
+  t=t+440
+  assert(services.prepare_antidote(me) and sent.use==3 and supplies.outstanding(me,'antidote')==2,
+    'the explicitly refused item cannot starve another usable antidote or consume a dose allowance')
+
+  reset(); items={potion(100,'yps')}
+  assert(services.prepare_antidote(me) and sent.use==1)
+  me.alive=false; items={}; t=t+40
+  supplies.upkeep(me)
+  state,receipt=supplies.poll(me,'antidote')
+  assert(state=='failed' and receipt.interrupted and sent.use==1,'dead observation quarantines disappearance without another native request')
+  package.loaded['lib.supplies']=nil; supplies=require 'lib.supplies'
+  me.alive=true; t=t+40
+  assert(not services.prepare_antidote(me) and supplies.poll(me,'antidote')=='failed'
+    and ledger['services.antidote.'..epoch..'.'..me.id..'.'..me.name..'.count']==0
+    and not supplies.available(potion(100,'yps'),me),'revival/reload cannot turn death disappearance into consumption credit or release')
+
+  for _,known_death in ipairs{false,true} do
+    reset(); items={potion(100)}
+    assert(supplies.use(me,items[1],'merc_heal',merc))
+    items[1].location='cursor'; me.cursor_item=true; t=t+40; supplies.poll(me,'merc_heal')
+    t=t+40; supplies.poll(me,'merc_heal')
+    local intended=merc
+    if known_death then merc.dead=true else merc=nil end
+    items={}; destroyed(); me.cursor_item=false; t=t+40; supplies.upkeep(me)
+    if known_death then
+      state,receipt=supplies.poll(me,'merc_heal')
+      assert(state=='failed' and receipt.interrupted and sent.place==0,'known hireling death quarantines an unresolved handed-over item')
+    end
+    merc=intended; merc.dead=false; t=t+40
+    state,receipt=supplies.poll(me,'merc_heal')
+    assert((known_death and state=='failed' and not receipt.consumed)
+      or (not known_death and state=='done' and receipt.consumed),
+      'resurrection cannot retrocredit death, while temporary loss of sight alone is not a death')
+  end
+
+  -- Destruction settles cursor ownership independently from hireling delivery.
+  reset(); handoff(); merc.dead=true; items={}; me.cursor_item=false; destroyed(); t=t+40
+  state,receipt=supplies.poll(me,'merc_heal')
+  assert(state=='failed' and receipt.interrupted and not receipt.consumed and receipt.cursor_sequence==1
+    and receipt.cursor_disposition=='destroyed' and not supplies.cursor_owned(me)
+    and supplies.outstanding(me,'merc_heal')==0 and not supplies.available(potion(100),me)
+    and supplies.available(potion(101),me),'exact destruction releases other inventory without a delivery credit or exact-ID reuse')
+  act.to_belt=function() sent.belt=(sent.belt or 0)+1 end
+  items={potion(101)}; assert(supplies.belt(me,items[1]) and sent.belt==1)
+  package.loaded['lib.supplies']=nil; supplies=require 'lib.supplies'
+  merc.dead=false; t=t+40
+  state,receipt=supplies.poll(me,'merc_heal')
+  assert(state=='failed' and not receipt.consumed and not supplies.cursor_owned(me)
+    and sent.hand==1 and sent.place==0,'reload and resurrection never retrocredit an interrupted handoff')
+
+  for _,fields in ipairs{{player=8},{game=72},{item=101},{class_id=11},{sequence=0},{sequence=0/0},{frame=1.5}} do
+    reset(); handoff(); merc.dead=true; items={}; me.cursor_item=false; destroyed(fields); t=t+40
+    supplies.upkeep(me)
+    assert(supplies.cursor_owned(me) and not supplies.available(potion(101),me) and sent.hand==1 and sent.place==0,
+      'wrong, stale or invalid destruction evidence retains uncertainty')
+  end
+  for _,failure in ipairs{'missing','no_api','watermark','reset','gapped','window'} do
+    reset(); sequence=20; handoff(); merc.dead=true; items={}; me.cursor_item=false
+    if failure=='no_api' then game.cursor_trace=nil
+    elseif failure=='watermark' then ledger['supplies.potion.100.cursor_watermark']=nil
+    elseif failure=='reset' then sequence=0
+    elseif failure=='gapped' then sequence=200; destroyed{item=101}
+    elseif failure=='window' then game.cursor_trace=function() return {},t,math.huge end end
+    package.loaded['lib.supplies']=nil; supplies=require 'lib.supplies'; t=t+40; supplies.upkeep(me)
+    assert(supplies.cursor_owned(me) and sent.hand==1 and sent.place==0,
+      failure..' cannot invent a destruction receipt or resend/return a sent handoff')
+    if failure=='reset' then
+      sequence=20; destroyed(); t=t+40; supplies.upkeep(me)
+      assert(supplies.cursor_owned(me),'an observed sequence reset stays quarantined after the sequence recovers')
+    end
+  end
+  reset(); handoff(); items={}; me.cursor_item=false; t=t+40
+  assert(supplies.poll(me,'merc_heal')=='pending' and supplies.cursor_owned(me),
+    'mere absence cannot complete even a normal living-recipient handoff')
+  destroyed(); epoch=epoch+1; t=t+40
+  assert(supplies.poll(me,'merc_heal')==nil and supplies.available(potion(100),me),
+    'a receipt and reused item GUID from an old game cannot own the new game')
+  for _,field in ipairs{'player','name'} do
+    reset(); handoff(); destroyed(); t=t+40
+    if field=='player' then me.id=8 else me.name='OtherCharacter' end
+    assert(supplies.poll(me,'merc_heal')==nil and supplies.available(potion(100),me),
+      'durable receipt ownership remains scoped to the actual local '..field)
+  end
+  reset(); handoff(); merc=nil; items={}; me.cursor_item=false; sequence=200; destroyed(); t=t+40
+  supplies.upkeep(me)
+  assert(not supplies.cursor_owned(me) and supplies.poll(me,'merc_heal')=='pending',
+    'a retained exact receipt survives lost older entries and releases the cursor while the recipient is unseen')
+  merc={id=9,dead=false}; t=t+40
+  state,receipt=supplies.poll(me,'merc_heal')
+  assert(state=='done' and receipt.consumed,'normal exact destruction credits only after the intended hireling is observed alive')
+
+  reset(); handoff(); me.alive=false; items={}; me.cursor_item=false; destroyed(); t=t+40; supplies.upkeep(me)
+  package.loaded['lib.supplies']=nil; supplies=require 'lib.supplies'; me.alive=true; t=t+40
+  state,receipt=supplies.poll(me,'merc_heal')
+  assert(state=='failed' and receipt.player_interrupted and not receipt.cursor_disposition and supplies.cursor_owned(me),
+    'player death and respawn prevent even an exact new destruction receipt from settling the cursor')
+  ledger['supplies.potion.100.player_interrupted']=nil
+  package.loaded['lib.supplies']=nil; supplies=require 'lib.supplies'; t=t+40; supplies.upkeep(me)
+  assert(supplies.cursor_owned(me),'legacy persisted player-death interruption also remains quarantined')
+
+  reset(); items={potion(100)}; assert(supplies.use(me,items[1],'merc_heal',merc))
+  items[1].location='cursor'; me.cursor_item=true; t=t+40; supplies.poll(me,'merc_heal')
+  merc.dead=true; t=t+40; supplies.poll(me,'merc_heal'); t=t+40; supplies.poll(me,'merc_heal')
+  assert(sent.hand==0 and sent.place==1,'a death before dispatch returns the exact held potion')
+
+  reset(); items={potion(100)}; assert(supplies.use(me,items[1],'merc_heal',merc))
+  items[1].location='cursor'; me.cursor_item=true; t=t+40; supplies.poll(me,'merc_heal')
+  game.cursor_trace=nil; t=t+40; supplies.poll(me,'merc_heal')
+  assert(sent.hand==0,'missing native trace prevents handoff dispatch')
+
+  for _,field in ipairs{'first_sent','waiting_from','state'} do
+    reset(); handoff()
+    ledger['supplies.potion.100.'..field]=field=='state' and 'idle' or nil
+    destroyed(); items={}; me.cursor_item=false
+    for _=1,2 do
+      package.loaded['lib.supplies']=nil; supplies=require 'lib.supplies'
+      for _=1,3 do
+        t=t+40; supplies.upkeep(me)
+        state,receipt=supplies.poll(me,'merc_heal')
+        assert(state=='failed' and receipt.publication_invalid and not receipt.cursor_disposition
+          and not receipt.consumed and supplies.cursor_owned(me) and sent.hand==1 and sent.place==0,
+          'incomplete durable publication stays quarantined through repeated polls, upkeep and reload')
+      end
+    end
+  end
+
+  reset(); items={potion(100)}
+  town.mercenary_drink=function()
+    assert(ledger['supplies.potion.100.cursor_watermark']==0 and ledger['supplies.potion.100.sent'],
+      'the durable sequence watermark is published before synchronous native dispatch')
+    sent.hand=sent.hand+1; destroyed(); items={}; me.cursor_item=false; return true
+  end
+  assert(supplies.use(me,items[1],'merc_heal',merc))
+  items[1].location='cursor'; me.cursor_item=true; t=t+40; supplies.poll(me,'merc_heal')
+  t=t+40; supplies.poll(me,'merc_heal')
+  package.loaded['lib.supplies']=nil; supplies=require 'lib.supplies'; t=t+40
+  state,receipt=supplies.poll(me,'merc_heal')
+  assert(state=='done' and receipt.consumed and receipt.cursor_sequence==1 and sent.hand==1,
+    'a synchronous receipt survives reload without baselining after send')
+
+  -- Campaign frame 22102: an acknowledged lift still occupies the cursor
+  -- while its hireling handoff is in flight; native belt use would do nothing.
+  reset(); items={potion(100,'yps'),potion(101,'mp1','belt',0)}
+  assert(supplies.use(me,items[1],'merc_cure',merc))
+  items[1].location='cursor'; me.cursor_item=true; t=t+40
+  assert(supplies.poll(me,'merc_cure')=='pending')
+  t=t+40; assert(supplies.poll(me,'merc_cure')=='pending' and sent.hand==1)
+  assert(not supplies.use(me,items[2],'mana') and sent.use==0
+    and supplies.outstanding(me,'mana')==0 and supplies.available(items[2],me)
+    and supplies.poll(me,'mana')==nil,
+    'occupied cursor must refuse belt dispatch before reserving/quarantining an unsent dose')
+  table.remove(items,1); destroyed(); me.cursor_item=false; t=t+40
+  assert(supplies.poll(me,'merc_cure')=='done')
+  assert(supplies.use(me,items[1],'mana') and sent.use==1 and sent.slot==0,
+    'cleared cursor permits one first belt dispatch, without a cooldown or retry')
+  game.state=function() return true end; me.mana=100; t=t+40
+  assert(supplies.poll(me,'mana')=='pending' and sent.use==1,
+    'binding return, active mana state and rising mana do not prove the exact dose was consumed')
+  items={}; t=t+40
+  state,receipt=supplies.poll(me,'mana')
+  assert(state=='done' and receipt.id==101 and receipt.consumed
+    and supplies.poll(me,'mana')==nil and sent.use==1,
+    'exact item disappearance completes the one dispatched dose once')
+  reset(); items={potion(101,'mp1','belt',0)}; me.cursor_item=true
+  assert(not supplies.use(me,items[1],'mana') and sent.use==0 and supplies.available(items[1],me),
+    'native cursor restriction also applies to a cursor outside supplies ownership')
+
+  reset(); items={potion(100)}
+  assert(supplies.use(me,items[1],'merc_heal',merc))
+  items[2]=potion(101,'hp1','belt',0); items[3]=potion(102,'hp2')
+  me.life,me.max_life,me.mana,me.max_mana,me.class=20,100,100,100,'sorceress'
+  fighter=require('lib.combat').new({})
+  fighter:drink(me)
+  assert(sent.use==1 and sent.slot==0 and not sent.for_merc and sent.lift==1,
+    'health dosing ranks only legal actions and uses a belt dose while loose inventory is blocked by cursor ownership')
+
+  reset(); items={potion(100)}
+  assert(supplies.use(me,items[1],'merc_heal',merc))
+  me.in_town=true
+  local visit=services.new()
+  for _,step_name in ipairs{'sell','buy','belt','stash'} do
+    visit.step=step_name
+    assert(visit:tick(me)=='busy' and sent.lift==1 and sent.use==0 and sent.place==0,
+      'an already-active town visit yields before inventory work under the pending consumable cursor owner')
+  end
+  local deposit=require('lib.stash').new(function() return true end)
+  assert(deposit:tick(me)=='busy' and sent.lift==1,'direct stash entry also yields before a second lift while the first is in flight')
+  t=t+440
+  local ok,why=pcall(visit.tick,visit,me)
+  assert(not ok and tostring(why):find('unresolved potion cursor',1,true) and supplies.cursor_owned(me),
+    'town reports a failed consumable cursor with its ownership retained')
+  ok,why=pcall(deposit.tick,deposit,me)
+  assert(not ok and tostring(why):find('unresolved potion cursor',1,true) and sent.lift==1,
+    'direct stash entry reports the same failure without issuing another item request')
+  me.in_town=false; t=t+40
+  assert(visit:tick(me)=='busy' and supplies.cursor_owned(me),'field failure remains a yield rather than a global fatal stop')
+
+  for _,case in ipairs{{'yps','antidote',3},{'vps','stamina',5}} do
+    reset()
+    me.gold,me.stash_gold=100,0
+    for id=100,99+case[3] do items[#items+1]=potion(id,case[1]) end
+    assert(supplies.use(me,items[1],case[2]))
+    t=t+440; supplies.upkeep(me)
+    assert(supplies.poll(me,case[2])=='failed' and not supplies.cursor_owned(me))
+    me.in_town=true
+    local sold={}
+    town.price=function() return 10 end
+    town.sell=function(_,item)
+      sold[#sold+1]=item.id
+      for index,owned in ipairs(items) do if owned.id==item.id then table.remove(items,index); break end end
+      me.gold=me.gold+10
+    end
+    -- (A proved sale lets the visit go straight on, to its close.)
+    game.ui=game.ui or function() return false end
+    town.close=town.close or function() end
+    local visit=services.new({},{}); visit.step,visit.akara='sell',{id=99}
+    assert(visit:tick(me)=='busy' and sold[1]==101 and sent.use==1,
+      'actual surplus sales exclude the exact quarantined '..case[1]..' while another legal surplus item may sell')
+    t=t+40; visit:tick(me)
+    state,receipt=supplies.poll(me,case[2])
+    assert(state=='failed' and not receipt.consumed and receipt.id==100 and not supplies.available(items[1],me),
+      'sale of another item cannot acknowledge or release the claimed '..case[1]..' dose')
+  end
+
+  reset(); items={potion(100)}
+  act.pick_item=function() sent.lift=sent.lift+1; return false end
+  assert(not supplies.use(me,items[1],'merc_heal',merc) and supplies.available(items[1],me),
+    'confirmed pre-send lift refusal releases its claim')
+
+  reset(); items={potion(100)}
+  store.set=function(k,v)
+    if k:find('%.state$') and v=='pending' then error('injected store failure') end
+    ledger[k]=v
+  end
+  assert(not pcall(supplies.use,me,items[1],'health') and sent.use==0,
+    'a durable publication failure stops before the actual potion request')
+
+  gear.free_cell=free_cell
+  game,town,act,charon,store=original.game,original.town,original.act,original.charon,original.store
+end
+print('durable consumable ownership checks passed')

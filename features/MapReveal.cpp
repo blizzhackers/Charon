@@ -83,10 +83,12 @@ public:
                 DWORD levelno = me->getLevel()->dwLevelNo;
                 if (levelno != currentLevel) {
                     currentLevel = levelno;
-                    revealStart = GetTickCount();
+                    revealStart = GameTickCount();
                 }
 
-                if (GetTickCount() - revealStart > 200) {
+                // On the game's clock: the rooms this loads must come on the same
+                // frame in every replay of a deterministic run.
+                if (GameTickCount() - revealStart > 200) {
                     RevealCurrentLevel();
                 }
             }

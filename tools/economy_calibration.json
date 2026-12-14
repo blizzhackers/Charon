@@ -1,0 +1,325 @@
+{
+ "bands": {
+  "credit_to_8": {
+   "S": 585.0,
+   "S_source": "median positive replacement bill (hp, mp, rv, tsc) of a town visit in the band",
+   "S_spread": {
+    "max": 1630,
+    "median": 585.0,
+    "min": 30,
+    "n": 34,
+    "q1": 367.5,
+    "q3": 930.0
+   },
+   "anchor": {
+    "authority": "shadow",
+    "c": 20,
+    "c_low": 0,
+    "c_range": [
+     0,
+     144
+    ],
+    "g": 180,
+    "source": "e1-sol-1 interim table: hypothetical one-detour scale (20 s for a 180-gold deficit); not an estimated price nor a lower bound; shadow only",
+    "x": -180
+   },
+   "authority": "shadow",
+   "positive_bills": 34,
+   "provisional": true,
+   "roster": {
+    "i": {
+     "candidate_seconds": {
+      "max": 17.84,
+      "median": 17.84,
+      "min": 17.84,
+      "n": 1,
+      "q1": 17.84,
+      "q3": 17.84
+     },
+     "candidates": 1,
+     "supported": 0,
+     "why": "no leg and fallback obligation was recorded in these runs, so the reserve deficit a detour closed is unknown (T0 not run)"
+    },
+    "ii": {
+     "supported": 0,
+     "why": "needs cloned shortage starts"
+    },
+    "iii": {
+     "supported": 0,
+     "why": "needs cloned scroll and reset starts"
+    }
+   },
+   "visits": 36
+  },
+  "from_8": {
+   "S": 785.0,
+   "S_source": "median positive replacement bill (hp, mp, rv, tsc) of a town visit in the band",
+   "S_spread": {
+    "max": 1660,
+    "median": 785.0,
+    "min": 30,
+    "n": 104,
+    "q1": 397.5,
+    "q3": 1090.0
+   },
+   "anchor": {
+    "authority": "shadow",
+    "c": 20,
+    "c_low": 0,
+    "c_range": [
+     0,
+     144
+    ],
+    "g": 180,
+    "source": "e1-sol-1 interim table: hypothetical one-detour scale (20 s for a 180-gold deficit); not an estimated price nor a lower bound; shadow only",
+    "x": -180
+   },
+   "authority": "shadow",
+   "positive_bills": 104,
+   "provisional": true,
+   "roster": {
+    "i": {
+     "candidate_seconds": {
+      "max": 23.8,
+      "median": 16.72,
+      "min": 10.52,
+      "n": 7,
+      "q1": 13.84,
+      "q3": 19.52
+     },
+     "candidates": 8,
+     "supported": 0,
+     "why": "no leg and fallback obligation was recorded in these runs, so the reserve deficit a detour closed is unknown (T0 not run)"
+    },
+    "ii": {
+     "supported": 0,
+     "why": "needs cloned shortage starts"
+    },
+    "iii": {
+     "supported": 0,
+     "why": "needs cloned scroll and reset starts"
+    }
+   },
+   "visits": 111
+  },
+  "pre_credit": {
+   "S": 540.0,
+   "S_source": "median positive replacement bill (hp, mp, rv, tsc) of a town visit in the band",
+   "S_spread": {
+    "max": 1090,
+    "median": 540.0,
+    "min": 60,
+    "n": 26,
+    "q1": 257.5,
+    "q3": 820.0
+   },
+   "anchor": {
+    "authority": "screening",
+    "c": 144,
+    "c_low": 0,
+    "c_range": [
+     48,
+     144
+    ],
+    "g": 180,
+    "source": "phase1-design.md, Calibrate A: the Den sensitivity anchor (three Minor Mana Potions short at the first Akara visit, against the 144 s of staff blows in the eight-player Den); provisional upper-case scale, a registered hypothesis for opening screening after T0 (e1-sol-1)",
+    "x": -180
+   },
+   "authority": "screening",
+   "positive_bills": 26,
+   "provisional": true,
+   "roster": {
+    "i": {
+     "candidate_seconds": {
+      "n": 0
+     },
+     "candidates": 0,
+     "supported": 0,
+     "why": "no leg and fallback obligation was recorded in these runs, so the reserve deficit a detour closed is unknown (T0 not run)"
+    },
+    "ii": {
+     "supported": 0,
+     "why": "needs cloned shortage starts"
+    },
+    "iii": {
+     "supported": 0,
+     "why": "needs cloned scroll and reset starts"
+    }
+   },
+   "visits": 40
+  }
+ },
+ "events": {
+  "detours": 9,
+  "excluded": {
+   "not_replacement": 60,
+   "other": 0,
+   "outside_visit": 0,
+   "refused": 0,
+   "unanswered": 0
+  },
+  "file": "economy_calibration_events.csv",
+  "purchases": 2232
+ },
+ "levels": [
+  0,
+  500,
+  1500,
+  3750,
+  7875,
+  14175,
+  22680,
+  32886,
+  44396,
+  57715,
+  72144,
+  90180
+ ],
+ "seconds_per_xp": {
+  "1": {
+   "max": 0.1536,
+   "median": 0.0891,
+   "min": 0.0664,
+   "n": 12,
+   "q1": 0.08785,
+   "q3": 0.09240000000000001,
+   "span": 500
+  },
+  "10": {
+   "max": 0.030521865687157798,
+   "median": 0.01897913923348811,
+   "min": 0.00941160163559498,
+   "n": 12,
+   "q1": 0.01720320188509252,
+   "q3": 0.021669900894032847,
+   "span": 14429
+  },
+  "11": {
+   "max": 0.028204701707695724,
+   "median": 0.022585384785983598,
+   "min": 0.016932801064537595,
+   "n": 12,
+   "q1": 0.018829008649367936,
+   "q3": 0.02503326679973386,
+   "span": 18036
+  },
+  "2": {
+   "max": 0.094,
+   "median": 0.0667,
+   "min": 0.03610000000000001,
+   "n": 12,
+   "q1": 0.053024999999999996,
+   "q3": 0.08185,
+   "span": 1000
+  },
+  "3": {
+   "max": 0.08964444444444444,
+   "median": 0.05393333333333333,
+   "min": 0.02431111111111112,
+   "n": 12,
+   "q1": 0.043666666666666666,
+   "q3": 0.06682222222222223,
+   "span": 2250
+  },
+  "4": {
+   "max": 0.05146666666666667,
+   "median": 0.0346909090909091,
+   "min": 0.02164848484848485,
+   "n": 12,
+   "q1": 0.028484848484848477,
+   "q3": 0.046,
+   "span": 4125
+  },
+  "5": {
+   "max": 0.03646031746031745,
+   "median": 0.021841269841269845,
+   "min": 0.011158730158730161,
+   "n": 12,
+   "q1": 0.01929761904761905,
+   "q3": 0.025206349206349208,
+   "span": 6300
+  },
+  "6": {
+   "max": 0.053227513227513235,
+   "median": 0.025308641975308646,
+   "min": 0.012863021751910638,
+   "n": 12,
+   "q1": 0.017483833039388587,
+   "q3": 0.032989417989417985,
+   "span": 8505
+  },
+  "7": {
+   "max": 0.026366843033509703,
+   "median": 0.01725455614344503,
+   "min": 0.005820105820105818,
+   "n": 12,
+   "q1": 0.01404320987654322,
+   "q3": 0.021335488928081525,
+   "span": 10206
+  },
+  "8": {
+   "max": 0.0446133796698523,
+   "median": 0.018032145960034753,
+   "min": 0.008557775847089487,
+   "n": 12,
+   "q1": 0.013523023457862725,
+   "q3": 0.02586012163336229,
+   "span": 11510
+  },
+  "9": {
+   "max": 0.04048351978376755,
+   "median": 0.019295742923642917,
+   "min": 0.010931751633005492,
+   "n": 12,
+   "q1": 0.016054133193182666,
+   "q3": 0.02251107440498537,
+   "span": 13319
+  }
+ },
+ "source": {
+  "J": {
+   "max": 2478.8,
+   "median": 2111.3,
+   "min": 1904.7,
+   "n": 12,
+   "q1": 1976.375,
+   "q3": 2241.575
+  },
+  "J_label": "the archive's median \"Level 12\" split; the Den reward proof is not joined, so it is not J: a gross scale check on T(0) with shared inputs, no independent calibration",
+  "arms": [
+   "old1",
+   "old2"
+  ],
+  "den_label": "\"Den credited\" split: the clear, reward pending included (a proxy)",
+  "replicas": [
+   "1123-114512-t-m0c-147114-old2 replays 1123-114504-t-m0c-147114-old1",
+   "1123-114526-t-m0c-163655-old1 replays 1123-114519-t-m0c-163655-old2",
+   "1123-114651-t-m0c-385377-old2 replays 1123-114616-t-m0c-385377-old1",
+   "1123-114615-t-m0c-894843-old2 replays 1123-114603-t-m0c-894843-old1",
+   "1123-114916-t-m0c-152879-old1 replays 1123-114903-t-m0c-152879-old2",
+   "1123-115059-t-m0c-962272-old2 replays 1123-115037-t-m0c-962272-old1",
+   "1123-115119-t-m0c-893792-old1 replays 1123-115107-t-m0c-893792-old2",
+   "1123-115035-t-m0c-594017-old2 replays 1123-115031-t-m0c-594017-old1",
+   "1123-115325-t-m0c-692704-old2 replays 1123-115320-t-m0c-692704-old1",
+   "1123-115432-t-m0c-346702-old2 replays 1123-115409-t-m0c-346702-old1",
+   "1123-115522-t-m0c-305421-old1 replays 1123-115515-t-m0c-305421-old2",
+   "1123-115529-t-m0c-968764-old2 replays 1123-115526-t-m0c-968764-old1"
+  ],
+  "runs": [
+   "1123-114504-t-m0c-147114-old1",
+   "1123-114616-t-m0c-385377-old1",
+   "1123-114519-t-m0c-163655-old2",
+   "1123-114603-t-m0c-894843-old1",
+   "1123-114903-t-m0c-152879-old2",
+   "1123-115037-t-m0c-962272-old1",
+   "1123-115107-t-m0c-893792-old2",
+   "1123-115031-t-m0c-594017-old1",
+   "1123-115320-t-m0c-692704-old1",
+   "1123-115409-t-m0c-346702-old1",
+   "1123-115515-t-m0c-305421-old2",
+   "1123-115526-t-m0c-968764-old1"
+  ],
+  "table": "train-m0c.csv"
+ },
+ "version": "economy-calibration-v1"
+}

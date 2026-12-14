@@ -6,6 +6,7 @@
 #include "headers/opengl_window.h"
 #include <windowsx.h>
 #include <algorithm>
+#include <type_traits>
 
 namespace CharonGL {
 GameOptions* gameOptions = nullptr;
@@ -146,6 +147,9 @@ void __fastcall EndCutScene(HWND window,int mode,int state) {
 BOOL __fastcall BeginScene(BOOL clear,std::uint8_t red,std::uint8_t green,std::uint8_t blue) {
     if (suspended || !Device::Ready() || inScene || !lockInitialized) return FALSE;
     EnterCriticalSection(&coreLock);
+    // Headless (Headless.cpp): the scene begins for the game, which runs its scene
+    // work as it would, but no frame is started, filled or presented.
+    if (Headless()) { inScene = true; gbGlideInScene = 1; readyToPresent = false; globalLight = {255,255,255,255}; return TRUE; }
     if (!Device::BeginFrame()) { LeaveCriticalSection(&coreLock); return FALSE; }
     inScene = true; gbGlideInScene = 1;
     readyToPresent = false;
@@ -168,6 +172,7 @@ void ApplyWindowMode() {
 }
 BOOL __fastcall FinishScene() {
     if (!inScene) return FALSE;
+    if (Headless()) { readyToPresent = true; inScene = false; gbGlideInScene = 0; LeaveCriticalSection(&coreLock); return TRUE; }
     ApplyWindowMode();
     const Filter filter = static_cast<Filter>(Settings["openGLFilter"] % static_cast<unsigned>(Filter::Count));
     const bool result = Device::Finish(filter,gammaValue);
@@ -178,6 +183,7 @@ BOOL __fastcall FinishScene() {
 BOOL __fastcall PresentScene() {
     if (!readyToPresent) return FALSE;
     readyToPresent = false;
+    if (Headless()) return TRUE;
     Device::SetVsync(Vsync());
     return Device::Present();
 }
@@ -329,10 +335,48 @@ static_assert(offsetof(RendererTable, ClearCaches) == 0xd4, "Last slot");
 const RendererTable renderer = {
     Initialize, InitPerspective, Release, CreateGameWindow, DestroyWindow, EndCutScene, BeginScene, FinishScene, PresentScene, ResizeWindow, GetBackBuffer, ActivateWindow, SetOption, BeginCutScene, PlayCutScene, CheckCutScene, DecodeSmacker, PlayerSmacker, CloseSmacker, GetRenderStatistics, GetScreenSize, UpdateScaleFactor, SetGamma, CheckGamma, SetPerspectiveScale, AdjustPerspectivePosition, PerspectiveScalePosition, SetDefaultPerspectiveFactor, SetPalette, SetPaletteTable, SetGlobalLight, DrawGroundTile, DrawPerspectiveImage, DrawImage, DrawShiftedImage, DrawVerticalCropImage, DrawShadow, DrawImageFast, DrawClippedImage, DrawWallTile, DrawTransWallTile, DrawShadowTile, DrawRect, DrawRectEx, DrawSolidRect, DrawSolidSquare, DrawSolidRectEx, DrawSolidRectAlpha, DrawLine, ClearScreen, DrawString, DrawLight, DebugFillBackBuffer, ClearCaches
 };
+// Headless (Headless.cpp): every draw callback takes its arguments and returns, the
+// BOOL ones TRUE ("drawn"), so that the game goes through each frame as it would
+// and nothing reaches the device. Everything else is the renderer above.
+template<auto F> struct Discard;
+template<class R, class... A, R(__fastcall* F)(A...)> struct Discard<F> {
+    static R __fastcall Call(A...) { if constexpr (!std::is_void_v<R>) return R(TRUE); }
+};
+RendererTable Discarding(RendererTable table) {
+    table.DrawGroundTile = Discard<DrawGroundTile>::Call;
+    table.DrawPerspectiveImage = Discard<DrawPerspectiveImage>::Call;
+    table.DrawImage = Discard<DrawImage>::Call;
+    table.DrawShiftedImage = Discard<DrawShiftedImage>::Call;
+    table.DrawVerticalCropImage = Discard<DrawVerticalCropImage>::Call;
+    table.DrawShadow = Discard<DrawShadow>::Call;
+    table.DrawImageFast = Discard<DrawImageFast>::Call;
+    table.DrawClippedImage = Discard<DrawClippedImage>::Call;
+    table.DrawWallTile = Discard<DrawWallTile>::Call;
+    table.DrawTransWallTile = Discard<DrawTransWallTile>::Call;
+    table.DrawShadowTile = Discard<DrawShadowTile>::Call;
+    table.DrawRect = Discard<DrawRect>::Call;
+    table.DrawRectEx = Discard<DrawRectEx>::Call;
+    table.DrawSolidRect = Discard<DrawSolidRect>::Call;
+    table.DrawSolidSquare = Discard<DrawSolidSquare>::Call;
+    table.DrawSolidRectEx = Discard<DrawSolidRectEx>::Call;
+    table.DrawSolidRectAlpha = Discard<DrawSolidRectAlpha>::Call;
+    table.DrawLine = Discard<DrawLine>::Call;
+    table.ClearScreen = Discard<ClearScreen>::Call;
+    table.DrawString = Discard<DrawString>::Call;
+    table.DrawLight = Discard<DrawLight>::Call;
+    return table;
+}
+const RendererTable headlessRenderer = Discarding(renderer);
 }
 
 namespace {
 BOOL WINAPI SetCanvasCursorPosition(int x,int y) {
+    // A scripted game never moves the user's cursor. The game moves it itself when a
+    // panel opens or closes (SetUIFlag 0x45616E..0x45627A and UI_CloseActivePanels
+    // 0x45645F, 0x4564AE, through SetMouseXY 0x468770) and pulls it back inside its
+    // window while that is active (0x4688BD, 0x4FA742). Its own record of where the
+    // mouse is (written by the callers after this returns) is kept as before.
+    if (ScriptDriven()) return TRUE;
     if (!Active()) return SetCursorPos(x,y);
     RECT client{};
     if (!GetClientRect(gameWindow,&client)) return FALSE;
@@ -348,13 +392,20 @@ int __fastcall SelectNativeRenderer(D2::Types::IniConfigStrc* config) {
     return 4;
 }
 BOOL WINAPI KeepOutputWindowSize(HWND,HWND,int,int,int,int,UINT) { return TRUE; }
+// D2GFX_CreateWindow shows its window with ShowWindow(window, SW_SHOWNORMAL) at
+// 0x4F585D, which makes it the foreground window. A scripted game is shown without
+// taking the focus from whatever the user is in; a headless one (Headless.cpp), which
+// draws nothing, minimized, so that it stays on the taskbar to be seen and closed.
+BOOL WINAPI ShowScriptedWindow(HWND window,int) {
+    return ShowWindow(window,Headless() ? SW_SHOWMINNOACTIVE : SW_SHOWNOACTIVATE);
+}
 class : public Feature {
 public:
     void init() override {
         Settings.try_emplace("openGLFullscreen",1);
         for (const char* key : {"openGL","alwaysD3D","alwaysD3DFilter","alwaysD3DStartFull"}) Settings.erase(key);
         // Install native callbacks in the mode-4 renderer selector.
-        MemoryPatch(0x72da90) << DATA(&renderer);
+        MemoryPatch(0x72da90) << DATA(Headless() ? &headlessRenderer : &renderer);
         // Select mode 4 without overwriting the startup failure handler.
         MemoryPatch(0x405cb3) << BYTESEQ{0x8d,0x0e} << CALL(SelectNativeRenderer)
             << BYTESEQ{0x89,0x45,0x08} << JUMP(0x405ced);
@@ -370,6 +421,14 @@ public:
         // Map cursor clamping in gameplay and menus through the same viewport.
         MemoryPatch(0x4688bd) << CALL(SetCanvasCursorPosition) << ASM::NOP;
         MemoryPatch(0x4fa742) << CALL(SetCanvasCursorPosition) << ASM::NOP;
+        if (ScriptDriven() || Headless()) {
+            // The window is created always on top (dwExStyle 0x40008 = WS_EX_TOPMOST |
+            // WS_EX_APPWINDOW, pushed at 0x4F582C). Keep only the taskbar button.
+            // Only an explicitly watched window can be activated by a click.
+            const DWORD style = WS_EX_APPWINDOW | (WatchScript() ? 0 : WS_EX_NOACTIVATE);
+            MemoryPatch(0x4f582d) << DATA(style);
+            MemoryPatch(0x4f585d) << CALL(ShowScriptedWindow) << ASM::NOP;
+        }
     }
     void oogLoop() override { if (Active()) Window::RepairCursorClip(); }
     void gameLoop() override { if (Active()) Window::RepairCursorClip(); }

@@ -113,6 +113,36 @@ function gear:read(item, skills)
   return added
 end
 
+-- Jewelry picked up for sale can go straight into an empty body slot.
+-- Preserve attributes needed by other gear and defensive or sustain
+-- modifiers outside the normal comparison. ItemStatCost IDs in
+-- headers/ghidra/enums.h (UNITSTAT_*).
+local PROTECT = {
+  0, 2, 11, 26, 28,                 -- strength, dexterity, stamina, pool recovery
+  32, 33, 34, 35, 37, 38, 40, 42, 44, 46, -- defense, damage reduction, resistance caps
+  74, 80, 85, 86, 110, 114, 118,   -- regeneration, finds, experience, healing, poison, mana, freeze
+  142, 143, 144, 145, 146, 147, 148, 149, 153, 154, -- absorption, freeze, stamina drain
+}
+
+function gear:spare_jewelry(item, base, mana_budget)
+  if self.build.melee_skill or not item.id or item.location ~= 'equipped'
+    or item.identified ~= true or item.quality ~= 4 then return false end
+  local slot = item.body_location
+  if not (item.code == 'amu' and slot == gear.SLOT.amulet or item.code == 'rin'
+    and (slot == gear.SLOT.ring_right or slot == gear.SLOT.ring_left)) then return false end
+  local effect = self:read(item, base)
+  -- Includes mana from Energy. A tie or an absent quote keeps the bonus.
+  if mana_budget and effect.mana > 0 and effect.mana < mana_budget then effect.mana = 0 end
+  for _, levels in pairs(effect.skill) do if levels ~= 0 then return false end end
+  for name, amount in pairs(effect) do
+    if name ~= 'melee' and name ~= 'skill' and amount ~= 0 then return false end
+  end
+  for _, stat in ipairs(PROTECT) do
+    if game.stat('item', item.id, stat) ~= 0 then return false end
+  end
+  return true
+end
+
 -- The character as she stands: the figures the comparison is made on.
 function gear:sheet(me)
   local function stat(id, layer) return game.stat('player', me.id, id, layer) or 0 end
@@ -213,6 +243,42 @@ function gear.compare(a, b, skip)
   return 0
 end
 
+-- A hireling's gear, item against item: each of a Rogue's slots (a bow, a
+-- body armour, a helm) holds one thing, so what goes on is weighed against
+-- what comes off and nothing else. The order is the one above with attack
+-- speed in the place of cast rate (the maintainer, 2026-11-15: "when gearing
+-- use the same priority for her except substitute faster attack speed in
+-- for the faster cast rate"), less the lines a hireling has no use for:
+--   damage    the weapon's own blow (the larger of its one- and two-handed
+--             averages, as for `melee` above),
+--   skills    levels to all skills (her arrows are skills),
+--   speed     increased attack speed,
+--   life      life,
+--   resist    the average of the four resistances and damage reduced,
+--   recovery  faster hit recovery,
+--   defense
+-- What her strength and dexterity do for her is not reckoned.
+gear.HIRELING_ORDER = { 'damage', 'skills', 'speed', 'life', 'resist', 'recovery', 'defense' }
+local ATTACK_RATE = 93 -- ItemStatCost.txt: item_fasterattackrate
+function gear.hireling_figures(item)
+  if not item then return { damage = 0, skills = 0, speed = 0, life = 0, resist = 0, recovery = 0, defense = 0 } end
+  local function stat(id, layer) return game.stat('item', item.id, id, layer) or 0 end
+  local one, two = (stat(STAT.min_damage) + stat(STAT.max_damage)) / 2, (stat(STAT.two_min) + stat(STAT.two_max)) / 2
+  local resist = stat(STAT.damage_resist)
+  for _, name in ipairs(RESISTS) do resist = resist + stat(STAT[name]) end
+  return { damage = math.max(one, two), skills = stat(STAT.all_skills), speed = stat(ATTACK_RATE),
+    life = stat(STAT.life) / 256, resist = resist / (#RESISTS + 1), recovery = stat(STAT.recovery),
+    defense = stat(STAT.defense) }
+end
+-- 1 when figures `a` are the better for her, -1 when `b` are, 0 when they are the same; and the deciding line.
+function gear.hireling_compare(a, b)
+  for _, name in ipairs(gear.HIRELING_ORDER) do
+    local x, y = a[name] or 0, b[name] or 0
+    if math.abs(x - y) > SAME * math.max(1, math.abs(x), math.abs(y)) then return x > y and 1 or -1, name end
+  end
+  return 0
+end
+
 -- What she wears, by body location.
 function gear.worn()
   local worn = {}
@@ -280,8 +346,16 @@ function gear:scales(me)
         local against = found and found.figures or best and best.figures or now
         if gear.compare(figures, against, skip) > 0 then
           local _, gain = gear.compare(figures, now, skip)
-          found = { item = item, slot = slot, removes = off, gain = gain, figures = figures,
-            was = gain and now[gain], becomes = gain and figures[gain] }
+          -- Only a gain in her attack may cost her the blow of the weapon in
+          -- her hand (the maintainer, 2026-11-15: "we can't let a defense
+          -- pick drop our damage, just to be safe"). A caster's weapon is
+          -- not weighed for its blow, so to these scales a plain staff was
+          -- worth nothing: a Buckler took its place in the Den for its
+          -- defence, and she had nothing to club with for the rest of the act.
+          if gain == 'damage' or (figures.melee or 0) >= (now.melee or 0) then
+            found = { item = item, slot = slot, removes = off, gain = gain, figures = figures,
+              was = gain and now[gain], becomes = gain and figures[gain] }
+          end
         end
       end
     end

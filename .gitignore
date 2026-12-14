@@ -4,3 +4,6 @@
 /features/LocalTest.cpp
 node_modules
 /work/
+__pycache__/
+*.pyc
+.pytest_cache/

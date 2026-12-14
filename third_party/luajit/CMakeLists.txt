@@ -11,7 +11,12 @@ file(MAKE_DIRECTORY "${LUAJIT_GEN}")
 set(CMAKE_C_FLAGS "")
 set(CMAKE_C_FLAGS_DEBUG "")
 set(CMAKE_C_FLAGS_RELEASE "")
-set(LUAJIT_CFLAGS /nologo /O2 /W3 /arch:SSE2 /Zi /D_CRT_SECURE_NO_DEPRECATE)
+# A fixed PRNG seed (LUAJIT_SECURITY_PRNG=0): string hashes, string IDs and the
+# allocator are then the same in every process, so iteration order of a table and
+# whatever a script decides by it replay exactly (training runs must replay on a
+# seed). The secure seed guards against hash flooding by hostile input; YARB's
+# scripts are its only input.
+set(LUAJIT_CFLAGS /nologo /O2 /W3 /arch:SSE2 /Zi /D_CRT_SECURE_NO_DEPRECATE /DLUAJIT_SECURITY_PRNG=0)
 
 set(LUAJIT_LIB_FILES
     lib_base.c lib_math.c lib_bit.c lib_string.c lib_table.c lib_io.c lib_os.c

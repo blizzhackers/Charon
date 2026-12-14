@@ -102,11 +102,10 @@ local function survey_scenario(points)
       return false
     end
     local result={found=false,unseen=3,total=100,elapsed_ms=0,steps=60,gain=30}
+    -- Native monster selection precedes exclusions for coverage patches.
     for _,u in ipairs(options.targets or {}) do
-      if not excluded(u) then
-        result.found,result.kind,result.id,result.x,result.y=true,'monster',u.id,u.x,u.y
-        return result
-      end
+      result.found,result.kind,result.id,result.x,result.y=true,'monster',u.id,u.x,u.y
+      return result
     end
     for _,p in ipairs(state.points) do
       if not map.explore_seen(p.x,p.y) and not excluded(p) and (p.gain or 30)>=options.minimum then
@@ -174,6 +173,31 @@ do
   assert(survey.target.x==100,'an observed patch releases after the player comes within twelve subtiles')
 end
 
+do -- Observing the next patch cannot interrupt an outstanding barrel interaction.
+  local state=survey_scenario({{x=60,y=0},{x=100,y=0}})
+  local survey=explore.new(2); survey:tick(me)
+  local barrel={id=99,mode=0,x=2,y=0}
+  game.units=function(kind) return kind=='object' and {barrel} or {} end
+  local interactions=0
+  act.interact=function() interactions=interactions+1 end
+  survey.mover:interact(barrel,'break route blocker')
+  local pending=survey.mover.object_action
+  local choices=#state.choices
+  me.x=49; advance(300); survey:tick(me)
+  assert(map.explore_seen(60,0) and survey.target.x==60 and survey.mover.object_action==pending
+    and #state.choices==choices and interactions==1,
+    'new coverage must preserve the pending request and keep observing it')
+  barrel.mode=1; advance(); survey:tick(me)
+  assert(pending.state=='done' and not survey.mover:owns_object(),'client mode change settles interaction')
+  advance(300); survey:tick(me)
+  assert(survey.target.x==100,'selection resumes after the receipt')
+  barrel.mode=0; survey.mover:interact(barrel,'break route blocker')
+  local interrupted=survey.mover.object_action
+  survey.mover:stop()
+  assert(interrupted.state=='failed' and not survey.mover:owns_object(),
+    'explicit safety preemption still releases route ownership')
+end
+
 do -- ground in the rooms the client holds is searched without walking up to it
   local state=survey_scenario({{x=60,y=0},{x=100,y=0}})
   local survey=explore.new(2); me.x=0; survey:tick(me)
@@ -205,9 +229,77 @@ do -- a monster that walks out of what the client holds is gone back for where i
   assert(not survey.target and survey.wayward[7],'lost while she was after it, it is left a moment (as any target that flickers is)')
   advance(16000); survey:tick(me)
   assert(survey.target and survey.target.kind=='wayward','and then looked for again')
+  local sought=survey.target
+  -- Ticked a few frames apart, as in play, where combat and loot take the others.
+  me.x=34; state.seen['44:0']=true; frame=frame+6; advance(300); survey:tick(me); frame=frame+6; advance(300); survey:tick(me)
+  assert(survey.target==sought and sought.kind=='wayward' and sought.id==7,
+    'searched ground near its last place does not drop it and choose it again: she keeps walking to where it was')
   me.x=38; advance(300); survey:tick(me)
   assert(not survey.target and not survey.wayward[7],'at its last place without finding it, it is given up')
   me.x=0
+end
+
+do -- Combat took most of a fifteen-second pursuit, then gear replaced the Den mover.
+  local state=survey_scenario()
+  local survey=explore.new(2)
+  local hints=survey:remember(nil,23,47)
+  state.monsters={monster(113,129)}
+  survey:observe(me)
+  state.monsters={}
+  state.seen['129:0']=true
+  advance(300); survey:tick(me)
+  assert(survey.target and survey.target.kind=='wayward')
+  local issued=survey.target
+  me.x=20; frame=frame+379; advance(15200); survey:tick(me)
+  assert(survey.wayward[113] and survey.target==issued,'a fight is not time spent searching')
+  local fresh=explore.new(2)
+  hints=fresh:remember(hints,23,47)
+  assert(not fresh.target and fresh.mover~=survey.mover and not fresh.loaded[113])
+  advance(); fresh:tick(me)
+  assert(fresh.target and fresh.target.id==113 and fresh.target.kind=='wayward'
+    and plans[#plans].from_x==20,'plan afresh from here for the last seen position')
+  for _,key in ipairs({{3,23,47},{2,24,47},{2,23,48},{2,nil,47},{2,23,nil}}) do
+    local other=explore.new(key[1])
+    other:remember(hints,key[2],key[3])
+    assert(not other.wayward[113],'hints belong to one game, player and level')
+  end
+  state.monsters={monster(113,129)}
+  state.monsters[1].alive=false
+  advance(); fresh:tick(me)
+  assert(not fresh.wayward[113] and not fresh.target,'a visible corpse supersedes the hint')
+  local gone=monster(114,129)
+  state.monsters={gone}
+  advance(); fresh:observe(me)
+  gone.x=1
+  state.monsters={}
+  local last=explore.new(2)
+  last:remember(hints,23,47)
+  advance(300); last:tick(me)
+  assert(last.target and last.target.x==129,'only coordinates survive, never a live snapshot')
+  advance(8000); last:tick(me)
+  local resumed=explore.new(2)
+  resumed:remember(hints,23,47)
+  advance(30000); resumed:tick(me)
+  assert(resumed.target and resumed.target.id==114,'off-duty time does not exhaust a hint')
+  advance(7001); resumed:tick(me)
+  assert(not resumed.wayward[114] and not resumed.target,'eligible pursuit time survives a handoff')
+end
+
+do
+  local state=survey_scenario()
+  local survey=explore.new(2)
+  survey:remember(nil,24,47)
+  survey.wayward[99]={x=64,y=0}
+  state.seen['64:0']=true
+  survey.avoid=function() return {{x=64,y=0,radius=8}} end
+  local query,beyond=survey:choice_inputs(me,true)
+  assert(not next(query.targets) and not next(beyond),'held ground cannot lead the async queue')
+  survey.avoid=nil
+  advance(300); survey:tick(me)
+  assert(survey.target and survey.target.id==99)
+  survey:failed(survey.target,'movement refused')
+  advance(300); survey:tick(me)
+  assert(not survey.target and not survey.wayward[99],'a refused hint cannot win every new search')
 end
 
 do
@@ -451,5 +543,211 @@ do -- ground kept off is searched around: no monster or patch on it is gone to
   zones={}
   assert(not explorer:kept_off({x=12,y=3}),'with nothing kept off every point is open')
   assert(not explore.new(2):kept_off({x=12,y=3}),'an explorer without the option searches as before')
+end
+do -- levelling, what is left behind her on searched ground is not gone back for while ground remains ahead
+  local state=survey_scenario({{x=60,y=0},{x=90,y=0}})
+  local behind=monster(7,-40)
+  state.monsters={behind}
+  state.seen['-40:0']=true
+  local survey=explore.new(2)
+  survey:tick(me)
+  assert(survey.target.kind=='monster' and survey.target.id==7,'a search that must kill everything goes back for it')
+  scenario(); state=survey_scenario({{x=60,y=0},{x=90,y=0}})
+  state.monsters={behind}
+  state.seen['-40:0']=true
+  survey=explore.new(2)
+  survey.forward=true
+  survey:tick(me)
+  assert(survey.target.kind=='patch' and survey.target.x==60,'levelling, she goes on to the ground ahead, got '..survey.target.kind)
+  behind.x=-20
+  survey=explore.new(2); survey.forward=true
+  survey:tick(me)
+  assert(survey.target.kind=='monster','what is within sight is hers as ever')
+  behind.x=-40
+  state.seen['60:0'],state.seen['90:0']=true,true
+  survey=explore.new(2); survey.forward=true
+  survey:tick(me)
+  assert(survey.target and survey.target.kind=='monster' and survey.target.id==7,'and with no ground left, what was left behind is next')
+end
+do -- Round-trip scheduling never turns a pending choice into an exhausted area.
+  survey_scenario({{x=60,y=0}})
+  local survey=explore.new(2)
+  local wall, begins, steps, reads, closes = 10, 0, 0, 0, 0
+  charon.wall=function() return wall end
+  map.explore_choose=function() error('the trial must use the continuation') end
+  map.begin_explore=function(options)
+    begins=begins+1
+    assert(options.minimum==24 and #options.targets==0)
+    if begins==1 then return nil,'busy' end
+    return {
+      step=function(_,work,ms)
+        steps=steps+1
+        assert(work==65536 and ms==8)
+        if steps==1 then return 'running' end
+        wall=18
+        return 'complete'
+      end,
+      result=function()
+        reads=reads+1
+        return {found=true,kind='patch',x=60,y=0,steps=60,gain=30,unseen=30,total=100}
+      end,
+      close=function() closes=closes+1 end,
+    }
+  end
+  local function tick(deadline)
+    t,frame=t+40,frame+1
+    assert(survey:tick(me,deadline)=='moving')
+  end
+  tick(10)
+  assert(begins==0)
+  tick(18); tick(18)
+  assert(begins==2 and steps==0 and #plans==0)
+  tick(18); tick(18)
+  assert(steps==2 and reads==0 and #plans==0 and survey.choice_query.complete)
+  tick(26)
+  assert(reads==1 and closes==1 and #plans==1 and survey.target.x==60 and not survey.choice_query)
+end
+do -- The distant-monster pass is separate and its target must still match the client.
+  local state=survey_scenario()
+  state.monsters={monster(77,40)}
+  local survey=explore.new(2)
+  local begins, closes = 0, 0
+  charon.wall=function() return 10 end
+  map.begin_explore=function(options)
+    begins=begins+1
+    local chosen=options.targets[1]
+    assert((begins==1 and not chosen) or (begins==2 and chosen.id==77) or begins==3)
+    return {
+      step=function() return begins==3 and 'stale' or 'complete' end,
+      result=function()
+        return {found=chosen~=nil,kind='monster',id=chosen and chosen.id,x=chosen and chosen.x,
+          y=0,steps=40,gain=0,unseen=0,total=100}
+      end,
+      close=function() closes=closes+1 end,
+    }
+  end
+  local function tick()
+    t,frame=t+40,frame+1
+    assert(survey:tick(me,18)=='moving')
+  end
+  tick(); tick(); tick()
+  state.monsters[1].x=41
+  tick()
+  assert(#plans==0 and begins==2 and closes==2 and not survey.target)
+  tick(); tick()
+  assert(closes==3 and not survey.choice_query and #requests==0)
+end
+do -- The pilot shares one deadline for exploration and the later point route.
+  local state=survey_scenario({{x=60,y=0},{x=100,y=0}})
+  local survey=explore.new(2)
+  local wall,begins,steps,reads,closes,route_begins,route_steps,route_closes=10,0,0,0,0,0,0,0
+  charon.wall=function() return wall end
+  map.explore_choose=function() error('the pilot must use the continuation') end
+  map.path=function() error('the pilot point route must use the continuation') end
+  map.begin_explore=function(options)
+    begins=begins+1
+    local target=options.targets[1]
+    return {
+      step=function(_,work,ms)
+        steps=steps+1
+        assert(work==65536 and ms==8)
+        if steps==2 then wall=18; return 'complete' end
+        return 'running'
+      end,
+      result=function()
+        reads=reads+1
+        assert(not target)
+        return {found=true,kind='patch',x=60,y=0,steps=60,gain=30,unseen=30,total=100}
+      end,
+      close=function() closes=closes+1 end,
+    }
+  end
+  map.begin_path=function(x,y)
+    route_begins=route_begins+1
+    assert(x==60 and y==0)
+    return {
+      step=function(_,work,ms)
+        route_steps=route_steps+1
+        assert(work>0 and ms==8)
+        return 'found'
+      end,
+      result=function() return {{x=10,y=0},{x=x,y=y}} end,
+      close=function() route_closes=route_closes+1 end,
+    }
+  end
+  local function tick()
+    advance()
+    assert(survey:tick(me,{deadline=18})=='moving')
+  end
+  local planning={deadline=18}
+  assert(survey:tick(me,planning)=='moving' and survey:tick(me,planning)=='moving')
+  assert(begins==1 and steps==1 and reads==0,'capture and one positive step share the first frame')
+  tick()
+  assert(steps==2 and reads==0 and route_begins==0 and survey.choice_query.complete,
+    'an exhausted frame leaves publication pending')
+  wall=10; tick()
+  assert(reads==1 and closes==1 and route_begins==0 and survey.target.x==60,
+    'publishing exploration queues the point route for a later tick')
+  wall=18; tick()
+  assert(route_begins==0,'an exhausted frame cannot begin the point route')
+  wall=10; tick(); tick()
+  assert(route_begins==1 and route_steps==1 and route_closes==1 and #requests==0)
+  state.monsters={monster(99,15)}
+  advance(250)
+  assert(survey:tick(me,{deadline=18})=='moving')
+  assert(begins==2 and steps==3 and survey.target.x==60 and requests[1].x==10,
+    'a pending replacement leaves the installed movement leg available')
+  me.area=3; tick()
+  assert(closes==2 and not survey.choice_query,'a border crossing releases the captured exploration job')
+end
+do -- A patch observed since capture cannot queue movement or end the search.
+  local state=survey_scenario({{x=60,y=0}})
+  local survey=explore.new(2)
+  local closes,route_begins=0,0
+  charon.wall=function() return 10 end
+  map.begin_path=function() route_begins=route_begins+1 end
+  map.begin_explore=function()
+    return {
+      step=function() return 'complete' end,
+      result=function()
+        return {found=true,kind='patch',x=60,y=0,steps=60,gain=30,unseen=30,total=100}
+      end,
+      close=function() closes=closes+1 end,
+    }
+  end
+  state.seen['60:0']=true
+  assert(survey:tick(me,{deadline=18})=='moving')
+  assert(closes==1 and route_begins==0 and not survey.target and not survey.queried_at)
+end
+do -- A fallback door uses the same route allowance and its job can yield the slot.
+  scenario()
+  local wall,begins,closes=10,0,0
+  local door={id=7,door=true,mode=0,x=12,y=0}
+  charon.wall=function() return wall end
+  game.units=function() return {door} end
+  game.unit=function() return door end
+  map.path=function() error('the pilot door approach must use the continuation') end
+  map.begin_path=function()
+    begins=begins+1
+    return {step=function() return 'failed' end,close=function() closes=closes+1 end}
+  end
+  local mover=move.new({async_routes=true})
+  mover.async_doors,mover.route_deadline=true,18
+  mover:to(30,0)
+  mover:tick(); advance(); mover:tick()
+  assert(mover.door and begins==1 and closes==1)
+  wall=18; advance(); mover:tick()
+  assert(mover.door_mover and begins==1,'the nested approach cannot start after the shared deadline')
+  wall=10; advance(); mover:tick()
+  assert(begins==2 and mover.door_mover.route_plan.job)
+  mover:release_route_job()
+  assert(closes==2 and not mover.door_mover.route_plan.job,'combat can claim the shared route slot')
+  local nested, polls = mover.door_mover, 0
+  local receipt={tick=function() polls=polls+1; return 'pending' end}
+  nested.route_plan,nested.object_action=nil,receipt
+  mover:release_route_job()
+  advance(); mover:tick()
+  assert(polls==1 and nested.object_action==receipt and mover:owns_object(),
+    'retiring search jobs preserves a blocker receipt and its polling owner')
 end
 print('exploration interruption regressions passed')
