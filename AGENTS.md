@@ -1234,12 +1234,36 @@ hand; moving is 1,042 s of a run against 660 s attacking. Level 12 begins at 90,
 (the older tools cut at 90,107). The harness's "Den credited" split marks the clear, not the
 reward: one skill point more than her levels give is the proof of the reward.
 
+### Act 1 speedrun target and Charged Bolt build (2026-12-14)
+
+The maintainer set the current Act 1 target and Sorceress skill plan:
+
+- **Target:** 99% verified Normal Act I clears under **30 minutes** of game
+  time (fresh start, Den of Evil reward proved, Andariel killed and quest
+  credited, stock drops with `rebalanceDrops: 0` and `regenMap: 0`).
+- **Committed Charged Bolt build** (`scripts/lib/builds.lua`, `CHARGED_BOLT`,
+  default `builds.sorceress.skills` and `sprint.skills`; supersedes Maxroll's
+  D2R leveling order for the Sorceress): dump into Charged Bolt through level 5
+  plus the Den of Evil reward (rank 5), Frost Nova at level 6, Charged Bolt at
+  level 7 (rank 6), Static Field at level 8, then continue Charged Bolt through
+  rank 20 (spare points to Static Field) until the respec around levels 18 to
+  20.
+- **Level 8 Andariel gate:** `sprint.progress_level = 8`, committing to killing
+  Andariel at level 8 once Static Field is learned so the run stays on track
+  for Act 2.
+- **Post-respec Nova plan** (around levels 18 to 20, `NOVA_RESPEC` /
+  `novarespec` variant): 1 point each in Warmth, Frost Nova, Static Field,
+  Telekinesis, and Teleport; dump into Nova up to Diablo II's per-level cap
+  (`level - 12 + 1`, max 20); put spare points into Static Field.
+
 ### Gameplay knowledge baked in
 
 These came from watching the bot play, and most came from the maintainer's
 feedback. Keep them unless you have a reason backed by testing.
 
-- **Builds are Maxroll's, and no one else's** (the maintainer, 2026-11-15:
+- **Builds are Maxroll's, and no one else's** *(superseded for the Sorceress on
+  2026-12-14 — see above; the historical Maxroll order stays available as the
+  `maxroll` variant)* (the maintainer, 2026-11-15:
   "make sure all of our different build variants align to maxroll going
   forward, including our existing speedrun build"; "if maxroll doesn't
   expose an early game variant for a build, consider it to be an invalid

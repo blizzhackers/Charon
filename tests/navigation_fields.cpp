@@ -543,7 +543,7 @@ std::vector<double> ReferenceContacts(const Grid& grid, const std::vector<Contac
                 if (!std::isfinite(centers[q])) continue;
                 const MeleeGeometry::Body monster = {grid.originX+int(q%grid.width),grid.originY+int(q/grid.width),source.sizeX};
                 if (MeleeGeometry::BasicGeometryInRange(monster,player,source.resolvedRange,3))
-                    expected[p] = (std::min)(expected[p],centers[q]);
+                    expected[p] = (std::min)(expected[p],source.delay+centers[q]);
             }
         }
     }
@@ -978,6 +978,194 @@ void CheckRetreatWork(bool benchmark) {
     }
 }
 
+void CheckContactRetreatLeg() {
+    using Status = ContactRetreatStatus;
+    auto grid = OpenGrid(25,25,-12,-12);
+    std::vector<uint8_t> bodies(grid.blocked.size());
+    const Point anchor{0,0}, away[] = {{1,0},{2,0},{3,0},{4,0}}, toward[] = {{-1,0}};
+    std::vector<ContactArrivalSource> sources{{-7,0,6,2,0}};
+    constexpr double Speed = 14.1;
+    double horizon = 2;
+    ContactRetreatLegResult result{};
+    auto& latest = result.latestDeparture;
+    const auto query = [&](const Point* leg, size_t count, size_t work = 65536, WorkDeadline::Token deadline = {}) {
+        return EvaluateContactRetreatLeg(grid,bodies,sources,2,anchor,Speed,leg,count,horizon,work,deadline,result);
+    };
+    assert(query(away,4) == Status::Complete);
+    const auto deadlines = ReferenceContacts(grid,sources,2);
+    const auto full = LatestRetreatDepartures(grid,Speed,deadlines,{away[3]},horizon,bodies);
+    assert(Near(latest,full.latestDeparture[grid.Index(0,0)]) && latest > 0);
+    ContactArrivalSearch captured(grid,sources,2);
+    const size_t contactWork = size_t(FinishContacts(captured,128).total);
+    assert(query(away,4,contactWork+4) == Status::Complete);
+    assert(query(away,4,contactWork+3) == Status::Budget);
+    sources[0].x = -4; // The retreat still gains time, but departure is already late.
+    assert(query(away,4) == Status::Complete && latest < 0);
+    assert(result.pointCount == 5);
+    // Along this row the contact kernel reaches five subtiles. The anchor
+    // and first cell are in reach, then every extra subtile costs 1/6 s.
+    for (size_t i = 0; i < result.pointCount; ++i) {
+        const auto& point = result.contactProfile[i];
+        assert(point.cell == (i ? away[i-1] : anchor));
+        assert(Near(point.arrivalSeconds,i/Speed));
+        assert(Near(point.contactSeconds,i > 1 ? (i-1)/6.0 : 0));
+    }
+    sources[0].delay = 8.0/25;
+    sources.push_back({-9,0,6,2,0});
+    ContactArrivalSearch mixed(grid,sources,2);
+    assert(FinishContacts(mixed,128).groupInitializations == 1); // distinct start times share the same pace flood
+    const auto held = ReferenceContacts(grid,sources,2);
+    SameContacts(mixed.Result(),held);
+    assert(Near(held[grid.Index(0,0)],8.0/25) && held[grid.Index(-9,0)] == 0);
+    assert(query(away,4) == Status::Complete && latest > 0);
+    const auto heldRetreat = LatestRetreatDepartures(grid,Speed,held,{away[3]},horizon,bodies);
+    assert(Near(latest,heldRetreat.latestDeparture[grid.Index(0,0)]));
+    sources.pop_back();
+    sources[0].delay = 0;
+    sources[0].x = -7;
+    // This longer approach reaches the same refuge. The full field selects
+    // another first edge; the fixed-leg deadline must pay for this one.
+    const Point bend[] = {{1,1},{2,0},{3,0},{4,0}};
+    assert(full.next[grid.Index(0,0)] != int32_t(grid.Index(1,1)));
+    assert(query(bend,4) == Status::Complete);
+    double elapsed = 0, expected = horizon;
+    Point last = anchor;
+    for (const Point p : bend) {
+        elapsed += std::hypot(double(p.x-last.x),double(p.y-last.y))/Speed;
+        expected = (std::min)({expected,deadlines[grid.Index(last.x,last.y)]-elapsed,
+                              deadlines[grid.Index(p.x,p.y)]-elapsed});
+        last = p;
+    }
+    assert(Near(latest,(std::min)(expected,horizon-elapsed)));
+    assert(latest < full.latestDeparture[grid.Index(0,0)]);
+    horizon = 0.75;
+    assert(query(bend,4) == Status::Complete && result.pointCount == 5);
+    const double diagonal = std::sqrt(2.0);
+    const double arrival[] = {0,diagonal/Speed,2*diagonal/Speed,(2*diagonal+1)/Speed,(2*diagonal+2)/Speed};
+    const double contact[] = {2/6.0,3/6.0,4/6.0,horizon,horizon};
+    for (size_t i = 0; i < result.pointCount; ++i) {
+        const auto& point = result.contactProfile[i];
+        assert(point.cell == (i ? bend[i-1] : anchor));
+        assert(Near(point.arrivalSeconds,arrival[i]) && Near(point.contactSeconds,contact[i]));
+    }
+    horizon = 2;
+    const auto unchanged = [&] {
+        return latest == 123 && result.pointCount == 1 && result.contactProfile[0].contactSeconds == 456;
+    };
+    latest = 123;
+    result.pointCount = 1;
+    result.contactProfile[0].contactSeconds = 456;
+    bodies[grid.Index(0,1)] = 1; // diagonal side cell occupied
+    assert(query(bend,4) == Status::DifferentLeg && unchanged());
+    bodies[grid.Index(0,1)] = 0;
+    assert(query(toward,1) == Status::NoRefuge && unchanged());
+    assert(query(&anchor,1) == Status::DifferentLeg);
+    bodies[grid.Index(1,0)] = 1; // Another path reaches the refuge without the offered leg.
+    assert(query(away,4) == Status::DifferentLeg);
+    bodies[grid.Index(1,0)] = 0; // budget checks below exercise a legal leg
+    assert(query(away,4,128) == Status::Budget && unchanged());
+    int checks = 3;
+    const WorkDeadline::Token interrupted{&checks,[](const void* p) noexcept {
+        return --*static_cast<int*>(const_cast<void*>(p)) <= 0;
+    }};
+    assert(query(away,4,65536,interrupted) == Status::Budget && unchanged());
+    for (int y = -12; y <= 12; ++y) grid.blocked[grid.Index(-1,y)] = 1;
+    assert(std::isinf(ReferenceContacts(grid,sources,2)[grid.Index(4,0)]));
+    assert(query(away,4) == Status::Complete && result.contactProfile[4].contactSeconds == horizon);
+    for (double invalid : {-1.0, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
+        sources[0].delay = invalid;
+        Throws<std::invalid_argument>([&] { query(away,4); });
+    }
+}
+
+void CheckContactLegs() {
+    using Status = ContactLegStatus;
+    auto grid = OpenGrid(25,25,-12,-12);
+    std::vector<uint8_t> bodies(grid.blocked.size());
+    std::vector<ContactArrivalSource> sources{{5,-3,0.25,2,0}};
+    const Point anchor{0,0};
+    ContactLegQuery input{};
+    input.endpoints[0] = {1,1};
+    input.count = 1;
+    input.startX = 0.9;
+    input.startY = 0.1;
+    input.lockSeconds = 2;
+    input.horizonSeconds = 3;
+    double speed = 1;
+    ContactLegBatch result{};
+    const auto query = [&](size_t work = 65536, WorkDeadline::Token deadline = {}) {
+        return EvaluateContactLegs(grid,bodies,sources,2,anchor,speed,input,work,deadline,result);
+    };
+    const double ray = std::sqrt(0.6*0.6+1.4*1.4);
+    assert(query() == Status::Complete && result.legs[0].legal);
+    assert(result.heldContactSeconds == 0 && result.legs[0].contactSeconds == 3);
+    // The endpoints are out of range during this lock. The ray enters (1,0)
+    // at 1/6 and leaves it at 9/14 of the total trip, in immediate reach.
+    assert(Near(result.legs[0].arrivalSeconds,ray));
+    assert(Near(result.legs[0].exposedSeconds,ray*(9/14.0-1/6.0)));
+    ContactArrivalSearch contact(grid,sources,2);
+    const size_t floodWork = size_t(FinishContacts(contact,128).total);
+    assert(result.workUsed == floodWork+3); // anchor, side cell, endpoint
+    input.lockSeconds = ray/3;
+    assert(query(floodWork+3) == Status::Complete);
+    assert(Near(result.legs[0].exposedSeconds,ray/6));
+    const auto previous = result;
+    assert(query(floodWork+2) == Status::Budget && result.workUsed == previous.workUsed &&
+        result.legs[0].exposedSeconds == previous.legs[0].exposedSeconds);
+    assert(query(0) == Status::Budget);
+    size_t untilExpired = (floodWork+127)/128+4;
+    const WorkDeadline::Token expired{&untilExpired,[](const void* arg) noexcept {
+        return --*static_cast<size_t*>(const_cast<void*>(arg)) == 0;
+    }};
+    assert(query(65536,expired) == Status::Budget && result.workUsed == previous.workUsed);
+
+    grid.blocked[grid.Index(1,0)] = 1;
+    assert(query() == Status::Complete && !result.legs[0].legal);
+    grid.blocked[grid.Index(1,0)] = 0;
+    bodies[grid.Index(0,1)] = 1;
+    assert(query() == Status::Complete && result.legs[0].legal); // This fractional ray never touches (0,1).
+    input.startX = input.startY = 0.5;
+    assert(query() == Status::Complete && !result.legs[0].legal); // Direct corner, open endpoint.
+    bodies[grid.Index(0,1)] = 0;
+    input.lockSeconds = 2;
+    assert(query() == Status::Complete && result.legs[0].legal);
+    assert(Near(result.legs[0].arrivalSeconds,std::sqrt(2.0)) && result.legs[0].exposedSeconds == 0);
+
+    // Walking toward contact is still an evaluable ray. (1,0) is in range
+    // from the start, and the player enters its floor cell at 0.25 s.
+    sources = {{6,0,1,2,0}};
+    speed = 2;
+    input.endpoints[0] = {1,0};
+    input.lockSeconds = 0.2;
+    input.horizonSeconds = 0.75;
+    assert(query() == Status::Complete && result.legs[0].legal && result.legs[0].exposedSeconds == 0);
+    input.lockSeconds = 0.4;
+    assert(query() == Status::Complete && Near(result.legs[0].exposedSeconds,0.15));
+    input.lockSeconds = 0.75;
+    assert(query() == Status::Complete && result.heldContactSeconds == 0);
+    assert(Near(result.legs[0].arrivalSeconds,0.5) && Near(result.legs[0].exposedSeconds,0.5));
+    assert(result.legs[0].contactSeconds == 0);
+    input.lockSeconds = input.horizonSeconds = 1.25;
+    assert(query() == Status::Complete && Near(result.heldContactSeconds,0.25));
+    input.endpoints[0] = {2,0};
+    input.lockSeconds = 0.4;
+    input.horizonSeconds = 0.45;
+    assert(query() == Status::Complete && result.legs[0].legal && result.legs[0].arrivalSeconds > input.horizonSeconds);
+    assert(Near(result.legs[0].exposedSeconds,0.15));
+
+    input.startX = input.startY = input.lockSeconds = -0.0;
+    input.endpoints[0] = {-1,-1};
+    assert(query() == Status::Complete && result.legs[0].legal);
+    assert(result.heldContactSeconds == 0 && !std::signbit(result.heldContactSeconds));
+    assert(result.legs[0].exposedSeconds == 0 && !std::signbit(result.legs[0].exposedSeconds));
+    bodies[grid.Index(-1,0)] = 1; // Tie at the start corner, with no side dwell time.
+    assert(query() == Status::Complete && !result.legs[0].legal);
+    sources.clear();
+    assert(query() == Status::NoSources);
+    input.startX = -0.1;
+    Throws<std::invalid_argument>([&] { query(); });
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -993,6 +1181,8 @@ int main(int argc, char** argv) {
     CheckContactValidation();
     CheckContactGrouping();
     CheckContactSpans();
+    CheckContactRetreatLeg();
+    CheckContactLegs();
     CheckResumableSearch();
     const bool retreatBench = argc > 1 && std::string_view(argv[1]) == "--retreat-bench";
     CheckRetreatWork(retreatBench);

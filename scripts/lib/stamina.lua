@@ -27,7 +27,7 @@ function stamina.upkeep(me)
   if status=='done' and receipt.consumed then retry_at=receipt.at+REFILL_MS end
   if not me.alive or me.in_town or status=='pending' or t<retry_at
     or fraction(me)>=DRINK_BELOW or not act.ready() then return false end
-  for _,item in ipairs(game.items()) do
+  for _,item in ipairs((game.inventory_slots or game.items)()) do
     if item.location=='container' and item.page==0 and item.code=='vps' and supplies.available(item,me) then
       local sent=supplies.use(me,item,'stamina')
       if sent then retry_at=t+RETRY_MS end

@@ -334,8 +334,9 @@ local function install_stubs(W)
   package.loaded['lib.travel'] = { new = function() return trip end, route = route, leg_time_snapshot = function() return nil end }
   -- A town visit buys two things a frame apart and is done.
   package.loaded['lib.services'] = {
-    new = function()
+    new = function(wanted)
       return {
+        wanted = wanted,
         needs = function() return not W.restocked end,
         tick = function()
           W.bought = (W.bought or 0) + 1

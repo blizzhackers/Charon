@@ -57,13 +57,110 @@ void ReadGroundHazards(lua_State* L, int index, const Add& add, bool strict = fa
 }
 
 constexpr int MaxSafeSpotRadius = 64, MaxSafeSpotSide = 2*MaxSafeSpotRadius+1;
+constexpr size_t MaxMissileLanes = 64;
 static_assert(MaxSafeSpotSide*MaxSafeSpotSide <= UINT16_MAX+1);
+
+inline size_t ReadMissileLanes(lua_State* L, int index, Pathing::Missile (&lanes)[MaxMissileLanes],
+    bool strict = false, double* releases = nullptr, bool* aimAtRelease = nullptr) {
+    if (lua_type(L,index) != LUA_TTABLE) throw Script::Error("missiles must be a table");
+    const size_t count = SafeSpotArrayCount(L,index,MaxMissileLanes,strict);
+    if (count > MaxMissileLanes) throw Script::Error("at most 64 missile lanes are supported");
+    for (size_t i = 0; i < count; ++i) {
+        lua_rawgeti(L,index,int(i+1));
+        if (lua_type(L,-1) != LUA_TTABLE) throw Script::Error("missile lane must be a table");
+        Pathing::Missile missile = { RawNumber(L,-1,"x",NAN,strict), RawNumber(L,-1,"y",NAN,strict),
+            RawNumber(L,-1,"to_x",NAN,strict), RawNumber(L,-1,"to_y",NAN,strict) };
+        missile.hit = RawNumber(L,-1,"share",missile.hit,strict);
+        if (!std::isfinite(missile.hit) || missile.hit < 0 || missile.hit > 1)
+            throw Script::Error("missile share must be 0..1");
+        if (!SafeSpotWorldNumber(missile.x) || !SafeSpotWorldNumber(missile.y) ||
+            !SafeSpotWorldNumber(missile.toX) || !SafeSpotWorldNumber(missile.toY))
+            throw Script::Error("missile coordinates must be finite world coordinates");
+        if (releases) {
+            releases[i] = RawNumber(L,-1,"release_fraction",0,true);
+            if (!(releases[i] >= 0 && releases[i] < 1))
+                throw Script::Error("missile release_fraction must be in [0,1)");
+        }
+        if (aimAtRelease) {
+            Script::RawField(L,-1,"aim_at_release");
+            if (!lua_isnil(L,-1) && !lua_isboolean(L,-1))
+                throw Script::Error("missile aim_at_release must be a boolean");
+            aimAtRelease[i] = lua_toboolean(L,-1) != 0;
+            lua_pop(L,1);
+        }
+        lanes[i] = missile;
+        lua_pop(L,1);
+    }
+    return count;
+}
+
+inline int MissileLeg(lua_State* L, Pathing::MissileWeight weight) {
+    const double x = Script::ArgNumber(L,2), y = Script::ArgNumber(L,3);
+    if (!SafeSpotWorldNumber(x) || !SafeSpotWorldNumber(y))
+        throw Script::Error("missile exposure point must have finite world coordinates");
+    Pathing::Missile lanes[MaxMissileLanes];
+    const size_t count = ReadMissileLanes(L,1,lanes);
+    double tx = x, ty = y, travel = 0;
+    if (lua_gettop(L) > 3) {
+        tx = Script::ArgNumber(L,4);
+        ty = Script::ArgNumber(L,5);
+        travel = Script::ArgNumber(L,6);
+        if (!SafeSpotWorldNumber(tx) || !SafeSpotWorldNumber(ty) || !std::isfinite(travel)
+            || travel < 0 || travel > 65535)
+            throw Script::Error("missile exposure leg requires world coordinates and travel in 0..65535");
+    }
+    const double danger = Pathing::MissileDangerOnLeg(lanes,count,x,y,tx,ty,travel,weight);
+    lua_pushnumber(L,danger);
+    return 1;
+}
+
+inline int MapMissileExposure(lua_State* L) {
+    return MissileLeg(L,Pathing::MissileWeight::Raw);
+}
+
+inline int MapMissileLoss(lua_State* L) {
+    return MissileLeg(L,Pathing::MissileWeight::LifeShare);
+}
+
+// Compare bounded alternatives against one set of flights, without
+// re-reading the missile list at every candidate endpoint.
+inline int MapMissileLosses(lua_State* L) {
+    const double x = Script::ArgNumber(L,2), y = Script::ArgNumber(L,3), travel = Script::ArgNumber(L,4);
+    if (!SafeSpotWorldNumber(x) || !SafeSpotWorldNumber(y) || !(travel >= 0 && travel <= 65535))
+        throw Script::Error("missile losses require world coordinates and travel in 0..65535");
+    Pathing::Missile lanes[MaxMissileLanes];
+    double releases[MaxMissileLanes];
+    bool aimAtRelease[MaxMissileLanes];
+    const size_t count = ReadMissileLanes(L,1,lanes,true,releases,aimAtRelease);
+    if (lua_type(L,5) != LUA_TTABLE) throw Script::Error("missile endpoints must be an array");
+    constexpr size_t limit = 64;
+    const size_t n = SafeSpotArrayCount(L,5,limit,true);
+    if (n > limit) throw Script::Error("at most 64 missile endpoints are supported");
+    double losses[limit];
+    for (size_t i = 0; i < n; ++i) {
+        lua_rawgeti(L,5,int(i+1));
+        if (lua_type(L,-1) != LUA_TTABLE) throw Script::Error("missile endpoint must be a table");
+        const double tx = RawNumber(L,-1,"x",NAN,true), ty = RawNumber(L,-1,"y",NAN,true);
+        lua_pop(L,1);
+        if (!SafeSpotWorldNumber(tx) || !SafeSpotWorldNumber(ty))
+            throw Script::Error("missile endpoint must have finite world coordinates");
+        losses[i] = Pathing::MissileDangerOnLeg(lanes,count,x,y,tx,ty,travel,
+            Pathing::MissileWeight::LifeShare,releases,aimAtRelease);
+    }
+    lua_createtable(L,int(n),0);
+    for (size_t i = 0; i < n; ++i) {
+        lua_pushnumber(L,losses[i]);
+        lua_rawseti(L,-2,int(i+1));
+    }
+    return 1;
+}
 
 // Argument parsing and result allocation can run Lua finalizers. Only scalar
 // values and bounded arrays live across those operations.
 struct SafeSpotInput : Pathing::SafeSpotSettings {
+    bool coordinateFootprint = false;
     Pathing::Threat threats[256];
-    Pathing::Missile missiles[64];
+    Pathing::Missile missiles[MaxMissileLanes];
     Pathing::GroundHazard hazards[128];
     Pathing::Target targets[64];
     size_t threatCount = 0, missileCount = 0, hazardCount = 0, targetCount = 0;
@@ -84,6 +181,7 @@ static_assert(std::is_trivially_copyable_v<SafeSpotInput> && std::is_trivially_c
 inline Pathing::SafeSpotOptions MakeSafeSpotOptions(const SafeSpotInput& input) {
     Pathing::SafeSpotOptions options;
     static_cast<Pathing::SafeSpotSettings&>(options) = input;
+    options.coordinateFootprint = input.coordinateFootprint;
     options.missiles.assign(input.missiles,input.missiles+input.missileCount);
     options.hazards.assign(input.hazards,input.hazards+input.hazardCount);
     options.targets.assign(input.targets,input.targets+input.targetCount);
@@ -124,6 +222,11 @@ inline SafeSpotInput ReadSafeSpotInput(lua_State* L, bool deferred = false) {
     if (deferred && !lua_isnil(L,-1) && lua_type(L,-1) != LUA_TBOOLEAN) throw Script::Error("risk must be a boolean");
     options.risk = lua_toboolean(L, -1) != 0;
     lua_pop(L, 1);
+    Script::RawField(L,1,"coordinate_footprint");
+    if (!lua_isnil(L,-1) && lua_type(L,-1) != LUA_TBOOLEAN)
+        throw Script::Error("coordinate_footprint must be a boolean");
+    options.coordinateFootprint = lua_toboolean(L,-1) != 0;
+    lua_pop(L,1);
     options.pace = number(1, "pace", options.pace);
     options.horizon = number(1, "horizon", options.horizon);
     options.lifeWeight = number(1, "life_weight", options.lifeWeight);
@@ -136,7 +239,8 @@ inline SafeSpotInput ReadSafeSpotInput(lua_State* L, bool deferred = false) {
     if (!std::isfinite(options.rangeWeight) || options.rangeWeight < 0 || options.rangeWeight > 4)
         throw Script::Error("range_weight must be finite and 0..4");
     Script::RawField(L, 1, "heading");
-    if (!lua_isnil(L, -1)) {
+    const bool hasHeading = !lua_isnil(L,-1);
+    if (hasHeading) {
         if (lua_type(L, -1) != LUA_TTABLE) throw Script::Error("heading must be a table with finite numeric x and y");
         auto component = [&](const char* key) {
             Script::RawField(L, -1, key);
@@ -150,6 +254,17 @@ inline SafeSpotInput ReadSafeSpotInput(lua_State* L, bool deferred = false) {
         options.headingY = component("y");
     }
     lua_pop(L, 1);
+    Script::RawField(L,1,"progress_goal");
+    if (!lua_isnil(L,-1)) {
+        if (hasHeading) throw Script::Error("heading and progress_goal are mutually exclusive");
+        if (lua_type(L,-1) != LUA_TTABLE) throw Script::Error("progress_goal must be a table with finite world coordinates");
+        options.progressGoalX = RawNumber(L,-1,"x",NAN,true);
+        options.progressGoalY = RawNumber(L,-1,"y",NAN,true);
+        if (!SafeSpotWorldNumber(options.progressGoalX) || !SafeSpotWorldNumber(options.progressGoalY))
+            throw Script::Error("progress_goal must contain finite world coordinates");
+        options.hasProgressGoal = true;
+    }
+    lua_pop(L,1);
     options.headingWeight = number(1, "heading_weight", options.headingWeight);
     if (!std::isfinite(options.headingWeight) || options.headingWeight < 0 || options.headingWeight > 1)
         throw Script::Error("heading_weight must be finite and 0..1");
@@ -183,27 +298,7 @@ inline SafeSpotInput ReadSafeSpotInput(lua_State* L, bool deferred = false) {
         }
     }
     lua_pop(L, 1);
-    if (table("missiles")) {
-        const size_t count = SafeSpotArrayCount(L,-1,64,deferred);
-        if (count > 64) throw Script::Error("at most 64 missile lanes are supported");
-        for (size_t i = 1; i <= count; ++i) {
-            lua_rawgeti(L,-1,int(i));
-            if (lua_type(L, -1) != LUA_TTABLE) throw Script::Error("missile lane must be a table");
-            Pathing::Missile missile = { number(-1, "x", NAN), number(-1, "y", NAN),
-                number(-1, "to_x", NAN), number(-1, "to_y", NAN) };
-            // (A lane's `hit` is life as the script keeps it; the share of her
-            // life it stands for in the risk map is `share`.)
-            missile.hit = number(-1, "share", missile.hit);
-            if (!std::isfinite(missile.hit) || missile.hit < 0 || missile.hit > 1)
-                throw Script::Error("missile share must be 0..1");
-            if (!std::isfinite(missile.x) || !std::isfinite(missile.y) || !std::isfinite(missile.toX) || !std::isfinite(missile.toY)
-                || std::abs(missile.x) > 65535 || std::abs(missile.y) > 65535
-                || std::abs(missile.toX) > 65535 || std::abs(missile.toY) > 65535)
-                throw Script::Error("missile coordinates must be finite world coordinates");
-            options.missiles[options.missileCount++] = missile;
-            lua_pop(L, 1);
-        }
-    }
+    if (table("missiles")) options.missileCount = ReadMissileLanes(L,-1,options.missiles,deferred);
     lua_pop(L, 1);
     Script::RawField(L, 1, "hazards");
     if (!lua_isnil(L, -1)) ReadGroundHazards(L,-1,[&](const auto& hazard) {
@@ -246,6 +341,8 @@ inline SafeSpotInput ReadSafeSpotInput(lua_State* L, bool deferred = false) {
         }
     }
     lua_pop(L, 1);
+    if (options.hasProgressGoal && options.risk && options.volley.damage > 0 && options.targetCount)
+        throw Script::Error("progress_goal is unavailable with active volley scoring");
     options.life = number(1, "life", options.life);
     options.casts = number(1, "casts", options.casts);
     options.safety = number(1, "safety", options.safety);

@@ -8,6 +8,7 @@
 -- of act1 is a field of that table, shared by every pilot module.
 return function(P)
 setfenv(1, P)
+local andariel = require 'lib.andariel'
 action = require 'lib.action'
 fsm = require 'lib.fsm'
 builds = require 'lib.builds'
@@ -30,11 +31,19 @@ value = require 'lib.value'
 -- here, at construction; with none named this is builds.for_class's own table. pilot/arms.lua)
 build, arms_active = require('pilot.arms').resolve(builds, me0.class, store.get('act1.build'))
 if build.variant then print('act1: build variant ' .. build.variant) end
-combat = combat_lib.new(build)
+combat = combat_lib.new(build, build.flow_combat and require('pilot.flowcombat').new(build.flow_combat) or nil)
+if build.volley_yield then
+  local landing, version = require('pilot.volley_yield').landing(combat.neural.volley_landing, store.get('train.volley_yield'))
+  combat.neural.volley_landing = landing
+  print('pilot: volley yield '..version)
+end
+POTION_KITE = build.potion_kite and require('pilot.potionkite').new() or nil
 combat.neural.deferred_detours = map.begin_path ~= nil and charon.frame ~= nil and charon.wall ~= nil
 planner = strategy_lib.new()
 print('act1: combat controller neural ' .. combat.neural.version)
 loot = loot_lib.new()
+loot.reach_pickup = build.reach_loot
+loot_lib.fund_den = build.fund_den and me0.class == 'sorceress' and me0.difficulty == 0
 loot_lib.min_sale = build.loot_sale and build.loot_sale.min
 loot_lib.gold_per_cell = build.loot_sale and build.loot_sale.per_cell
 loot.can_walk = function(me) return not combat:holds_checked_leg(me) end
@@ -95,7 +104,57 @@ function solid_zones()
   return zones
 end
 
-trip = travel.new({ avoid = solid_zones, async_routes = true, observe_legs = true })
+-- Town clears the list of visible packs. Two emergency departures from
+-- the same stretch are still evidence when the next route begins at a
+-- waypoint. Keep the cost and fallback rules of the ordinary detour.
+local RECENT_EXITS = 8 -- bounded history, newest first when filling the route's spare slots
+local ROUTE_ZONES = 64 -- native limit on one path request
+
+function AVOID.remember_return(me, site)
+  if site.game ~= charon.game_id() or site.player ~= me.id then return end
+  local history = AVOID.exits or {}
+  for _, previous in ipairs(history) do
+    if previous.game == site.game and previous.player == site.player and previous.area == site.area
+      and world.distance(site, previous) <= EMERGENCY_REACH then
+      site.repeated, previous.repeated = true, true
+    end
+  end
+  if #history == RECENT_EXITS then table.remove(history, 1) end
+  history[#history + 1] = site
+  AVOID.exits = history
+  if site.repeated then
+    print(string.format('travel: repeated unsafe waypoint return from %s at %.1f,%.1f',
+      game.level_name(site.area), site.x, site.y))
+  end
+end
+
+function AVOID.retry_zones(me, zones)
+  local history = AVOID.exits
+  if not history then return end
+  local game_id = charon.game_id()
+  for i = #history, 1, -1 do
+    if #zones >= ROUTE_ZONES then break end
+    local site = history[i]
+    if site.repeated and site.game == game_id and site.player == me.id and site.area == me.area then
+      zones[#zones + 1] = { x = site.x, y = site.y, radius = AVOID.ranged }
+    end
+  end
+end
+
+local function trip_zones()
+  if not build.body_cost or not bot or not bot.data.objective or not bot.data.objective.progress then
+    local zones = solid_zones()
+    if AVOID.exits and bot and bot:is('farm') then AVOID.retry_zones(game.me(), zones) end
+    return zones, build.avoid_cost
+  end
+  local zones = {}
+  for _, unit in ipairs(combat:hostiles(game.me(), AVOID.sight)) do
+    local contact = combat.neural.blows(unit)
+    zones[#zones + 1] = { x = unit.x, y = unit.y, radius = contact }
+  end
+  return zones, build.body_cost
+end
+trip = travel.new({ avoid = trip_zones, async_routes = true, observe_legs = true })
 -- Spell builds run on mana: buy mana potions first.
 POTION_ORDER = build.mana_first and { 'mp', 'vps', 'hp', 'yps' } or { 'hp', 'vps', 'mp', 'yps' }
 -- (visit: declared ahead in act1)
@@ -106,9 +165,21 @@ POTION_ORDER = build.mana_first and { 'mp', 'vps', 'hp', 'yps' } or { 'hp', 'vps
 -- the Den, she came home through a portal with 1,141 gold, bought sixteen
 -- potions and went back with no scroll for the next time.
 -- (unread: declared ahead in act1) -- forward: what she carries that is worth reading (see below)
+local function potion_target()
+  if flag('deep') or (build.balance_route_supplies and flag('progress')) then return DEEP_POTIONS end
+  return POTIONS
+end
+
 function new_visit()
   local wanted = {}
-  for kind, count in pairs(flag('deep') and DEEP_POTIONS or POTIONS) do wanted[kind] = count end
+  for kind, count in pairs(potion_target()) do wanted[kind] = count end
+  if build.boss_scroll_reserve and flag('progress') then wanted.tsc = 2 end
+  if build.travel_stamina or (build.travel_stamina_after_gate and flag('progress')) then wanted.vps = 2 end
+  if build.route_stamina then
+    if quest_done(QUEST_DEN) and not flag('deep') then wanted.vps = build.route_stamina end
+    -- Keep the buying and selling limits consistent on short return trips.
+    loot_lib.SUPPLIES.vps = math.max(4, wanted.vps)
+  end
   -- Antidotes are for Andariel, once she is the objective, and for nothing
   -- else (the maintainer, 2026-11-15: "we should only buy antidotes when
   -- we're trying to progression kill andy, otherwise poison really isn't
@@ -118,10 +189,47 @@ function new_visit()
   -- and one bought again: she went on with 1 gold and no scroll.
   wanted.yps = flag('progress') and (town.mercenary and town.mercenary() and 4 or 2) or 0
   loot_lib.SUPPLIES.yps = wanted.yps
+  loot.reserve, gather.reserve = wanted, wanted
   -- A scroll of identify for each find she means to read.
   local me = game.me and game.me()
   wanted.isc = me and unread and #unread(me) or 0
-  return services.new(wanted, POTION_ORDER)
+  local next_visit = services.new(wanted, POTION_ORDER, build.repair_economy, build.lean_carry)
+  if build.identify_on_demand then
+    next_visit.readings_needed = function(player) return #unread(player) end
+  end
+  if (build.sell_spare_jewelry or loot_lib.fund_den) and store.get('pilot.autonomous') == true and me0.class == 'sorceress' then
+    next_visit.spare_jewelry = function(player, held)
+      local opening = loot_lib.fund_den and player.level <= 3 and not quest_done(QUEST_DEN)
+      -- Do not liquidate equipped jewelry on a character supplied to the launcher.
+      local fresh = player.name and store.get('campaign.created') == player.name
+      if not (opening or fresh and build.sell_spare_jewelry and flag('progress'))
+        or not outfit or stock.gold(player) >= restock_gold() then return end
+      local best, price, base
+      for _, item in ipairs(held) do
+        if item.location == 'equipped' and (item.code == 'amu' or item.code == 'rin')
+          and (not opening or loot_lib.found_here(item)) then
+          base = base or outfit:sheet(player).base
+          local quote = town.sell_value(item)
+          local budget = opening and require('pilot.salvage').mana_budget(P, player, wanted, quote)
+          if not opening and build.fund_return and player.difficulty == 0 then
+            budget = require('pilot.salvage').refill_budget(P, player, wanted, quote, 40 - loot_lib.used_cells())
+          end
+          if quote and quote > (price or 0) and (not opening or budget)
+            and outfit:spare_jewelry(item, base, budget) then
+            best, price = item, quote
+          end
+        end
+      end
+      return best
+    end
+  end
+  next_visit.keep_purchase_order = build.keep_purchase_order
+  if build.repair_economy and (wanted.tsc or 0) > 0 then next_visit.scroll_replacement_price = SCROLL_GOLD end
+  if build.balance_boss_supplies and (flag('progress')
+    or build.balance_route_supplies and quest_done(QUEST_DEN)) then
+    next_visit.base_potion_prices = { hp = HEALING_POTION_GOLD, mp = MANA_POTION_GOLD }
+  end
+  return next_visit
 end
 visit = new_visit()
 
@@ -431,12 +539,26 @@ function AVOID.blocked(me)
 end
 
 function travel_filter(me)
-  local pack = #combat:hostiles(me, 8) >= 4
   local blocks = AVOID.blocker(me)
+  -- Once the boss is next, a stocked character can walk past packs that
+  -- contribute neither supplies nor a clear route.
+  local rushing = build.boss_sprint and blocks and bot and bot:is('farm')
+    and bot.data.farm_area == CATACOMBS_4 and not bot.data.boss_supply_stage
+    and progressing(me) and PROGRESS.supply_deficit() == 0
+  local pack = not rushing and #combat:hostiles(me, 8) >= 4
   local pinned = combat:is_pinned(me)
+  local leg = (build.pass_pursuers or build.keep_moving) and not pinned and not AVOID.boss_levels[me.area]
+    and AVOID.forward_leg(me) and trip:dodge_heading(me)
   return function(unit)
     local distance = world.distance(me, unit)
     if pinned and distance <= build.range then return true end -- see worth_filter
+    if leg and build.keep_moving and blocks then
+      -- Only a body on the next leg interrupts an issued crossing. A lost
+      -- request, pin, door, or end of the leg restores the normal selection.
+      local _, _, on = blocks(unit)
+      return on
+    end
+    if leg and build.pass_pursuers and combat.neural.outruns(me, unit, leg) then return false end
     -- (What stands in her way comes below; what is merely upon her and does
     -- not pay is walked away from: AVOID.upon.)
     if distance <= AVOID.near(me) and AVOID.upon(me, unit) then return true end
@@ -455,6 +577,7 @@ function travel_filter(me)
     local beside, ahead, on
     if blocks then beside, ahead, on = blocks(unit) end
     if on then return true end
+    if rushing then return false end
     if not worth(me, unit) then return false end
     -- Elites are worth several kills, but only where their pack is one we
     -- can stand in: Bone Ash's took half a level-12 life bar in two seconds.
@@ -522,7 +645,25 @@ function players(m, count, kept)
   return true
 end
 
+local function den_entry_quote(m, me)
+  local quote = m.data.den_entry_quote
+  if not quote then return end
+  if quest_done(QUEST_DEN) then
+    m.data.den_entry_quote = nil
+  elseif me.area == DEN then
+    quote.entered = true
+    return quote
+  elseif quote.entered and me.in_town and m:is('portal_heal') and m.data.from_area == DEN
+    and not m.data.portal_town_only then
+    return quote -- a town visit can still return to this same Den
+  elseif not quote.entered then
+    if me.area == quote.from and trip.target == DEN and m:is('travel') then return quote end
+    m.data.den_entry_quote = nil
+  end
+end
+
 function travel_players(m, me)
+  local quote = build.retain_den_entry_players and den_entry_quote(m, me)
   if not trip.target or me.area == trip.target then return end
   local hop = trip.hop
   local destination = hop and hop.from == me.area and hop.to
@@ -530,7 +671,16 @@ function travel_players(m, me)
     local route = travel.route(me.area, trip.target)
     destination = route and route[1] and route[1].to
   end
-  if not destination or (m.data.px_from == me.area and m.data.px_to == destination) then return end
+  local admit_den = build.retain_den_entry_players and trip.target == DEN and destination == DEN
+    and me.class == 'sorceress' and me.difficulty == 0 and not build.den_spawn_players
+    and not m.data.px_unsupported and not quest_done(QUEST_DEN)
+  if not destination or (admit_den and quote)
+    or (not admit_den and m.data.px_from == me.area and m.data.px_to == destination) then return end
+  if destination == DEN and build.den_spawn_players and not quest_done(QUEST_DEN) then
+    players(m, build.den_spawn_players, true)
+    m.data.px_from, m.data.px_to = me.area, destination
+    return
+  end
   local xp = me.class == 'sorceress' and me.difficulty == 0
     and ((destination == DEN and me.level >= 2 and not quest_done(QUEST_DEN))
       or (destination >= 20 and destination < COUNTESS_CELLAR and flag('tower_prep') and me.level < TOWER_MAX_LEVEL))
@@ -548,7 +698,14 @@ function travel_players(m, me)
     if not static or (static.base_level or 0) <= 0 or (static.level or 0) <= 0 then count = 3 end
   end
   if tower then count = math.min(count, flag('tower_px_cap') or 8) end
-  if players(m, count) and tower then tower_px_exposure = math.max(tower_px_exposure, count) end
+  -- The ordinary by-gold rule suppresses travel requests. This Den quote owns its own admission.
+  if players(m, count, admit_den) then
+    if tower then tower_px_exposure = math.max(tower_px_exposure, count) end
+    if admit_den then
+      m.data.den_entry_quote = { from = me.area, count = count }
+      print('act1: Den entry admitted at P' .. count)
+    end
+  end
   m.data.px_from, m.data.px_to = me.area, destination
 end
 
@@ -556,22 +713,62 @@ end
 -- she cannot pay for a full restock: with the gold in hand each one is a
 -- stop for nothing (the maintainer's rule).
 function restock_gold()
-  local wanted = flag('deep') and DEEP_POTIONS or POTIONS
-  return wanted.mp * MANA_POTION_GOLD + wanted.hp * HEALING_POTION_GOLD + SCROLL_GOLD
+  local wanted = potion_target()
+  local scrolls = build.boss_scroll_reserve and flag('progress') and 2 or 1
+  return wanted.mp * MANA_POTION_GOLD + wanted.hp * HEALING_POTION_GOLD + scrolls * SCROLL_GOLD
 end
 function broke(me)
   return stock.gold(me) < restock_gold()
 end
 
+-- The route supplies a preference, never clearance for a combat move.
+function AVOID.forward_leg(me)
+  local goal, hop, mover = bot.data.objective, trip.hop, trip.mover
+  return bot:is('farm') and goal and (goal.boss_route or goal.progress)
+    and bot.data.farm_area == goal.area and me.area ~= goal.area and not bot.data.boss_supply_stage
+    and trip.status == 'moving' and hop and hop.from == me.area and not hop.interacted_at
+    and not (mover.owns_object and mover:owns_object())
+end
+
+-- A click or a mover-owned interaction must still settle. Scope motion
+-- evidence to the controller that would otherwise resume its approach.
+function AVOID.transit_owner(me)
+  if me.in_town then return end
+  if bot:is('activate_waypoint') then
+    local mover = bot.data.wp_mover
+    if mover and not mover:owns_object() then return 'activate_waypoint' end
+  elseif AVOID.forward_leg(me) then
+    return 'farm'
+  elseif bot:is('travel') and trip.status == 'moving' and trip.hop and trip.hop.from == me.area
+      and not trip.hop.interacted_at and not trip.mover:owns_object() then
+    return 'travel'
+  end
+end
+
 -- Fight what threatens us, then pick up what is worth it. True when busy.
 -- `worth`: this is levelling, not a place where everything must die.
-function reflexes(me, sight, worth, only)
+local passage
+local salvage = (build.fund_detours or loot_lib.fund_den) and require('pilot.salvage').new(P)
+function reflexes(me, sight, worth, only, observe_loot)
+  local bid
+  local holding = combat.transit_held == true
   loot.radius = sight == TRAVEL_SIGHT and 6 or 12
   loot.valuable_radius = sight == TRAVEL_SIGHT and 12 or nil
-  if loot:approach(me, function(item) return combat:loot_safe(me, item) end) then return true end
+  if not holding and loot:approach(me, function(item)
+    if observe_loot then observe_loot(item) end
+    if combat:loot_safe(me, item) then return true end
+    if salvage then bid = salvage:consider(me, item, bid) end
+    return false
+  end) then return true end
+  if bid and salvage:step(me, bid) then return true end
   local travelling = sight == TRAVEL_SIGHT
+  local divert = build.run_around and travelling and not holding and not only and AVOID.forward_leg(me)
+  if divert then
+    passage = passage or require('pilot.passage').new()
+    if passage:continue(me, combat, trip, bot.travel_deadline) then return true end
+  end
   -- Not where everything must die, nor where the only way leads through (route_through).
-  if (travelling or worth) and not route_through(travelling) and leave_reach(me) then return true end
+  if not holding and (travelling or worth) and not route_through(travelling) and leave_reach(me) then return true end
   local accept = travelling and travel_filter(me) or worth and worth_filter(me) or nil
   -- `only`: the caller's own limit on what is fought, on top of that.
   if only then
@@ -584,9 +781,10 @@ function reflexes(me, sight, worth, only)
     if combat.target_id then
       combat.target_id, combat.plan, combat.resting = nil, nil, false
     end
-    return false
+    return holding
   end
   if combat:threat(me, sight, accept) then
+    if divert and passage:try(me, combat, trip, bot.travel_deadline) then return true end
     -- Not on ground a shooter reaches: on her way she walks on (unless
     -- something stands in that way), and where she is levelling she steps
     -- out of it first.
@@ -594,14 +792,22 @@ function reflexes(me, sight, worth, only)
       if combat.target_id then
         combat.target_id, combat.plan, combat.resting = nil, nil, false
       end
-      return false
+      return holding
     end
-    if worth and not travelling and leave_reach(me, true) then return true end
+    if not holding and worth and not travelling and leave_reach(me, true) then return true end
+    if travelling and build.fight_toward_exit and AVOID.forward_leg(me) then
+      local mover = trip.mover
+      local point = mover.status == 'moving' and not mover.replan_pending and not mover.door
+        and mover.path and mover.path[mover.index]
+      if point then combat.route_goal = {x=point.x+0.5, y=point.y+0.5} end
+    end
     combat:fight(me, sight, accept)
+    combat.route_goal = nil
     return true
   end
   -- Releasing a skipped target also releases any old mana-rest/evade state.
   if accept and combat.target_id then combat:disengage(game.unit('monster', combat.target_id)) end
+  if holding then return true end
   -- Keep moving past skipped threats instead of stopping under their fire.
   if travelling and #combat:hostiles(me, sight) > 0 then return false end
   -- Opening a nearby container can fund the next potions; distant ones cost travel.
@@ -612,10 +818,31 @@ end
 function progressing(me)
   return flag('progress') and (flag('progress_fails.' .. me.level) or 0) < PROGRESS.tries or false
 end
+-- Waypoints on the boss route, ordered toward Catacombs 4. A ride refusal
+-- applies for this game only. Measure permanent unlocks across restarts.
+local RETURN_POINTS = { 3, 5, 6, 27, 29, 32, 35 }
+local function retry_from(key, failures)
+  local history, prior = game.waypoints(), flag(key .. '.anchor')
+  local anchor, passed
+  for _, level in ipairs(RETURN_POINTS) do
+    if (history and history[level]) or flag('wp.' .. level) then
+      anchor = level
+      if level == prior then passed = true end
+    end
+  end
+  if anchor and (not prior or passed) then set_flag(key .. '.anchor', anchor) end
+  if failures > 0 and passed and anchor ~= prior then
+    print(string.format('progress: new return waypoint %d since loss at %d, restart cost fell', anchor, prior))
+    return 0
+  end
+  return failures
+end
 function progress_failed(me)
   if not progressing(me) then return end
   local key = 'progress_fails.' .. me.level
-  set_flag(key, (flag(key) or 0) + 1)
+  local failures = flag(key) or 0
+  if build.progress_by_waypoint then failures = retry_from(key, failures) end
+  set_flag(key, failures + 1)
   if not progressing(me) then
     print(string.format('act1: %d chickens on the way to the boss at level %d; levelling until the next', PROGRESS.tries, me.level))
   end
@@ -642,17 +869,25 @@ end
 -- area alone the next area as hard would be met at full count again; by
 -- character level alone the easy crypts would pay for the Tower's packs.)
 PX = { most = 8, quiet = 12 }
-function px_wanted(me)
-  local count = math.max(1, math.min(math.floor(2 * stock.gold(me) / restock_gold() - 1), PX.most))
+local STONY_FIELD, UNDERGROUND_PASSAGE_1 = 4, 10
+local FROST_LEVEL = 6 -- the sprint build unlocks Frost Nova here, ending the field XP leg
+local function px_setbacks(me)
   local info = game.level_info(me.area)
   local down = 0
   for level = 1, info and info.monster_level or 0 do
     down = down + (flag('px_down.' .. me.level .. '.' .. level) or 0)
   end
+  return down
+end
+
+function px_wanted(me)
+  local count = math.max(1, math.min(math.floor(2 * stock.gold(me) / restock_gold() - 1), PX.most))
+  local down = px_setbacks(me)
   return math.max(1, count - down), down
 end
 -- Called every tick out of town. The count moves only when what it rests on
 -- does: her gold, her level, an escape, the monsters of the level she is in.
+local BLACK_MARSH, TAMOE_HIGHLAND, MONASTERY_GATE = 6, 7, 26
 function keep_players(m, me)
   if not build.players_by_gold or me.in_town then return end
   -- On the way to a boss nothing is being levelled: one player throughout
@@ -683,10 +918,47 @@ function keep_players(m, me)
   -- 2026-11-22: twenty games in a row of 30 to 70 s, each ended by "low life
   -- and no potions" with 49 gold.)
   local poor = build.poor_players and m.data.poor and quest_done(QUEST_DEN)
+  local den_bound = me.area == DEN or me.area == 2 and trip.target == DEN and m.data.px_to == DEN
+  local den_quote = build.retain_den_entry_players and den_entry_quote(m, me)
+  local plains = m.data.plains_players and (me.area == COLD_PLAINS or me.area == 2 and trip.target == COLD_PLAINS)
+  local normal_count = builds.players_at(build, me.level)
+  if build.solo_after_den and quest_done(QUEST_DEN) then
+    local early = build.field_players and me.level < FROST_LEVEL
+      and (me.area <= STONY_FIELD or me.area == UNDERGROUND_PASSAGE_1)
+    normal_count = early and build.field_players or 1
+  end
   local wanted = boss and 1
-    or not quest_done(QUEST_DEN) and (build.den_players or outbound and OPENING.moor_players or 1)
+    or not quest_done(QUEST_DEN) and (den_quote and den_quote.count or den_bound and build.den_spawn_players
+      or plains and m.data.plains_players or build.den_players or outbound and OPENING.moor_players or 1)
     or poor and build.poor_players
-    or builds.players_at(build, me.level) or px_wanted(me)
+    or normal_count or px_wanted(me)
+  -- Keep the opening XP multiplier through Dark Wood. The remainder of
+  -- the road to Andariel crosses tougher packs before the level gate.
+  if build.solo_monastery_route and (me.area == BLACK_MARSH or me.area == TAMOE_HIGHLAND
+    or me.area >= MONASTERY_GATE and me.area <= CATACOMBS_4) and quest_done(QUEST_DEN) then
+    wanted = 1
+  end
+  local moor_cap = build.opening_moor_cap
+  if moor_cap and wanted > moor_cap and me.area == 2 and m:is('opening_clear') and me.level >= OPENING.level then
+    local first = combat:known_skills()[build.skills[1]]
+    -- After the first spell, the remaining Moor kills are for supplies.
+    if first and (first.base_level or 0) > 0 then wanted = moor_cap end
+  end
+  if build.adjust_fixed_players and normal_count and wanted > 1 and not poor and quest_done(QUEST_DEN) then
+    wanted = flag('boss_route_p1') == me.level and 1 or math.max(1, wanted - px_setbacks(me))
+  end
+  local cap = build.passage_player_cap
+  if cap and wanted > cap and build.progress_level and me.level < build.progress_level then
+    -- The active warp can lower the count before entry. Keep it through the whole crossing.
+    local hop = trip.hop
+    local going = m:is('travel') or (m:is('farm') and m.data.farm_area and m.data.farm_area ~= me.area)
+    local entering = me.area == STONY_FIELD and going and trip.status == 'moving' and hop
+      and hop.from == me.area and hop.to == UNDERGROUND_PASSAGE_1 and hop.kind == 'warp'
+    if me.area == UNDERGROUND_PASSAGE_1 or entering then
+      local den = game.quest(QUEST_DEN)
+      if den and den.completed then wanted = cap end
+    end
+  end
   -- Changed only between fights: what has spawned keeps the life it has.
   if game.players().configured ~= wanted and #combat:hostiles(me, PX.quiet) == 0 and act.ready() then
     players(m, wanted, true)
@@ -826,6 +1098,10 @@ function DEN_PACK.explorer(m, reset)
   local function held() return m.data.den_pack and m.data.den_pack.held end
   local search = explore.new(DEN, reset, function() return held() and { m.data.den_pack } or {} end)
   search.accept = function(unit) return not (held() and DEN_PACK.member(unit)) end
+  if build.remember_den then
+    local hints = not reset and m.data.den_hints
+    m.data.den_hints = search:remember(hints, charon.game_id(), game.me().id)
+  end
   return search
 end
 
@@ -840,9 +1116,17 @@ ADAPTER = {}
 
 -- W1-W5 (act1 6291-6300). Returns the planning deadline and what W7 compares against.
 function ADAPTER.begin_frame()
+  combat.transit_escape, combat.transit_held = nil, nil
   local neural = combat.neural
   local deadline = charon.wall and charon.wall() + 8 -- act1 6292: the planning window, 8 ms (under CHARON_DETERMINISTIC the script clock)
-  bot.explore_deadline = deadline and store.get('bench.async_explore') == true and deadline or nil
+  -- Recovery can search an entire outdoor level for supplies. Share the
+  -- planning window between choosing a patch and reaching it, including doors.
+  local staging = bot:is('farm') and bot.data.boss_supply_stage
+  if deadline and map.begin_explore and map.begin_path and (staging or store.get('bench.explore_frame') == true) then
+    bot.explore_deadline = {deadline = deadline}
+  else
+    bot.explore_deadline = deadline and store.get('bench.async_explore') == true and deadline or nil
+  end
   neural.deferred_forecast, neural.forecast_deadline = true, deadline
   neural.pending_forecast = nil
   -- Route searches get what is left of the planning window (at the default 256
@@ -857,8 +1141,21 @@ function ADAPTER.finish_frame(frame, deadline, previous_explorer, previous_state
   local neural = combat.neural
   bot.watch_idle(frame)
   bot.explore_deadline = nil
-  if previous_explorer and previous_explorer.choice_query and (previous_explorer ~= explorer or previous_state ~= bot.state) then
-    previous_explorer:cancel_choice()
+  if previous_explorer and (previous_explorer ~= explorer or previous_state ~= bot.state) then
+    if previous_explorer.choice_query then previous_explorer:cancel_choice() end
+    local mover = previous_explorer.mover
+    if mover and mover.async_doors then mover:release_route_job() end
+  end
+  local mover = explorer and explorer.mover
+  if mover and mover.async_doors then
+    mover.route_deadline = nil
+    if explorer.choice_query or mover.route_plan or mover.door_mover then
+      local me = game.ready() and game.me()
+      if not me or not me.alive or me.area ~= explorer.level or bot:is('portal_heal') or bot:is('save_exit') then
+        explorer:cancel_choice()
+        mover:release_route_job()
+      end
+    end
   end
   trip.mover.route_deadline, bot.travel_deadline = nil, nil
   bot.advance_route_jobs(neural,deadline)
@@ -881,12 +1178,14 @@ end
 
 -- C1 (act1 5843-5847): the client is not ready.
 function ADAPTER.not_ready()
+  if POTION_KITE then POTION_KITE:reset('not_ready') end
   bot.data.recovery_encounter = nil
   trip:discard_leg_resume()
 end
 
 -- C2-C4 (act1 5849-5853): what the trace, the leg timing and the trip observe of her.
 function ADAPTER.observe(me, frame, ms)
+  if build.recovery_cast and me.mode == 4 then combat.neural:observe_hit(me) end
   bot.farm_attempt_trace.observe(bot, me, ms)
   trip:observe_leg(me, frame, ms)
   if bot.data.recovery_encounter then bot.check_recovery_encounter(me) end
@@ -930,15 +1229,20 @@ function ADAPTER.flags(me)
   -- In broke mode (see MEANS) the staff always comes before a restock: she
   -- is there to earn, and a trip to town spends what she has not got.
   local broke_mode = bot.data.poor or false
-  -- (act1 5981-5990: a trip is for stocking up, never for the pool alone; the
-  -- scroll is priced as two potions here.)
-  local stocked_up = me.gold + (me.stash_gold or 0) >= (SUPPLY_OK + 2) * MANA_POTION_GOLD
   -- Town is a scroll away or it is not near: she does not walk there for
   -- mana. Without a scroll the staff is always hers to try, wherever she is.
   local town_near = spare_scrolls() > 0
+  -- A sale pays for a refill only where we can reach Akara. Discard the
+  -- previous pack's quote while the shop is changing its contents.
+  if me.in_town then bot.data.supply_sale_at = nil end
+  local budget = SUPPLY_OK * MANA_POTION_GOLD + SCROLL_GOLD
+  local cash = stock.gold(me)
+  local stocked_up = cash >= budget or (town_near and not me.in_town
+    and cash + PROGRESS.sale_value(bot, me) >= budget)
   local melee_ok = easy and (not stocked_up or not town_near or den_retreat) or broke_dry or broke_mode or not town_near
   -- Poor, her last mana potions are kept for elites (lib/combat's ELITE_RESERVE).
-  combat.elite_reserve = not stocked_up
+  local den_cleared = me.area == DEN and bot:is('clear') and bot.data.den_pack and bot.data.den_pack.gone
+  combat.elite_reserve = not stocked_up and not den_cleared
   -- At a build's `spend_players` or more the pool is for spending (act1 6001-6006).
   local spend = combat.build and combat.build.spend_players and game.players
     and (game.players().configured or 1) >= combat.build.spend_players or false
@@ -951,12 +1255,15 @@ function ADAPTER.flags(me)
   end
   combat.melee_ok = melee_ok
   -- In the Den the pool is saved for its elite pack, until that is dead.
-  combat.save_mana = not spend and bot:is('clear') and me.area == DEN and not (bot.data.den_pack and bot.data.den_pack.gone) or false
+  combat.save_mana = not spend and combat.elite_reserve and bot:is('clear') and me.area == DEN or false
   return broke_mode
 end
 
 -- C39-C41 (act1 6205-6223): the dodge and the buff. True when either acted.
 function ADAPTER.dodge_and_buff(me)
+  if build.hold_transit_escape then combat.transit_escape = AVOID.transit_owner(me) end
+  local prior = combat.ordinary_retreat
+  if prior and prior.transit and prior.transit ~= combat.transit_escape then combat.ordinary_retreat = nil end
   local target, passage
   if bot:is('travel') then
     local accept = travel_filter(me)
@@ -974,13 +1281,42 @@ function ADAPTER.dodge_and_buff(me)
     passage = passage_heading
   end
   local retain_engagement = bot:is('clear') or bot:is('farm') or bot:is('countess') or bot:is('andariel')
-  if combat:dodge(me, target, passage, retain_engagement) then return true end
-  if combat:buff(me) then return true end
+  local boss_approach = build.hold_boss_approach_escape and bot:is('andariel') and me.area == CATACOMBS_4
+  if boss_approach and bot.data.boss_engaged then
+    local boss = bot.data.boss_id and game.unit('monster', bot.data.boss_id)
+    boss_approach = not andariel.can_engage(me, boss)
+  end
+  local forward = build.hold_forward_escape and AVOID.forward_leg(me)
+  if boss_approach or forward then
+    if combat:dodge_with_retreat_owner(me, target, passage) then return true end
+  else
+    if combat.ordinary_retreat and combat.ordinary_retreat.approach_dodge then combat.ordinary_retreat = nil end
+    local dodged = combat:dodge(me, target, passage, retain_engagement)
+    if combat.transit_escape and prior and prior.transit and combat.ordinary_retreat == prior then
+      combat.transit_held = combat:holds_clear_retreat(me)
+    end
+    if dodged then return true end
+  end
+  if build.prefer_boss_reentry_move then
+    combat.reentry_frame = bot:is('andariel') and me.area == CATACOMBS_4
+      and game.state('player', me.id, 102) and charon.frame() or nil
+  end
+  if build.prefer_boss_contact_reentry then
+    combat.boss_contact_return = bot:is('andariel') and me.area == CATACOMBS_4 and bot.data.boss_return_landing or nil
+  end
+  if build.prefer_boss_spacing or build.wait_boss_pursuit or build.early_fire_bolt then
+    combat.boss_spacing_frame = charon.frame()
+    combat.boss_spacing_id = bot:is('andariel') and me.area == CATACOMBS_4
+      and bot.data.boss_engaged and bot.data.boss_id or nil
+    combat.deferred_boss_spacing_frame = bot.data.cat_waypoint_deferred and combat.boss_spacing_frame or nil
+  end
+  if not combat.transit_held and combat:buff(me) then return true end
   return false
 end
 
 -- act1 5816-5829 (on_game_end): the host calls this only on normal world teardown.
 function ADAPTER.game_end()
+  if POTION_KITE then POTION_KITE:reset('game_end') end
   bot.data.recovery_encounter = nil
   bot.farm_attempt_trace.teardown(bot)
   trip:release_plan('game_teardown')

@@ -21,6 +21,14 @@ void _postInit() {
 
 ASMPTR _init_rejoin = 0x405e36, SOUND_Initialize = 0x514530;
 
+// A visible scripted window starts inactive (SW_SHOWNOACTIVATE, and WS_EX_NOACTIVATE
+// unless -watch 1), so DirectSound would stay muted without DSBCAPS_GLOBALFOCUS
+// (bSoundBackground, 0x8816DC -> 0x881804 -> 0x5153F5). Enable background sound for
+// visible scripted sessions; an explicit -ns still skips SOUND_Initialize above.
+int __stdcall _soundBackground(int configured) {
+    return (configured || (ScriptDriven() && !Headless())) ? 1 : 0;
+}
+
 __declspec(naked) void _postInitHook() {
     __asm {
         cmp byte ptr[esi + 0x220], 0x0
@@ -29,6 +37,9 @@ __declspec(naked) void _postInitHook() {
         cmp eax, 2
         jz skip
         movzx edx, byte ptr[esi + 0x224]
+        push edx
+        call _soundBackground
+        mov edx, eax
         mov ecx, dword ptr[esi]
         call SOUND_Initialize
         mov eax, [0x74c704]
@@ -155,8 +166,16 @@ REMOTEREF(int, LastUpdateTick, 0x883d58);
 // target, and frames at the stock rate ran up to 16 ms late. In single player
 // the wait now ends when the gate opens (headers/frame_wait.h).
 void _idle() {
-    // A deterministic run's gate is always open (_serverGateClock): nothing to wait for.
-    if (Deterministic()) return;
+    // _serverGateClock always admits a deterministic step. For explicit
+    // playback, pace presentation here outside the game and script clocks.
+    if (Deterministic()) {
+        if (WatchScript()) {
+            static FrameWait::ViewerClock viewer;
+            const unsigned delay = viewer.Wait(senderActive, *Game::ClientFrame, timeGetTime(), Frames_TimeBetweenFrames);
+            if (delay) Sleep(delay);
+        }
+        return;
+    }
     static int seen = 0;
     const int type = D2::eD2GSGameType_007a0610; // 0 single player, 1 the same uncapped (0x44efb7)
     const int last = LastUpdateTick;
@@ -216,7 +235,7 @@ void __stdcall _seedNextGame() {
     }
     ++seededGames;
 }
-DWORD DeterministicGameSeed() { return GameSeed; }
+DWORD CurrentSinglePlayerSeed() { return GameSeed; }
 ASMPTR RollSeed = 0x52c280;
 // GAME_CreateSingleplayerGame calls RollSeed at 0x530D5C with the game in EDI and
 // nothing on the stack: every register goes on to it as it came.
@@ -338,6 +357,9 @@ public:
             mainThread = GetCurrentThreadId();
             ReleaseSRWLockExclusive(&senderLock);
             MemoryPatch(0x6cc260) << DATA(DWORD(&_gameTickCount));
+        }
+
+        if (FixedSeedSequence()) {
             // `call RollSeed` (5 bytes) in GAME_CreateSingleplayerGame.
             MemoryPatch(0x530d5c) << CALL(_rollSeedForGame);
         }

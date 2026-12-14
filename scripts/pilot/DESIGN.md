@@ -129,6 +129,56 @@ notes until track E brings it into this folder): one stock owner, honest means, 
 as real geometry, fitting into free space first, with swapping out of a full pack deferred until
 logs show it matters, since it needs a new verified binding.
 
+With `level12+andyfinish`, observed damage to Andariel defers both a first Rogue hire and a
+Fire Arrow Rogue replacement for the rest of that game. The hire list requires leaving the game
+to clear it, which erases the damage. An affordable revival uses the existing town interaction
+and can still go ahead. The supervisor can still leave in an emergency. A new game starts with
+no damage observation, so elective hiring can resume under the usual rules. Default `level12`
+continues to use those rules throughout.
+
+With `level12+andyfinish+bosspath`, the hunt watches for a specific loop on
+the way to Andariel. Twice in succession the client must switch from the
+same hunt waypoint to a move toward the same distant monster in the opposite
+direction, then return to that waypoint from within one subtile of the
+previous start. The hunt can then defer that monster while the original
+route advances. The client must still be following the issued waypoint or
+its immediate successor. A new route, missing motion evidence, a life drop,
+a missile lane or ground danger ends the deferral. An enemy within casting
+or one-strike reach, or blocking the route, stays eligible. This changes
+which target the combat policy can pursue. Emergency controls still run.
+
+The optional `reachloot` pilot can pick up a wanted item along an existing
+route when the ordinary three-subtile search finds nothing. It tests at most
+eight drops in the band out to four subtiles against the client's nearby
+pickup check. The send rechecks reach and requests pickup without an approach.
+The optional pass yields when the frame allowance expires.
+
+In four fresh paired campaigns both pilots earned Andariel credit on every
+map. The extended pickup finished sooner on three maps and 351 seconds later
+on the fourth. Healing potion uses totaled 404 versus 640, and emergency exits
+12 versus 20, with zero deaths in either arm. These totals cover the entire
+journeys, including the different fights they entered. In a separate replay
+with experimental cast pricing, the original arm repeated its supply abort
+and the extended pickup arm cleared Andariel in 2,367 game seconds.
+
+On six independently drawn confirmation maps, the capped arm cleared all six
+and the ordinary pilot cleared five. Among the five shared finishes, the
+capped arm was faster twice and its median paired time was 26.2 seconds
+longer. Emergency exits rose from 11 to 29 across all six assignments. Both
+arms recorded zero deaths. At stock pacing, 5,947 checkpoint ticks with
+complete timing stayed below 7.6 ms including observation output. Four
+outer-range requests occurred in the treated timing run. The pickup stays
+optional while its campaign tradeoff is unresolved.
+
+The combat potion selectors use a fresh compact inventory read for player
+drinks, hireling doses and belt refills. A fresh 125006 replay matched
+18,750 request and return records and 70,609 player snapshots through
+quest credit. In a one-minute stock-speed checkpoint, both implementations
+read 890 rows in 56 calls. Measured inventory time totaled 2.18 ms for
+full item details and 0.73 ms for slots. Both runs stayed under 8 ms per
+measured tick. One belt refill differed by one update under real pacing;
+all 1,475 player snapshots matched after aligning the clock origins.
+
 ### 3.3 Encounter
 
 Options are small modules (start, step, end, yield conditions) that return outcome branches.
@@ -256,6 +306,196 @@ nonlinear, scalar, and worth post-training, in at most three batched calls a fra
 | Incoming | the share of table damage and burst that arrives (chill, corridor clearance, crowding, ranged count), initialised from table cadence | approximate; second residual target |
 | Continuation head | unpaid work only, for the live unresolved successor: convex cost of low life after the plan in its context, ongoing delivery, commitment, pressure as slack after the horizon falls, the exposure still ahead of section 3.6, and remaining pack work with the resurrector's drag and the regime where mana no longer buys a cast | exact piecewise-affine within its documented context; a true discontinuity is an explicit regime or a tested discrete input, since a hinge changes slope and cannot jump; its knots are the post-training handles |
 
+The opt-in `interceptbolt` arm refines a selected Charged Bolt cast. It
+compares a unit cast at the estimated release position with ground clicks
+chosen now. The native search counts first contacts under alternative
+target motions. It leaves action selection, readiness and emergency control
+alone. The motion alternatives carry equal weight for comparison. They
+are uncalibrated and cannot establish hit probabilities. The trial stays
+separate from `groundbolt` until end-to-end comparisons support a change.
+
+The opt-in `volleyyield` arm implements the primary-target range component
+of Yield for Charged Bolt. The programmed network reproduces the existing
+distance estimate with four ReLU units. Its inputs are the clipped inverse
+distance and the observed point-blank regime. Bolt-path predictions keep
+precedence where available. Damage per bolt, the target's remaining life,
+pack hits and the recent-miss discount are applied by the existing caller.
+The independent native test sweeps the curve and both sides of its bends.
+
+`train.volley_yield` takes bounded `range_gain` and `point_blank_gain`
+coefficients. At zero, scoring uses the original function exactly. At
+game start the native scorer evaluates the two independent corrections.
+Candidate evaluation then uses the two resulting coefficients for every
+offered distance. The bounds preserve a nonincreasing share as distance
+grows and keep it between zero and one. A projected fraction of bolts
+landing and an observed net change in the target's life are different
+quantities, especially when earlier missiles and the Rogue are present.
+
+On four fresh development maps, increasing the range coefficient by 0.045
+won two paired quest times and lost two. Healing uses rose from 377 to 421.
+Decreasing it by 0.045 lost all four comparisons and raised healing uses to
+582. All twelve runs reached Andariel. The calibrated adjustment stays zero.
+
+The optional `healvolley` arm offers the priced standing volley while a
+healing potion keeps the sorceress from advancing toward an elite pack.
+On seed 817403, offering it for a single decision produced Charged Bolt
+in place of waiting and then casting Nova. Both casts reached their
+animation marker. One second later both branches had 123 life and the
+Bolt branch had seven more mana. The Nova branch took an emergency exit
+46 updates after the decision.
+
+Across six full campaign pairs, the arm cleared all six and the incumbent
+cleared five. Of the five joint clears, two were faster with the arm and
+three were slower. On the two newly drawn maps it rescued one abort and
+added 1,514 seconds and seven emergency exits to the other. The trial
+keeps its own build switch.
+
+Two of the six first changed decisions had a Fire Bolt available on the
+same update. We replayed both choices and followed every actor in the
+decision's local hostile list through the 13-update cast lock. On seed
+808204, all seven bystanders had the same reported life in both branches.
+Fire Bolt left the primary target 3.13 percentage points lower. On seed
+319841 the primary target had the same reported life in both branches,
+and one bystander was 13.28 percentage points lower after Charged Bolt.
+These are differences between observed fights. The individual hits that
+produced them are unknown.
+
+The optional `yieldtrace` observer follows the cast's target through the
+ordinary cast lock. In two checkpoints, 83 of 195 selected targets died
+during that lock. Of those, 32 died before the observed marker time. A
+single-decision replay held offense over the same 13 frames in four
+sampled farm fights. The two recently targeted monsters died on the same
+frame with either decision. The other two stayed at full life under the
+hold and ended at 79.7% and 26.6% under the cast. These comparisons
+measure the whole scene's response to the decision.
+
+A four-coefficient model fitted on three maps used target life fraction,
+distance, and a recent same-target cast to predict death before the next
+client cast marker. On 3,386 evaluable starts across three unseen maps its
+Brier score improved over life alone on each map. One of those campaigns
+aborted and its casts are included. This predicts play under the casting
+policy. In a separate timing calculation, waiting for a pending kill paid
+on five held-out decisions in expectation. All five targets survived the
+proposed three-frame wait in the original run. Waiting stays experimental.
+
+In a one-cast replay, an already wounded monster died two frames later
+under either aim. Redirecting the cast left a second monster at 72.66%
+life at the end of the lock. With the original aim that monster was still
+at full life, but two neighbors took more damage. Summed across seven
+same-class actors, the original aim left about 27 fewer percentage points of
+life. The player's next ordinary decision differed at the end of the lock.
+
+A second calibration added the number of visible player-owned Charged
+Bolts and the number whose current displacement projected a close pass
+within seven updates. It used the positions already available at the
+decision. Across 1,527 casts on three separately drawn evaluation maps,
+145 targets died before the next marker. Adding the two projectile counts
+improved Brier score on each map (0.075 to 0.065, 0.073 to 0.053, and
+0.083 to 0.070). These are observed target lifetimes under the casting
+policy. Several actors can contribute damage during the same window.
+
+The same frozen estimate was checked at Fire Bolt starts with the same
+seven-update marker and thirteen-update lock. On the three evaluation
+maps, 27 of 209 targets died before the marker. Including already visible
+Charged Bolts improved the Brier score on each map. One map contributed
+only 17 starts and no early deaths. Target survival affects the useful
+primary damage of either spell. The comparison leaves damage to the rest
+of the pack and the cost of giving up a firing position unresolved.
+
+To repeat the fit, run `python tools/calibrate_bolt_survival.py --fit RUN1 RUN2 --test RUN3 --out report.json`
+with Normal fresh-character archives collected with `+yieldtrace` and
+`-ObserveAll`. Supply a separate archive and a distinct map seed for each
+entry. Both models weight maps equally. The report contains the fitted
+log-odds coefficients in the original feature units, held-out scores and
+counts of excluded observations. The recency input tracks same-context
+casts with a verified lock, including ones whose later outcome was censored.
+
+Discounting only the primary share of a standing Charged Bolt volley
+finished three of four development maps faster, with all eight campaigns
+credited. On six new maps the original policy finished all six and the
+discounted policy finished five. Of the five paired completions the latter
+was faster three times, with a median gain of 132.4 seconds. On the sixth
+map it aborted after four supply dead ends at level 12. Both arms recorded
+zero deaths. Giving Fire Bolt the same target-survival price added a median
+150.6 seconds relative to pricing Charged Bolt alone on the four development
+maps. The fitted estimate stays available for analysis.
+
+The opt-in `castclock` arm uses the current ordinary spell animation to
+price cast duration in the combat scorer. In four paired fresh starts,
+it reached Andariel four times and the original pricing reached her three
+times. Among the three paired completions it was faster once and slower
+twice, with a median of 34.5 seconds longer. Healing uses were 415 and
+416 across all assigned runs, respectively. Both arms had zero deaths.
+
+The `staffsteps` trial counts each modeled basic attack as one hit over
+the same 0.7 s used to price the melee candidate. Fractional spell-length
+steps can finish a fight between swings or consume the 30-action limit
+before the staff actually needs 30 blows. In two paired fresh starts both
+arms cleared Andariel. Whole swings gave the same quest time on 738512
+and took 444.7 seconds longer on 125006. On the latter map the first
+dispatch difference was taking a minor healing potion two updates earlier.
+The arm stays opt-in. Its duration is an estimate and its damage is
+conditional on connecting.
+
+The staff planner now quotes the fight once for both current life and
+the potion-assisted budget. On the first 355 game seconds of the Den
+replay on seed 125006, this reduced fight evaluations from 2,854 to 1,250
+and simulated action iterations from 20,999 to 7,729. All 2,374 command
+rows before the harness exit and all 8,884 common player frames matched.
+The harness ended one update earlier in the second run.
+
+Each combat decision shares its standing exposure estimate across candidate
+rows. It evaluates the chilled standing estimate when a row needs it.
+The native policy fixtures presented the same 1,755 rows to the scorer.
+Threat visits inside the lethality calculation fell from 4,431 to 903.
+On one stock-speed checkpoint, the 99th percentile of whole-wrapper time
+was 7.45 ms before sharing and 6.33 ms after. Neither run exceeded 16 ms
+in its one-minute window. All 250 command rows before the harness exit
+matched by native frame. Some observed player modes differed between runs.
+
+The fight estimate sums the mana of the attacks it selects. A basic swing
+costs zero, and each spell uses its own cost. The change corrected individual
+fight quotes on a fresh map. All observed player frames and requests matched
+the original policy on both fresh-map comparisons, through quest credit.
+
+Each candidate calculation reads a target's damage per bolt once per skill.
+In the native policy fixtures this reduced damage lookups from 2,118 to 580
+and preserved all 1,761 candidate rows. In two minutes at stock speed on
+checkpoint 459474, both arms issued the same 496 request and return rows
+before the harness exit. Whole-wrapper p99 fell from 8.17 to 6.32 ms.
+Peaks were 12.76 and 10.69 ms. These timings cover this checkpoint window.
+
+Static Field tests its radius between integer subtile positions, including
+the boundary. The combat model uses that geometry for a cast, the projected
+fight from a firing position, and lightning retaliation. These estimates
+use the observed poses and current target filters. Actors can move before
+the effect, and range alone cannot establish damage.
+
+Across three selected one-point Static Field replays this correction changed
+the first differing combat command at a measured radius boundary. One map
+went from a supply abort to confirmed quest credit. Across the nine remaining
+maps the corrected arm finished all nine. The previous arm had crashed on
+one map before acquiring Static Field. Of the eight paired completions, four
+were faster and four slower. Confirmed healing uses totaled 855 versus 874
+previously. These runs do not establish a generally faster leveling build.
+In paired two-minute boss-approach runs at stock pacing, 5,877 measured
+wrapper ticks stayed below 16 ms. The peaks were 11.20 ms with fractional
+range and 11.76 ms with integer range. The fights diverged during the run.
+
+In one stationary rank-one Static Field cast, nine monsters lost displayed
+life on the seventh update. All nine held their starting life through that
+update when offensive dispatch was withheld. One walked into the five-cell
+radius on the fourth update. The cast replay confirmed the effective rank
+and the ordinary client start. This is evidence for pricing motion through
+the action marker in this scene; casting can be interrupted in other fights.
+
+At stock pacing on checkpoint 958932, the original and adjusted range
+estimates each ran for two minutes with streamed observation output.
+Peak measured wrapper times were 9.33 and 7.62 ms across 5,952 frames.
+With file observations, the adjusted run had two town frames over 16 ms.
+The longer frame spent 121.88 ms flushing observations. These windows
+measure the harness, policy, and observation work together.
+
 Completed, recovery and death successors use their explicit continuations, not the head. The head
 is fitted or bounded against separately observed continuations and falls back to the incumbent
 outside its support. If the scorer later gains a batched multi-output form on a measured need, the
@@ -337,6 +577,347 @@ second dose adds rate or only duration is settled by a controlled replay before 
 changes.
 
 ### 3.6 Shield and supervisor
+
+The opt-in `flowcombat` pilot compares a cast with an executable escape prefix.
+The field uses current collision, occupancy and the supplied monsters' melee
+contact times. It prices losing the departure window by the reduction in
+exposure the step actually offers. The checked escape prefix deals zero
+damage during its walk. For a local retreat decision the controller can also
+score casting once and then walking the prefix when the observed cast lock
+fits strictly inside that window. That candidate pays for both actions and
+keeps the cast's mana cost. It requires complete local melee coverage, no
+observed missile lanes or ground hazards, and no modeled retaliation. Only
+the first action is issued. A monster already in ordinary hit recovery can
+contribute its conditional remaining animation time. Repeated stagger and
+future hit success are unknown. The unchanged incumbent is the comparison
+when the field is unavailable or there is no time left on the frame.
+
+The optional `recoverycast` trial uses `flowcombat` or `healingrace`. In a
+six-checkpoint trace, 43 movement requests on the first neutral update
+after player hit recovery entered run mode and reverted to neutral by
+the next update. A separate trace showed 58 spell or attack requests
+entering their animations on this transition. These observations describe
+client motion and leave the cause of the reset open.
+
+On that one update for the same game, player and area, a selected approach
+or step closer may yield to the highest ranked stationary action if it is
+a legal spell and scores above every ranked retreat. The cast still faces
+the checked escape comparison. Global dodges, elected escapes, potion use
+and emergency exits keep their priority. The trial adds no wait or resend.
+
+The optional `portalreflex` trial changes execution after the supervisor
+has already ordered an urgent trip to town. During hit recovery or a cast,
+the right skill can be unavailable even when a scroll works and the client
+accepts a portal click. With a clear cursor the pilot may ask for the
+scroll, then use the ordinary interaction on a portal within six subtiles.
+It still waits for a new portal, observes the just-portaled state and
+requires arrival in town. A pending request owns execution. The emergency
+deadline and chicken checks still preempt it. Other departures, distant
+approaches and return trips keep their readiness checks.
+
+A player can cross an open area boundary while opening the portal.
+The return area then follows the witnessed departure when the town end
+of the player's own portal confirms the same destination. A conflicting
+or absent destination leaves the original return check in force.
+
+The field records the native game frame alongside the Lua tick that
+supplied its monster and missile observations. Before sending a checked
+move, the executor verifies both clocks and checks that its current
+fractional position still selects the validated waypoint. At stock speed
+on seed 459474 the controller exercised seven retreat witnesses in 2,976
+measured ticks. The 99th percentile was 4.68 ms and the peak was 12.03 ms.
+
+The archived `contactrelease` trial priced walking out of melee reach even
+when the first contact was already possible. In two short replay pairs and
+four fresh Act I pairs, 434 additional comparisons changed one cast into
+a retreat. The client accepted the move, then cast Frost Nova two frames
+later before reaching the destination. That seed took 31.4 seconds longer
+to reach Andariel. The other three full runs had identical requests in
+both arms. The estimate used the two endpoint cells of each edge. A
+fractional approach to a diagonal waypoint can also cross a side cell.
+
+The strict contact batch follows those fractional crossings and can compare
+short steps in eight directions. In two developed checkpoints and a fresh
+Act I run on seed 821707, observing it preserved all 11,515 outgoing requests.
+Of 478 sampled cast decisions, 192 had a different leg that passed the live
+movement check. In 59, that leg opened enough modeled melee time for a cast
+that did not fit at the original escape endpoint. Only three of those 59 had
+no omitted ranged or out-of-window monsters, missile lanes or ground hazards.
+For the 35 newly opened windows in the fresh run with a comparable logged
+Charged Bolt shot, the median modeled volley on the stationary primary target
+fell from three bolts at the current position to zero at the alternative.
+The comparison excludes target motion, intervening actors and future shots.
+
+A second trial used the build's damage-by-distance estimate to price both
+firing positions. It required the step to reduce modeled contact exposure,
+leave room for the cast, preserve damage to the primary target, and improve
+total volley damage per second after paying for the walk. Across two short
+checkpoints and four full Act I runs, none of 582 queries offered a step
+meeting all those conditions. The trial supplies no evidence about the
+value of trading some damage for time to recover life.
+
+In 41 of those decisions she was injured with a potion already working.
+Ten offered a checked first step that gave up some damage to gain time
+outside modeled melee reach. Four single-decision replays took such a
+step. All four moves were accepted, two reached the requested center,
+and one made its next cast there. Neither branch entered hit recovery
+within five seconds in any pair. Life at five seconds matched in all
+four. The first cast marker came two to six updates later in three
+moving branches and was absent through five seconds in the fourth.
+All ten choices omitted at least one monster outside the local window.
+Reducing possible contact for a moving pack alone has yet to predict an
+HP gain in these fights.
+
+Across five fresh maps held out from fitting, a life dip during an ordinary
+13-update Charged Bolt lock occurred in 163 of 431 casts with an upcoming
+player-targeted A1/A2 animation marker and 195 of 1,824 casts without one.
+While injured with a healing potion active, the counts were 65/140 and
+43/316. These observations include every source of damage and healing.
+On four other maps, 16 of 1,234 casts while healing offered a short,
+checked step that moved outside a stationary attacker's modeled reach at
+its marker, including a one-update timing shift in either direction. We
+replayed the first eligible case on each of the three maps with coverage.
+In one pair the same swing reached its marker with the player inside
+reach at 71 HP while casting and outside reach at 75 HP after stepping.
+In the second pair the attacker died before the marker in both runs.
+In the third, the Den explorer superseded the accepted retreat the next
+update and the player remained in reach. The three pairs establish a
+mechanism for evasion. Damage attribution and its average benefit to
+campaign time remain open.
+
+Centering the common four-subtile waypoint limit removed its directional
+asymmetry. As a separate trial, it shortened two fresh Andariel runs, but
+the other two aborted after exhausting supplies. The existing selector
+therefore remains the execution contract for these experiments.
+
+The independent `lanefire` trial samples tracked missile lanes at the actual
+firing position offered by a close-range Charged Bolt move. This includes a
+shorter approach when a monster blocks the preferred cell. The combat scorer
+prices that endpoint with its existing missile exposure feature. Missile
+travel time and exposure along the approach are outside this estimate.
+Across five paired fresh starts, the change saved a median 11:12 to confirmed
+Andariel credit. Emergency exits fell from 21 to 10 in total, with zero deaths
+in either arm. One map took 8:49 longer. The two separately selected maps
+improved by 11:12 and 13:30 over flow alone; their plain-pilot controls had
+fewer emergency exits than either missile-aware run. The trial stays opt-in.
+
+On four additional fresh maps, plain pilot and the combined flow and missile
+policy both reached Andariel four times, with 14 and 13 emergency exits
+respectively and zero deaths. The combined policy was faster on two maps
+and slower on two. Applying missile pricing alone finished all four with
+13 emergency exits, improving three paired times and adding 977 seconds on
+the fourth. Flow alone finished three and exhausted supplies on one map.
+The four plain runs confirmed 494 healing and 682 mana potion uses. Missile
+pricing alone used 377 and 540, with 362 healing and 529 mana purchases.
+Plain pilot bought 476 and 658. Pricing a lone target's remaining life in
+the close-for-bolt decision then saved three more healing doses across the
+four runs, used 94 more mana doses, and took longer on three maps.
+
+Six more maps were drawn before the next missile-pricing comparison. Both
+arms earned all six quest credits with zero deaths. Pricing the proposed
+firing position improved two times and slowed four, with a paired median
+of 134.5 seconds longer. Healing uses rose from 664 to 705, mana uses from
+965 to 1,029, and emergency exits from 14 to 19. The component remains
+experimental. Its initial supply saving did not repeat on these maps.
+
+Removing just the flow field's ranking vote preserved the footprint checks.
+Across eight flow runs on these maps, 660 comparisons produced twelve rank
+changes. Replaying each change in isolation gave the same life at two
+seconds in ten pairs. On two different Nova decisions the retreat left her
+16 life below the casting branch and 34 life above it, respectively.
+Both started during potion delivery. Nine of the twelve decisions came
+from one map, and decisions from the same run share later events.
+
+The reverse experiment sampled one retained cast per map with a healing
+potion active and one without. All eight alternate moves were accepted
+at the selected frame. At two seconds, the retreat branch had the same
+life four times, two points less three times, and eleven points more
+once. The largest gain occurred during healing. Neither branch entered
+hit recovery during those eight two-second comparisons.
+
+In the 83-second Catacombs 3 incident on seed 878405, all 40 follow-up moves
+that traveled at least half a subtile back toward the dodge origin advanced
+toward the trip waypoint. Replaying the observed movement prefix against
+the same observed projectiles, delaying departure by one to five updates
+could avoid a close approach on five of the 85 travel resumptions and
+introduce one on fifteen others.
+Missile disappearance censored 32 to 49 of the 85 comparisons per delay.
+These distances identify a travel handoff worth improving. They do not
+establish damage prevented by waiting.
+
+At 45 of the 83 direct travel resumptions in that visit, the sorceress was
+still progressing on her accepted dodge. In one isolated replay, letting
+that dodge finish delayed the warp move by two updates. The same missile
+passed 3.15 subtiles from her at the second update versus 1.42 when travel
+resumed immediately. Both branches still had 103 HP. The dodge branch
+reached Catacombs 4 54.4 seconds sooner and earned quest credit 7.8 seconds
+later. Geometry and progress can favor different actions within one leg.
+
+At game 10 frame 8110 in that visit, the sorceress had mana and line of sight
+to cast Charged Bolt at Afflicted 137. Replacing that single dodge with the
+standing cast matched all 16,426 preceding command records. The cast began
+one update later and hit recovery interrupted it at +3, before its +7 action
+marker. No new player volley appeared. The dodge also entered hit recovery,
+at +6. At +25 both branches had the same life and mana. The cast branch
+eventually earned quest credit 47.7 seconds earlier. This case measures a
+lost firing opportunity directly; attributing the interruption to a specific
+missile would require a source-linked receipt.
+
+Across eight other observed maps, 2,994 standing Charged Bolt casts reached
+their client marker and 15 entered hit recovery strictly before it. None
+of the captured monster-owned missiles on those maps belonged to class 2,
+the class seen near the interrupted Catacombs cast. A track moving toward
+the sorceress was visible before 3 of the 15 interruptions and 564 of the
+2,987 releases with complete decision snapshots. Those observations do
+not support using the presence of an approaching missile as a cast veto.
+
+One replay changed the progress term only during that corridor visit,
+after matching the first 15,512 command records. Rewarding distance gained
+toward the active waypoint gave a different first dodge and reduced movement
+requests. Over the same 48.84 seconds the minimum life fell from 94 to 56.
+Both branches used seven healing and two mana potions. The changed branch
+went to town and reached Catacombs 4 16.72 seconds later. Its eventual quest
+credit came 37.32 seconds sooner. Over five whole-run pairs the waypoint
+term gave two faster finishes, two slower finishes and one supply abort.
+
+The archived `freshlanes` experiment rescored standing and every destination
+from the same current missile samples. It improved two of five paired fresh
+starts against `lanefire`. The median run took 603.4 seconds longer and
+emergency exits rose from 10 to 18. All ten runs reached Andariel without a
+death. The geometric score for a whole projected lane does not describe when
+the character and missile will occupy the same part of that lane.
+
+The archived `carrymana` trial included one spare carried dose in the mana
+available to the two scarcity terms. Across five matched fresh starts it
+completed four, with 18 emergency exits. The current-pool control completed
+all five with seven emergency exits. Both arms recorded zero deaths.
+
+The separate `healingrace` trial uses the same flow controller. It measures
+net life loss during a full second of continuous healing in the field. Both
+halves must show a decline. The next legal cast keeps its offensive tempo.
+On three fresh development seeds, discounting it by the previous second's
+GetHit occupancy increased time to Andariel by 5:35, 7:38 and 11:41.
+The window resets across gaps, area or player changes, maximum-life changes,
+and ticks without a nearby threat. A missile lane or ground fire in the
+window preserves the life observations, but the trial then assigns no
+reduction of those losses to moving away from melee. Emergency decisions
+still run in the supervisor.
+
+For each legal choice the trial estimates loss until the visible pack dies
+or the existing three-second horizon ends, whichever comes first. It charges
+the observed net loss rate throughout the initial cast or walk, then scales
+it by modeled pressure at the resulting position. An authored ReLU charges
+loss beyond the life available above the current close-pack or single-threat
+exit floor. Future healing, pressure and outgoing damage are held assumptions.
+The penalty uses the existing heavy-exposure slope in policy score units.
+
+The independent `retreatowner` arm defers farm exploration after reflexes
+when an ordinary combat retreat has an exact coordinate-move receipt and
+current motion proves another consecutive frame of progress. It checks the
+game, player, area, motion mode, collision revision, waypoint context, and
+absence of a competing native target or queued action. The path's crossed-cell
+recording flag can toggle as the same waypoint gets closer. Losing the
+engagement can leave the native retreat running. A farm transition, changed or unknown
+motion, arrival, or a frame without progress releases the claim. Emergency,
+dodge and renewed combat decisions keep their normal order. The arm can be
+combined with `flowcombat` or `healingrace`.
+
+The tactical movement watchdog can settle an ordinary accepted coordinate
+request when a later observation finds her at its exact center. It checks
+player and area identity, current motion and competing actions. Hit recovery
+at the center can delay settlement until neutral. Reaching the center
+establishes the observed position. The client may have taken a different
+route to get there.
+
+Across four previously unused maps, this change reduced reported stalls
+from 63 to 36. The old runs had 27 stalls with a continuous neutral pose
+at the requested center and no intervening request. The corrected runs
+had zero under that same check. All eight runs credited Andariel with zero deaths. Two pairs
+finished sooner, one had identical commands, and one finished 347.1 game
+seconds later. The median paired saving was 37 seconds. Confirmed health
+potion uses fell from 385 to 367, while emergency exits rose from six to
+nine. A completed leg releases its watchdog. Whether the next approach is
+worth taking remains a combat decision.
+
+In a separate two-minute stock-speed comparison on seed 459474, the
+uncorrected and corrected controllers took 4.48 and 4.45 ms at the 99th
+percentile of observed wrapper ticks. The peaks were 10.62 and 6.74 ms
+across 5,951 ticks. Those runs covered the integer endpoint correction.
+
+The Den-wide extension of `retreatowner` was withdrawn after four
+independent matched replays. It let an accepted retreat continue before
+an elective hunt on three seeds. Andariel credit arrived later on each
+of those three by 181.4, 29.9 and 2,911.8 game seconds. The fourth pair
+matched through quest credit. On seed 324020 the guarded run needed a
+second Den attempt and had five chickens versus one. All eight runs
+credited Andariel with no deaths. The receipt proves the native route is
+still advancing. Choosing whether to keep retreating or re-engage also
+requires comparing the current fight and the next position.
+
+A checked retreat can supply its existing exact receipt to this same
+ownership check. In a paired replay on seed 311584, a potion was active
+when the checked retreat started. The original farm hunt replaced it one
+update later. With the guard, the sorceress reached the requested center
+seven updates after dispatch and was free to act on the next update.
+After two seconds she had 100 HP versus 86, with identical XP. Neither
+branch entered hit recovery during the comparison.
+
+With `andyfinish`, the same motion proof defers the elective `hunt:andariel`
+move after reflexes. Boss engagement and busy reflexes can advance the proof
+while the leg is still progressing. Quest handling, town recovery, luring,
+and renewed combat retain priority. In seed 345177's flow run, game 6 frames
+11747–11831 had 13 accepted hunts immediately after an accepted ordinary
+retreat on the preceding frame. Those earlier commands did not capture
+the exact receipts this guard requires. A matched replay that observed
+receipts in both arms reproduced the first conflict. Both asked for the
+retreat at frame 11747. The control hunted at 11748; the guarded hunt resumed
+at 11756. Enabling the guard throughout the boss state brought quest credit forward
+15:48 and reduced chickens from six to three on that map. With retreat
+ownership enabled in farming too, both runs took 37:55 with one chicken.
+
+The independent `potionkite` arm applies to elective exploration in the current
+farm area. A client life drop across consecutive frames of active potion healing
+near ranged enemies starts recovery when repeating the recent net decline
+would reach a burst or low-life emergency threshold. The supervisor supplies its
+existing peak-life window. Recovery aims for the life immediately before the
+qualifying drop. Later drops can extend recovery without lowering the goal. Reaching
+the goal, losing the healing effect or ranged threat, or interrupting the farm
+context releases the arm. The life drop establishes pressure without attributing
+it to a particular attacker.
+
+After emergency, dodge and combat reflexes, the arm can hold stationary cover
+outside nearby monsters' modeled reach with no projected missile lanes, or choose among eight three-cell straight legs.
+Native coordinate-footprint and risk checks admit each leg. To start a strafe
+in the open, its endpoint must break a shooter sight line or reduce measured
+missile-lane exposure. Subsequent steps can maintain that advantage. Fewer shooter lines
+take precedence over faster transverse travel. These checks use loaded client
+collision and ranged monsters within 32 subtiles. The native sight check treats
+unloaded space as blocked. Existing movement under cover continues. If combat
+or exploration has already relieved the pressure before the first accepted
+strafe, those actions keep control. Renewed pressure during the same ongoing
+episode retains the outstanding HP goal. The arm yields on unsupported
+captures or an exhausted shared frame deadline. An existing active path must
+belong to the elective explorer or to a verified strafe that is still progressing.
+Logs mark episode start, first send and release with counts and cause.
+
+The arm remains opt-in. In four held-out Den-to-level-12 pairs, three splits
+matched. On the fourth map the pilot recovered from 54 HP and earned 1,215 XP
+in a game the incumbent left within 3.28 seconds. Across the full split on that
+map, the pilot took 193.9 seconds longer and used 18 more healing potions.
+
+`level12+kiterestock` includes `potionkite` and adds a reset through `save_exit`
+on the frame the current farm healing episode reaches its HP goal after a
+verified strafe. It applies only to levelling in the current farm area, when
+there are zero carried healing or rejuvenation doses and carried plus stashed
+gold can buy an ordinary healing potion. It respects the campaign's town-heal
+rule and excludes gold recovery and boss supply staging. Emergency handling,
+dodge, combat and existing interaction owners keep their turns. Recovery that
+yields to another owner expires that frame.
+
+`level12+routebalance` starts the balanced potion purchase order once the Den
+has credit. When the wallet cannot afford both target stocks, the shop can
+fill the more depleted healing reserve before buying surplus mana. It uses
+the existing portal and potion minima and the settled vendor receipts.
 
 - **v0, from the first frame of M0:** the incumbent validators, emergency owner, reflexes and
   executable fallback, unchanged. Identity, readiness, collision, known hazards, commitment and

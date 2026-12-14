@@ -5761,6 +5761,18 @@ do -- Rogue purchases retain their item and balance proof across the shopping de
   act={equip_action=function(item,slot) return item==shelf and slot==4 and 1 or 0 end}
   gear.hireling_figures=function(item) return {damage=item and item.damage or 0} end
   gear.hireling_compare=function(a,b) return a.damage-b.damage,'damage' end
+  do
+    local m=machine()
+    shop=false
+    m.elapsed=function() return 0 end
+    states.rogue_shop.enter(m)
+    m.data.talker={talk=function(_,_,name,retry)
+      assert(name=='Charsi' and retry)
+      return nil,'no answer'
+    end}
+    assert(states.rogue_shop.tick(m)=='decide' and m.data.rogue_shopped and buys==0,
+      'an unanswered visit ends optional Rogue shopping without claiming a purchase')
+  end
   local function fresh()
     inventory={}; shop=true; me.gold,me.stash_gold=10000,5000
     local m=machine(); local started=t

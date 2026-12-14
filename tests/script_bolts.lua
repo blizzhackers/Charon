@@ -68,10 +68,41 @@ if policy and policy.bolt_contacts then
     end
   end
   local origin={x=0,y=0}
+  local aim=policy.bolt_aim(origin,{{x=4,y=0}},1)
+  assert(aim and aim.x==5 and aim.y==0 and aim.primary==1 and aim.direct_primary==0)
+  assert(not policy.bolt_aim(origin,{{x=4,y=0},{x=1,y=0}},7,true),'competing victims take the bolt first')
+  assert(not pcall(policy.bolt_aim,origin,{origin},25))
+  assert(not pcall(policy.bolt_aim,origin,{origin},2,1))
+  assert(not pcall(policy.bolt_aim,origin,{{x=65536,y=0}},2))
+  local cell = policy.bolt_aim_cells
+  local a = cell({x=100,y=100},{{x=103,y=101,size_x=2}},7)
+  assert(a.x==106 and a.y==104 and a.direct_primary==4 and a.primary==5)
+  assert(not cell({x=100,y=100},{{x=103,y=101,size_x=3}},7))
+  local intercept=policy.bolt_intercept
+  local here={x=100.5,y=100.5}
+  local victims={{x=103.2,y=101.8,size_x=2}}
+  local held={release=7,dx=0,dy=0,points={}}
+  local best=assert(intercept(here,victims,7,held))
+  assert(best.primary>best.direct_primary and best.direct_primary==4)
+  assert(math.abs(best.x-103)<=6 and math.abs(best.y-101)<=6)
+  held.max_ms=0
+  local expired,reason=intercept(here,victims,7,held)
+  assert(not expired and reason=='budget')
+  for _,invalid in ipairs{{release=0,dx=0,dy=0,max_ms=0},{release=17,dx=0,dy=0},
+    {release=7,dx=0/0,dy=0},{release=7,dx=0,dy=0,max_ms=17},
+    {release=7,dx=0,dy=0,points={[2]=origin}},{release=7,dx=0,dy=0,points={origin,origin,origin,origin}},
+    {release=7,dx=0,dy=0,points={{x=1.1,y=0}},max_ms=0}} do
+    assert(not pcall(intercept,here,victims,7,invalid))
+  end
+  assert(not pcall(cell,origin,{{x=4,y=0}},1))
+  for _,width in ipairs{0,1,2.5,4,'3',false,0/0} do
+    assert(not pcall(cell,origin,{{x=4,y=0,size_x=2},{x=2,y=0,size_x=width}},1))
+  end
   for _,args in ipairs({{origin,{},1},{origin,{origin},129},{origin,{origin},0.5},
     {origin,{[2]=origin},1},{origin,{{x=0/0,y=0}},1},{origin,{{x=2147483648,y=0}},1},
     {origin,{{x=0,y='0'}},1},{origin,{origin,bad=origin},1}}) do
     assert(not pcall(policy.bolt_contacts,unpack(args)),'invalid native contacts accepted')
+    assert(not pcall(policy.bolt_aim,unpack(args)),'invalid native aim accepted')
   end
   -- An extra competing victim beyond the native limit must not be discarded.
   local others={}

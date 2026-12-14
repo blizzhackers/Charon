@@ -42,7 +42,11 @@ return {
         m.data.rogue_shopped = true
         return RAVEN.close(m, 'decide', m:elapsed() > 30000 and 'Rogue shopping deadline reached' or 'Charsi not reached')
       end
-      local charsi = m.data.talker:talk(me, 'Charsi')
+      local charsi, missed = m.data.talker:talk(me, 'Charsi', true)
+      if missed then
+        m.data.rogue_shopped = true
+        return RAVEN.close(m, 'decide', 'Charsi did not answer (' .. missed .. ')')
+      end
       if not charsi then return end
       if not game.ui('npc_shop') then
         if now() - (m.data.trade_at or 0) >= 500 then

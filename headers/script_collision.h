@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 namespace ScriptMap {
 
@@ -51,6 +52,35 @@ inline uint16_t LiveOccupancy(uint16_t collision, uint16_t own, uint16_t others)
     // Mirror native AND-NOT departure, restoring observed shared contributors.
     // Unobserved overlapping ownership cannot be recovered from an OR-ed grid.
     return ((collision & ~own) | (others & own)) & ActorMask;
+}
+
+// Pattern 1 at 0x64D94E: the center and its four orthogonal neighbors, tested
+// with the player's move mask after 0x649B07 removes her collision.
+template<class ReadLive>
+bool CoordinateFootprintBlocked(int x, int y, const ActorFootprint& own, uint16_t sharedCenter, ReadLive read) {
+    const auto blocked = [&](int cx, int cy) {
+        uint16_t bits = read(cx,cy);
+        if (cx == own.x && cy == own.y) {
+            const uint16_t self = ActorCollisionAt(own,cx,cy);
+            bits = StaticCollision(bits) | LiveOccupancy(bits,self,sharedCenter);
+        }
+        return (bits & BlockMask) != 0;
+    };
+    return blocked(x,y) || blocked(x-1,y) || blocked(x+1,y) || blocked(x,y-1) || blocked(x,y+1);
+}
+
+// A single observed blocker suffices. Clearance requires every cell.
+template<class ReadLive>
+std::optional<bool> KnownCoordinateFootprintBlocked(int x, int y, const ActorFootprint& own,
+    uint16_t sharedCenter, ReadLive read) {
+    bool complete = true;
+    const bool blocked = CoordinateFootprintBlocked(x,y,own,sharedCenter,[&](int cx, int cy) {
+        const auto bits = read(cx,cy);
+        if (!bits) complete = false;
+        return bits.value_or(0);
+    });
+    if (!blocked && !complete) return {};
+    return blocked;
 }
 
 }

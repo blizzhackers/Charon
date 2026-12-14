@@ -53,6 +53,16 @@ bool Deterministic() {
     return on;
 }
 
+bool FixedSeedSequence() {
+    // Preserve the historical training default. An explicit zero leaves -seed
+    // alone on every game even when replaying with deterministic clocks.
+    static const bool on = [] {
+        const std::wstring choice = CharonOption(L"-fixedseedsequence", L"CHARON_FIXED_SEED_SEQUENCE");
+        return choice.empty() ? Deterministic() : choice != L"0";
+    }();
+    return on;
+}
+
 bool Headless() {
     static const bool on = SwitchOption(L"-headless", L"CHARON_HEADLESS");
     return on;
@@ -61,6 +71,11 @@ bool Headless() {
 bool ScriptDriven() {
     static const bool driven = !CharonOption(L"-oogscript", nullptr).empty();
     return driven;
+}
+
+bool WatchScript() {
+    static const bool watch = ScriptDriven() && !Headless() && SwitchOption(L"-watch", L"CHARON_WATCH");
+    return watch;
 }
 
 namespace {

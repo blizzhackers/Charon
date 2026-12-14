@@ -75,10 +75,304 @@ local function selected(c,me,target,global)
   return actions[i],actions,rows
 end
 local function feature(c,row,name) return c.neural.scorer:get(row,name) end
+do
+  local native,cells=policy.bolt_aim,policy.bolt_aim_cells
+  for _,sample in ipairs{{true},{false},{true,2},{false,3},{true,1}} do
+    local clear,width=sample[1],sample[2]
+    local c,me,enemies,calls=scenario{enemies={{x=3,y=0}},build={range=7,element='lightning',ground_bolt=true,
+      cell_bolt=width~=nil}}
+    enemies[1].size_x=width
+    local decision=c.neural:decide(c,me,enemies[1],false)
+    assert(decision.action.name=='Charged Bolt')
+    local point
+    local function choose(from,targets,count,closing)
+      assert(from==me and targets[1]==enemies[1] and count==6 and closing)
+      return {x=5,y=1,primary=4,others=0,direct_primary=2,direct_others=0}
+    end
+    local function unexpected() error('wrong Charged Bolt geometry') end
+    local sized=width==2 or width==3
+    policy.bolt_aim=sized and unexpected or choose
+    policy.bolt_aim_cells=sized and choose or unexpected
+    map.line_of_sight=function(_,_,x,y) return clear or x~=5 or y~=1 end
+    act.cast=function(hand,x,y) assert(hand=='right' and x==5 and y==1); point=true; return {started=true} end
+    assert(c.neural:execute(c,me,enemies[1],decision))
+    assert((point or false)==clear and calls.casts==(clear and 0 or 1),'blocked ground clicks retain the unit cast')
+    policy.bolt_aim,policy.bolt_aim_cells=native,cells
+  end
+end
+do
+  local aim,intercept=policy.bolt_aim,policy.bolt_intercept
+  for _,case in ipairs{'moving','hold','stale','blocked','budget','unknown'} do
+    local c,me,units,calls=scenario{enemies={{x=3,y=0}},build={range=7,element='lightning',
+      ground_bolt=true,intercept_bolt=true}}
+    local target=units[1]
+    target.mode,target.size_x=case=='hold' and 3 or 2,case=='unknown' and 1 or 2
+    local decision=c.neural:decide(c,me,target,false)
+    assert(decision.action.name=='Charged Bolt')
+    game.cast_animation=function(id)
+      assert(id==38)
+      return {client_passes=13,speed256=256,markers={{kind=1,frame=7}}}
+    end
+    game.monster_motion=function(id,count)
+      assert(case~='hold' and case~='unknown' and count==3 and id==1)
+      return {active=true,id=1,class_id=1,game_id=1,area=2,mode=2,x=3,y=0,
+        frame=charon.frame()-(case=='stale' and 1 or 0),step_scale=1024,velocity=1024,
+        direction_x4096=-4096,direction_y4096=0,points={{x=1,y=0}}}
+    end
+    local ground,chosen=false,0
+    policy.bolt_aim=function()
+      assert(case=='stale' or case=='unknown')
+      chosen=chosen+1
+    end
+    policy.bolt_intercept=function(from,targets,n,course)
+      chosen=chosen+1
+      assert(from==me and targets[1]==target and n==6 and course.release==7)
+      assert(course.dy==0 and course.dx==(case=='hold' and 0 or -0.25))
+      assert(case=='hold' or course.points[1].x==1)
+      if case=='budget' then return nil,'budget' end
+      return {x=5,y=1,primary=4,others=0,direct_primary=2,direct_others=0}
+    end
+    act.cast=function(hand,x,y) assert(hand=='right' and x==5 and y==1);ground=true;return {started=true} end
+    map.line_of_sight=function(_,_,x,y) return case~='blocked' or x~=5 or y~=1 end
+    assert(c.neural:execute(c,me,target,decision))
+    assert(chosen==1 and calls.moves==0)
+    assert(ground==(case=='moving' or case=='hold') and calls.casts==(ground and 0 or 1))
+  end
+  policy.bolt_aim,policy.bolt_intercept=aim,intercept
+end
+do
+  local c,me,enemies=scenario{enemies={{x=-4.5,y=0}},speed=9}
+  local u,h=enemies[1],{x=2,y=0}
+  me.mode=3
+  assert(c.neural.outruns(me,u,h) and not c.neural.outruns(me,u,{x=0,y=-2}))
+  assert(not c.neural.outruns(me,u,{x=-2,y=0}))
+  me.mode=2
+  assert(not c.neural.outruns(me,u,h),'walking cannot open the same gap')
+  me.mode,u.enchants=3,{6}
+  assert(not c.neural.outruns(me,u,h),'Extra Fast matters in pursuit')
+  u.enchants,u.ranged=nil,true
+  assert(not c.neural.outruns(me,u,h))
+  u.ranged,u.x,u.y=false,0,9
+  assert(c.neural.outruns(me,u,h),'a lateral pack outside its interception cone cannot catch her')
+  u.x=8
+  assert(not c.neural.outruns(me,u,h),'crossing the cone can put a lateral pack in contact')
+  assert(not c.neural.outruns(me,u,{x=0,y=0}))
+end
+do
+  local c,me,enemies,_,advance=scenario{enemies={{x=4.5,y=0}}}
+  local find,seen=map.safe_spot,{}
+  map.safe_spot=function(o) seen[#seen+1]=o; return find(o) end
+  c.route_goal={x=7.5,y=3.5}
+  c.neural:routes(c,me,enemies[1],6)
+  assert(#seen>0)
+  for _,o in ipairs(seen) do assert(o.progress_goal==c.route_goal and o.heading_weight>0 and not o.heading) end
+  advance(1000)
+  local heading={x=1,y=0}
+  c.neural:routes(c,me,nil,nil,heading)
+  assert(seen[#seen].heading==heading and not seen[#seen].progress_goal,'the live dodge direction takes priority')
+end
+do
+  local stamina=require 'lib.stamina'
+  local c,me,enemies=scenario{enemies={{x=4.5,y=0}}}
+  local find,pace=map.safe_spot
+  map.safe_spot=function(options) pace=options.pace; return find(options) end
+  assert(not stamina.walk(me))
+  me.stamina=19
+  c.neural:candidates(c,me,enemies[1],false)
+  assert(pace==9.4 and not stamina.walking(), 'the first walking leg is priced without committing the gait')
+  assert(stamina.walk(me))
+  me.stamina=61
+  c.neural:candidates(c,me,enemies[1],false)
+  assert(pace==14.1 and stamina.walking(), 'the first running leg is priced without committing the gait')
+  assert(not stamina.walk(me))
+end
+
+do
+  local function check(actual,expected)
+    assert(math.abs(actual-expected)<1e-8,string.format('castclock: %.9f ~= %.9f',actual,expected))
+  end
+  local function rows(c,me,target,global)
+    local actions,features=c.neural:candidates(c,me,target,global)
+    local by_name={}
+    for i,a in ipairs(actions) do by_name[a.name]={action=a,tempo=feature(c,features[i],'tempo')} end
+    return by_name
+  end
+  local build={range=7,element='lightning',cast_clock=true}
+  local skills={
+    {name='Fire Bolt',id=36,level=1,mana=5,usable=true,damage=40},
+    {name='Ice Bolt',id=39,level=1,mana=5,usable=true,damage=50},
+  }
+  local approach={found=true,x=3,y=0,path={{x=3,y=0}},danger_here=0,danger_there=0,hazard_there=0}
+  local c,me,targets,calls=scenario{build=build,skills=skills,spot=approach}
+  local reads,passes=0,10
+  game.cast_animation=function(id,owner)
+    assert(id==36 and (owner==nil or owner==-1),'only supported natural player skills are queried')
+    reads=reads+1
+    return passes and {client_passes=passes}
+  end
+  rows(c,me,targets[1],true)
+  assert(reads==0,'a global movement-only check must not read cast animations')
+
+  local timed=rows(c,me,targets[1])
+  assert(reads==1 and calls.casts==0 and calls.moves==0)
+  check(timed['Fire Bolt'].action.seconds,0.4)
+  check(timed['Fire Bolt'].tempo,1)
+  check(timed['Ice Bolt'].action.seconds,0.55)
+  check(timed['Ice Bolt'].tempo,50/0.55/(40/0.4))
+  check(timed.approach.tempo,1-timed.approach.action.seconds/3)
+
+  passes=20
+  local slower=rows(c,me,targets[1])
+  assert(reads==2,'a new decision must observe changed cast timing even in the same frame')
+  check(slower['Fire Bolt'].action.seconds,0.8)
+  check(slower['Ice Bolt'].tempo,1)
+  check(slower.approach.tempo,1-slower.approach.action.seconds/3)
+
+  passes=nil
+  local unavailable=rows(c,me,targets[1])
+  assert(reads==3,'cache an unavailable result for the whole decision')
+  check(unavailable['Fire Bolt'].action.seconds,0.55)
+  local wall=9
+  c.neural.forecast_deadline=10
+  charon.wall=function() return wall end
+  game.cast_animation=function() reads=reads+1; wall=10; return {client_passes=10} end
+  local late=rows(c,me,targets[1])
+  assert(reads==4,'one lookup may cross the immediate deadline')
+  check(late['Fire Bolt'].action.seconds,0.55)
+  rows(c,me,targets[1])
+  assert(reads==4,'a decision past its immediate deadline must skip the lookup')
+  c.build={range=7,element='lightning'}
+  c.neural.forecast_deadline=nil
+  rows(c,me,targets[1])
+  assert(reads==4,'the incumbent must never query cast animations')
+
+  c,me,targets=scenario{build=build,skills={},melee=true,enemies={{x=2,y=0}},hit=4}
+  game.cast_animation=function() error('pure melee must not query cast animations') end
+  check(rows(c,me,targets[1]).melee.action.seconds,0.7)
+
+  c,me,targets=scenario{build=build,hit=4,enemies={{x=3,y=0,boss=true}},skills={
+    {name='Fire Bolt',id=36,level=1,mana=5,usable=true,damage=15},
+    {name='Static Field',id=42,level=1,mana=5,usable=true},
+    {name='Frost Nova',id=44,level=1,mana=5,usable=true},
+  }}
+  local counts={}
+  game.cast_animation=function(id)
+    counts[id]=(counts[id] or 0)+1
+    return {client_passes=id==42 and 20 or 10}
+  end
+  local duel=rows(c,me,targets[1])
+  check(duel['Static Field'].action.seconds,0.8)
+  check(duel['Frost Nova'].action.seconds,0.4)
+  check(c.neural.stay,1-value.harm(targets[1],me)*(2*0.8+4*0.4)*1.25/me.life)
+  assert(counts[36]==1 and counts[42]==1 and counts[44]==1,'outlast and cast rows share the decision reads')
+
+  c,me,targets=scenario{build={range=7,element='lightning',cast_clock=true,trade=true},speed=2,
+    enemies={{x=8,y=0}},spot=approach}
+  local safe_spot=map.safe_spot
+  local search_range,trade_seconds,trade_searches
+  trade_searches=0
+  map.safe_spot=function(options)
+    if options.target then search_range=options.range end
+    if options.volley then
+      trade_seconds=options.volley.seconds
+      trade_searches=trade_searches+1
+    end
+    return safe_spot(options)
+  end
+  passes=10
+  game.cast_animation=function() return passes and {client_passes=passes} end
+  local fanned=rows(c,me,targets[1])
+  local walking=fanned.approach.action.seconds
+  local landed=5-2*1.17*(walking+0.4)
+  local landing=c.neural.volley_landing
+  local entry={spread=2.5}
+  check(fanned.approach.tempo,landing(entry,landed)/landing(entry,2.5)*(1-walking/3))
+  check(search_range,3.5+2*1.17*0.4)
+  check(trade_seconds,0.4)
+  rows(c,me,targets[1])
+  assert(trade_searches==1,'reuse trade geometry while the observed cast duration matches')
+  passes=nil
+  rows(c,me,targets[1])
+  assert(trade_searches==2,'an unavailable timing cannot reuse a trade priced with it')
+  check(search_range,3.5+2*1.17*0.55)
+  check(trade_seconds,0.55)
+end
+do
+  local original_life=value.life
+  value.life=function(unit) return unit and unit.fixture_hp or original_life(unit) end
+  local function staff_at(x,hp,hit,enabled,skills)
+    local c,me,enemies=scenario{build={range=7,whole_staff_swings=enabled},melee=true,hit=hit,mana=0,life=51,skills=skills or {},
+      enemies={{x=x,y=0,fixture_hp=hp}}}
+    local _,actions=selected(c,me,enemies[1])
+    for _,action in ipairs(actions) do
+      if action.name=='melee' then
+        assert(action.damage==12 and action.seconds==0.7)
+        return c.neural.stay,c.neural.stay_mana,value.harm(enemies[1],me)
+      end
+    end
+    error('fixture must admit a basic staff attack')
+  end
+  local stay,mana,incoming=staff_at(0,100,4,true)
+  assert(incoming>0 and mana==0 and math.abs(stay-(1-incoming*9*0.7*1.25/51))<1e-8,
+    '100 HP at 12 damage takes nine complete staff swings, priced at 0.7 seconds each')
+  for _,enabled in ipairs{false,true} do
+    for _,skills in ipairs{{},{{name='Static Field',id=42,level=1,mana=9,usable=true}}} do
+      assert(staff_at(0,100,4,enabled,skills)==staff_at(0.01,100,4,enabled,skills),
+        'an overlapping monster cannot introduce unavailable Static Field')
+    end
+  end
+  local old=staff_at(0,100,4)
+  assert(math.abs(old-(1-incoming*11*0.55*1.25/51))<1e-8,'default estimate uses the original DPS time step')
+  local limit,_,at_limit=staff_at(0,360,1,true)
+  assert(limit>0 and math.abs(limit-(1-at_limit*30*0.7*1.25/51))<1e-8,
+    'the staff cap admits exactly thirty complete hits')
+  assert(staff_at(0,362,1,true)==0,'a result requiring a thirty-first hit must fail the standing estimate')
+  value.life=original_life
+end
+do
+  local c,me,enemies,calls=scenario{}
+  local target=enemies[1]
+  local aimed,detours=0,0
+  local safe_spot=map.safe_spot
+  map.safe_spot=function(options)
+    if options.target then aimed=aimed+1 end
+    return safe_spot(options)
+  end
+  c.neural.detour=function() detours=detours+1 end
+  c.neural:candidates(c,me,target,true)
+  assert(calls.searches==1 and aimed==0 and detours==0,
+    'a global dodge with a known monster must only search for escape')
+  c.neural:candidates(c,me,target,false)
+  assert(aimed==1 and detours==1,
+    'the following fight must still plan an approach to that monster')
+end
 local function names(actions)
   local result={}
   for _,a in ipairs(actions) do result[a.name]=true end
   return result
+end
+do
+  -- The range correction changes a solitary fallback cast at its admission
+  -- boundary. A computed volley from the same position supplies its own hits.
+  local yield=require 'pilot.volley_yield'
+  local function vote(gain)
+    local c,me,targets=scenario{enemies={{x=6.5,y=0,ranged=true}}}
+    c.neural.volley_landing=yield.landing(c.neural.volley_landing,{range_gain=gain})
+    local winner,actions=selected(c,me,targets[1])
+    for _,action in ipairs(actions) do
+      if action.name=='Charged Bolt' then return winner.name,action.target_damage end
+    end
+    return winner.name
+  end
+  local lower,low_damage=vote(-0.045)
+  local higher,high_damage=vote(0.045)
+  assert(lower~='Charged Bolt' and not low_damage and higher=='Charged Bolt' and high_damage>0)
+  local saved=bolts.volley
+  bolts.volley=function() return 1,0 end
+  local _,exact_low=vote(-0.045)
+  local _,exact_high=vote(0.045)
+  bolts.volley=saved
+  assert(exact_low and exact_low==exact_high)
 end
 do
   for _,life in ipairs{100,45} do
@@ -449,6 +743,27 @@ do
   assert(selected(c,me,enemies[1]).name=='Charged Bolt','best damage per cast should win')
 end
 do
+  -- A portal return can leave a live, selectable monster at zero client life.
+  -- The boss was still charging the player in the recorded encounter.
+  local c,me,enemies,calls=scenario{enemies={{x=3,y=0}},skills={
+    {name='Charged Bolt',id=38,level=5,mana=5,usable=true,damage=2.5},
+    {name='Static Field',id=42,level=1,mana=9,usable=true}}}
+  local u=enemies[1]
+  u.class_id,u.life,u.max_life,u.life_percent=156,0,32768,0
+  local action,actions=selected(c,me,u)
+  assert(action.name=='Charged Bolt' and action.target_damage==1,
+    'zero life on a live target must still admit a direct finisher')
+  assert(not names(actions)['Static Field'],'no proportional damage can be inferred at zero')
+  local decision=c.neural:decide(c,me,u,false)
+  assert(c.neural:execute(c,me,u,decision) and calls.casts==1 and calls.moves==0)
+  u.life,u.life_percent=128,100*128/32768
+  assert(selected(c,me,u).target_damage==100*128/32768,'preserve a positive fraction below one HP')
+  u.life,u.life_percent=0,0
+  u.resist=100
+  local _,immune=selected(c,me,u)
+  assert(not names(immune)['Charged Bolt'],'the life estimate must not imply a damage floor')
+end
+do
   local c,me,enemies,calls=scenario{skills={
     {name='Charged Bolt',id=38,level=4,mana=10,usable=true,damage=20},
     {name='Frost Nova',id=44,level=1,mana=9,usable=true,damage=2}},enemies={{x=5,y=0,unique=true}}}
@@ -777,6 +1092,33 @@ do
     'single-target setup must not displace productive combat before the network intends to kite')
 end
 do
+  -- Unavailable Static has zero range. A monster on the player's coordinates
+  -- must still require the same staff work as one immediately beside her.
+  for _,skills in ipairs({{},{{name='Static Field',id=42,level=1,mana=9,usable=true}}}) do
+    local function projected_stay(x)
+      local c,me,enemies=scenario{melee=true,hit=4,enemies={{x=x,y=0}},mana=0,life=51,skills=skills}
+      selected(c,me,enemies[1])
+      return c.neural.stay
+    end
+    local beside=projected_stay(0.01)
+    assert(beside>0 and projected_stay(0)==beside,'an unavailable spell contributed damage at zero range')
+  end
+end
+do
+  -- The staff finishes the encounter after four Static Fields. Those swings
+  -- stay available when the fourth cast uses the last point of mana.
+  local spells={{name='Static Field',id=42,level=1,mana=9,usable=true,damage=0}}
+  for _,bank in ipairs({35,36}) do
+    local c,me,enemies=scenario{melee=true,hit=1,mana=bank,enemies={{x=1,y=0}},skills=spells}
+    selected(c,me,enemies[1])
+    if bank==35 then
+      assert(c.neural.stay==0,'the quoted clear needs all four casts')
+    else
+      assert(c.neural.stay>0 and c.neural.stay_mana==36,'staff swings must cost zero mana')
+    end
+  end
+end
+do
   -- One monster that hurts: Static Field and a few volleys end it in four casts.
   -- (8.9 a bolt: 5 before the measured share of a volley that lands took its
   -- place, 6.4 until that share was measured again at 0.47 from three subtiles.)
@@ -785,13 +1127,46 @@ do
   local skills={{name='Charged Bolt',id=38,level=4,mana=10,usable=true,damage=8.9},
     {name='Static Field',id=42,level=1,mana=9,usable=true,damage=0}}
   local potions={{code='hp1',location='belt',grid_x=0},{code='hp1',location='belt',grid_x=1}}
-  local c,me,enemies=scenario{hit=15,enemies={{x=3,y=0,boss=true}},skills=skills,items=potions,spot=spot}
+  local c,me,enemies,_,elapse=scenario{hit=15,enemies={{x=3,y=0,boss=true,area=2}},skills=skills,items=potions,spot=spot}
   local a,_,rows=selected(c,me,enemies[1])
   assert(a.attack and c.neural.stay>0.5,
     'a fight that ends in a few casts with healing in hand is finished where we stand, got '..a.name)
   c:fight(me,12)
   assert(c:winning(0.4) and c.mana_need and c.mana_need>=36,
     'the projection of the fight in hand is published for the survival rules and the potions')
+  local projection = c.fight_projection
+  elapse(40)
+  act.ready=function() return false end
+  c:fight(me,12)
+  assert(c.fight_projection==projection and c:winning(0.4),
+    'the current fight can keep its estimate through a cast animation')
+  local function reject(object,key,observed,reason)
+    local original=object[key]
+    object[key]=observed
+    assert(not c:winning(0.4),reason)
+    object[key]=original
+  end
+  reject(me,'id',me.id+1,'a different player cannot use the old projection')
+  reject(me,'area',me.area+1,'another area cannot use the old projection')
+  reject(charon,'game_id',function() return 2 end,'another game cannot use the old projection')
+  reject(c,'target_id',c.target_id+1,'a different engagement cannot use the old projection')
+  reject(enemies[1],'alive',false,'a dead target cannot veto recovery')
+  reject(enemies[1],'area',enemies[1].area+1,'the target moved to another area')
+  me.life=me.life-1
+  assert(c:winning(0.4),'small observed damage can leave the same encounter ahead')
+  local observed_fraction=1-projection.loss/(projection.budget-1)
+  local old_fraction=1-projection.loss/projection.budget
+  assert(not c:winning((observed_fraction+old_fraction)/2),
+    'observed damage can spend enough of the modeled reserve to remove a narrow margin')
+  me.life=projection.life-math.floor(projection.loss)-1
+  assert(not c:winning(0),'damage that exceeds the whole estimated fight invalidates the estimate')
+  me.life=projection.life
+  elapse(500)
+  assert(not c:winning(0.4),'expired estimates cannot veto recovery')
+  elapse(-500)
+  c:disengage()
+  assert(not c.fight_projection and not c:winning(0.4) and not c.mana_need,
+    'releasing the engagement also clears the projection used for recovery and mana')
   c,me,enemies=scenario{hit=15,life=50,enemies={{x=3,y=0,boss=true}},skills=skills,spot=spot}
   a,_,rows=selected(c,me,enemies[1])
   assert(c.neural.stay<0.25,
@@ -918,6 +1293,40 @@ do
   selected(c,me,enemies[1])
   assert(c.neural.harder==1 and kept['value.harder.1']==nil,'and no loss, from wherever, marks its class as stronger')
   store=nil
+end
+do
+  -- A new dry decision after a break cannot inherit the last fight's clock.
+  local c,me,_,_,advance=scenario{mana=0}
+  c:fight(me,12)
+  assert(c.stuck_since==charon.now())
+  advance(2200)
+  c:fight(me,12)
+  assert(not c:stuck() and c.stuck_since==charon.now(),'a lapsed observation must start a new interval')
+  for _=1,5 do advance(400); c:fight(me,12) end
+  assert(c:stuck(),'consecutive observations still prove a sustained shortage')
+  local state=game.state
+  game.state=function(_,_,id) return id==106 end
+  advance(40)
+  c:fight(me,12)
+  assert(not c:stuck() and not c.stuck_since,'an active mana dose ends that interval')
+  game.state=state
+  advance(40)
+  c:fight(me,12)
+  assert(c.stuck_since==charon.now())
+  c:disengage()
+  assert(not c.stuck_since and not c.stuck_seen,'disengaging retires the shortage')
+end
+do
+  -- When sent to use the staff, she can still fire it at a pack she will not club.
+  local skills={{name='Charged Bolt',id=38,level=5,mana=5,usable=true,damage=9},
+    {name='Fire Bolt',id=36,level=1,mana=2.5,usable=true,damage=5}}
+  local c,me,_,calls=scenario{mana=3,skills=skills,melee=true,enemies={{x=5,y=0,unique=true}}}
+  c:fight(me,12)
+  assert(calls.skill==36 and calls.casts==1 and not c.stuck_since,'an affordable staff spell still works')
+  skills[2].usable=false
+  c,me,_,calls=scenario{mana=3,skills=skills,melee=true,enemies={{x=5,y=0,unique=true}}}
+  c:fight(me,12)
+  assert(calls.casts==0 and c.stuck_since,'a disabled spell cannot pay for an attack')
 end
 do
   -- Dry: the attack is unaffordable and nothing restores mana. It lasts until half the pool is back.
@@ -1359,6 +1768,55 @@ do
   assert(names(c.neural:candidates(c,me,enemies[1],false)).wait,'what walks up to her may still be waited for')
 end
 do
+  -- Static Field checks the distance between integer subtile positions.
+  local skills={{name='Static Field',id=42,level=1,mana=9,usable=true}}
+  for _,case in ipairs({
+    {player={100.125,100.5}, monster={105.875,100.5}, inside=true},
+    {player={100.75,100.75}, monster={105,103}, inside=false},
+    {player={100.125,100.5}, monster={103.875,104.75}, inside=true},
+  }) do
+    local c,me,enemies=scenario{skills=skills,enemies={{x=case.monster[1],y=case.monster[2]}}}
+    me.x,me.y=case.player[1],case.player[2]
+    local offers=names(c.neural:candidates(c,me,enemies[1],false))
+    assert((offers['Static Field']~=nil)==case.inside,'wrong Static Field candidate at fractional radius edge')
+  end
+end
+do -- Static Field resolves before the monster moves on the marker frame.
+  for _,case in ipairs({'closing','last step','next step','turn','stale','blocked','turn at send','company','outbound'}) do
+    local c,me,enemies,calls=scenario{build={range=7,element='lightning',lead_field=true},
+      enemies={{x=16.5,y=10.5,area=2}},skills={{name='Static Field',id=42,level=1,mana=9,usable=true}}}
+    me.x,me.y=10.5,10.5
+    local target,changed=enemies[1],false
+    -- At 3/16 subtile per tick, the cell at x=15 is just inside radius 5.
+    -- The second target reaches it only after the caster's seventh update.
+    if case=='last step' then target.x=17.0625 end
+    if case=='next step' then target.x=17.125 end
+    if case=='company' then c.boss_last=target.id end
+    game.monster_motion=function(id,limit)
+      assert(id==target.id and limit==1)
+      local turn=case=='turn' or case=='turn at send' and changed
+      return {id=id,class_id=1,area=2,game_id=1,frame=case=='stale' and 0 or charon.frame(),
+        active=true,mode=2,x=target.x,y=target.y,velocity=768,step_scale=1024,
+        direction_x4096=case=='outbound' and 4096 or -4096,direction_y4096=0,
+        points={{x=turn and 15 or 12,y=10}}}
+    end
+    game.cast_animation=function(id)
+      assert(id==42)
+      return {client_passes=13,speed256=256,markers={{frame=7,kind=1}}}
+    end
+    map.line_clear=function() return case~='blocked' end
+    local decision=c.neural:decide(c,me,target,false)
+    local casts=case=='closing' or case=='last step'
+    local eligible=casts or case=='turn at send'
+    assert((decision.action and decision.action.name=='Static Field' or false)==eligible,case)
+    if eligible then
+      changed=true
+      assert(c.neural:execute(c,me,target,decision)==casts,case)
+      assert(calls.casts==(casts and 1 or 0),case)
+    end
+  end
+end
+do
   -- A boss left for last is not what Static Field is cast for, until she is alone.
   local old_life=value.life
   value.life=function(u) return u.boss and 1000 or 20 end
@@ -1418,6 +1876,48 @@ do
   assert(names(actions).close and action.name=='close','a weak monster three subtiles off is stepped up to, got '..action.name)
   assert(action.spot.x==2.5 and action.spot.y==0.5,'to the subtile beside it on her side')
   local from_three=cast(actions).target_damage
+  local exposure_calls=0
+  map.missile_exposure=function(lanes,x,y)
+    assert(lanes==c.missile_lanes and x==2.5 and y==0.5)
+    exposure_calls=exposure_calls+1
+    return 2
+  end
+  c.build.close_missile_exposure=true
+  assert(selected(c,me,enemies[1]).name=='close' and exposure_calls==0,'empty lanes need no endpoint query')
+  c.missile_lanes={{x=2.5,y=0,to_x=2.5,to_y=3,hit=100}}
+  local under_fire,offered,rows=selected(c,me,enemies[1])
+  assert(names(offered).close and under_fire.name~='close' and exposure_calls==1,
+    'a projectile crossing the firing position changes the choice while the move remains available')
+  for i,candidate in ipairs(offered) do
+    if candidate.name=='close' then assert(feature(c,rows[i],'missile_after')==1) end
+  end
+  -- When the host can price individual lanes, use the actual first leg
+  -- in cell centers. The strong arrow misses both paths and a weaker one
+  -- only crosses the approach. Waiting and casting stay on the same spot.
+  local stay_queries,approaches=0,0
+  c.missile_lanes={{x=6,y=1,to_x=6,to_y=2,hit=40,share=.4},
+    {x=2.5,y=0,to_x=2.5,to_y=3,hit=5,share=.05}}
+  map.missile_loss=function(lanes,x,y,tx,ty,travel)
+    assert(lanes==c.missile_lanes and x==me.x and y==me.y)
+    if not tx then stay_queries=stay_queries+1;return 0 end
+    if tx==2.5 and ty==.5 then
+      assert(travel>2.5)
+      approaches=approaches+1
+      return lanes[2].share
+    end
+    return 0
+  end
+  local _,priced,features=selected(c,me,enemies[1])
+  assert(stay_queries==1 and approaches>0,'check the player and the requested step for separate missile impacts')
+  for i,candidate in ipairs(priced) do
+    local cost=feature(c,features[i],'missile_after')
+    if candidate.name=='close' then assert(math.abs(cost-.2)<1e-6)
+    elseif not candidate.spot then assert(cost==0) end
+  end
+  assert(exposure_calls==1,'lane cost supersedes the unweighted endpoint check')
+  map.missile_loss=nil
+  c.build.close_missile_exposure=nil
+  assert(selected(c,me,enemies[1]).name=='close' and exposure_calls==1,'control keeps the original scoring')
   c,me,enemies=scenario{hit=1,speed=3,run=3,skills=bolt,enemies={{x=3.5,y=0.5}}}
   assert(not names(c.neural:candidates(c,me,enemies[1],false)).close,'only a build that asks for it')
   c,me,enemies=scenario{build=facing,hit=1,speed=3,run=3,skills=bolt,enemies={{x=1,y=0}}}
@@ -1433,6 +1933,125 @@ do
   c.follow_plan=function() return true,true end
   for _=1,4 do c.neural:choose(c,me,enemies[1],false) end
   assert(not names(c.neural:candidates(c,me,enemies[1],false)).close,'after three steps that did not get her there')
+end
+do -- A direct close move may have a clear line and a blocked destination footprint.
+  local function fixture(opt_in, player_x)
+    local c,me,enemies,calls,advance=scenario{build={range=7,element='lightning',face=true,aim_bolts=false},
+      hit=1,speed=3,run=3,skills={{name='Charged Bolt',id=38,level=4,mana=4,usable=true,damage=2}},
+      enemies={{x=7839.5,y=8040.5}}}
+    me.x,me.y=player_x,8040.5
+    c.neural.coordinate_footprint=opt_in
+    calls.endpoints=0
+    map.line_clear=function() return true end
+    map.coordinate_endpoint_clear=function(x,y,prefix)
+      calls.endpoints=calls.endpoints+1
+      assert(x==7840.5 and y==8040.5 and prefix==true)
+      return false
+    end
+    act.move=function(x,y)
+      calls.moves=calls.moves+1
+      assert(math.floor(x)==7840 and math.floor(y)==8040)
+      return false
+    end
+    return c,me,enemies[1],calls,advance
+  end
+
+  local c,me,target,calls,advance=fixture(false,7841.5)
+  for _=1,4 do
+    c.neural:choose(c,me,target,false)
+    assert(c.neural.last_pick.name=='close')
+    advance(500)
+  end
+  assert(calls.moves==4 and calls.casts==0 and calls.endpoints==0,'option off repeats the incident request')
+
+  for _,player_x in ipairs{7841.5,7843.5} do
+    c,me,target,calls,advance=fixture(true,player_x)
+    for _=1,4 do
+      local action,actions=selected(c,me,target)
+      assert(not names(actions).close and action.name=='Charged Bolt','a blocked endpoint must be removed before ranking')
+      c.neural:choose(c,me,target,false)
+      advance(500)
+    end
+    assert(calls.moves==0 and calls.casts==4 and calls.endpoints==8,'rechecking a blocked endpoint lets the cast execute')
+    assert((c.escape_retry_until or 0)==0,'endpoint admission does not start a retry cooldown')
+    map.coordinate_endpoint_clear=function() return true end
+    assert(names(c.neural:candidates(c,me,target,false)).close,'a cleared endpoint is offered immediately')
+  end
+
+  c,me,target=fixture(true,7841.5)
+  map.coordinate_endpoint_clear=function() return nil,'footprint_unavailable' end
+  assert(selected(c,me,target).name=='close','unsupported or unavailable capture preserves the candidate')
+  map.coordinate_endpoint_clear=nil
+  assert(selected(c,me,target).name=='close','an older host preserves the candidate')
+  me.x,target.x=0.5,-1.5
+  map.coordinate_endpoint_clear=function() error('out-of-range destination must not reach the binding') end
+  assert(not names(c.neural:candidates(c,me,target,false)).close)
+end
+do -- The two observed partial approaches become one priced coordinate move each.
+  local saved_volley=bolts.volley
+  bolts.volley=function() return 1,0 end -- A poor shot from the standing position makes moving competitive.
+  local function offered(c,me,target)
+    local actions,rows=c.neural:candidates(c,me,target,false)
+    for i,a in ipairs(actions) do if a.name=='close' then return a,rows[i] end end
+  end
+  for _,case in ipairs{
+    {7834.29,8171.68,7834.5,8175.5,8174.5,8173},
+    {4883.23,5000.40,4883.5,4997.5,4998.5,4999},
+  } do
+    local x,y,tx,ty,blocked_y,prefix_y=unpack(case)
+    local c,me,enemies,calls=scenario{build={range=7,element='lightning',face=true},
+      hit=1,speed=3,run=3,skills={{name='Charged Bolt',id=38,level=4,mana=4,usable=true,damage=2}},
+      enemies={{x=tx,y=ty}}}
+    me.x,me.y=x,y
+    c.neural.coordinate_footprint=true
+    map.line_clear=function() return true end
+    map.coordinate_endpoint_clear=function() return true end
+    local target=enemies[1]
+    local exact=assert(offered(c,me,target))
+    assert(exact.spot.x==tx and exact.spot.y==blocked_y)
+
+    local cell=math.floor(tx)
+    map.coordinate_endpoint_clear=function(gx,gy,want_prefix)
+      assert(gx==tx and gy==blocked_y and want_prefix==true)
+      return false,cell,prefix_y
+    end
+    local close,row=offered(c,me,target)
+    assert(close and close.spot.x==tx and close.spot.y==prefix_y+0.5 and #close.spot.path==1)
+    local walk=math.sqrt((x-tx)^2+(y-prefix_y-0.5)^2)
+    local exact_walk=math.sqrt((x-tx)^2+(y-blocked_y)^2)
+    assert(math.abs(close.seconds/exact.seconds-walk/exact_walk)<1e-7)
+    assert(feature(c,row,'time')==close.seconds and close.rate<exact.rate,'price the shorter walk and actual firing distance')
+    c.build.close_missile_exposure=true
+    c.missile_lanes={{x=tx,y=blocked_y,to_x=tx,to_y=prefix_y+0.5}}
+    map.missile_exposure=function(_,ex,ey)
+      assert(ex==tx and ey==prefix_y+0.5,'sample the actual shortened endpoint')
+      return 0
+    end
+    assert(offered(c,me,target).spot.missile_there==0)
+    c.missile_lanes={}
+
+    act.move=function(mx,my)
+      calls.moves=calls.moves+1
+      assert(mx==tx and my==prefix_y+0.5)
+      return true
+    end
+    c.plan={neural=true,x=tx,y=prefix_y+0.5,since=charon.now(),why='neural aim',
+      path={{x=tx+1,y=y},{x=tx,y=prefix_y+0.5}}}
+    local decision=c.neural:decide(c,me,target,false)
+    assert(decision.action.name=='close','the partial approach from '..y..' should win, got '..decision.action.name)
+    assert(c.neural:execute(c,me,target,decision))
+    assert(not c.neural:execute(c,me,target,decision) and calls.moves==1 and calls.casts==0)
+
+    local start_y=math.floor(y)
+    for _,no_gain_y in ipairs{start_y,start_y+(y<ty and -1 or 1)} do
+      map.coordinate_endpoint_clear=function() return false,cell,no_gain_y end
+      assert(not offered(c,me,target),'the replacement must leave the current cell and get closer')
+    end
+    map.coordinate_endpoint_clear=function() return false,cell,prefix_y end
+    map.line_of_sight=function(_,from_y) return from_y==y end
+    assert(not offered(c,me,target),'the shortened position needs a line to the target')
+  end
+  bolts.volley=saved_volley
 end
 do
   -- A Lightning Enchanted elite answers every hit with bolts of its own:
@@ -1485,8 +2104,8 @@ do
   local bolt={{name='Charged Bolt',id=38,level=4,mana=4,usable=true,damage=2}}
   local toward={found=true,x=2,y=0,path={{x=2,y=0}},danger_here=0,danger_there=0,missile_here=0,missile_there=0,
     open_sectors=8,hazard_there=0}
-  local function steps(flag,mending,x)
-    local c,me,enemies=scenario{build=facing,hit=1,speed=3,run=3,skills=bolt,life=60,enemies={{x=x or 5.5,y=0.5,[flag]=true}},spot=toward}
+  local function steps(flag,mending,x,company)
+    local c,me,enemies=scenario{build=facing,hit=1,speed=3,run=3,skills=bolt,life=60,enemies={{x=x or 5.5,y=0.5,[flag]=true},company},spot=toward}
     game.state=function(kind,_,state) return kind=='player' and state==100 and mending or false end
     local found=names(c.neural:candidates(c,me,enemies[1],false))
     return found.approach or found.close or found.aim or false,found['Charged Bolt']
@@ -1497,6 +2116,14 @@ do
   assert(not steps('minion',true),'nor toward its company')
   assert(steps('plain',true),'what is no elite is walked up to as ever')
   assert(steps('boss',true,12),'and a boss is not put off')
+  local function company() return {x=8,y=1} end
+  local _,incumbent_cast=steps('unique',true,9.5,company())
+  assert(not incumbent_cast,'the ordinary pilot retains its thin-volley decision')
+  facing.healing_volley=true
+  local healthy_step,healthy_cast=steps('unique',false,9.5,company())
+  local healing_step,healing_cast=steps('unique',true,9.5,company())
+  assert(healthy_step and not healthy_cast,'the thin volley yields to an available approach')
+  assert(not healing_step and healing_cast,'when healing rules out the approach, score the volley from here')
 end
 do -- Supported and failed shadow evaluation cannot dispatch or replace baseline decisions.
   local rollout=policy.rollout
@@ -1582,6 +2209,7 @@ do
     return {found=true,path=local_path,missile_here=1}
   end
   local checked,blocked,closed
+  local revision=1
   local wall, steps=10,0
   charon.wall=function() return wall end
   map.evaluate_safe_leg=function(options,path)
@@ -1592,7 +2220,7 @@ do
     return {found=true,path=path,x=last.x,y=last.y,risk_here=1,
       risk_there=last.x>0 and 0.1 or 0.2,loss_there=0.01,travel_seconds=0.14,
       game_id=1,capture_frame=charon.frame(),player_id=me.id,area=me.area,
-      anchor_x=math.floor(me.x),anchor_y=math.floor(me.y)}
+      anchor_x=math.floor(me.x),anchor_y=math.floor(me.y),map_revision=revision}
   end
   map.begin_safe_spot=function(options)
     assert(options.radius==60 and not options.target)
@@ -1632,15 +2260,527 @@ do
   blocked=true
   assert(not neural:execute(c,me,nil,stale) and pushes==0,'recheck the selected leg before dispatch')
   blocked=false
+  local retired=offer()
+  retired.action.witness={spot=retired.action.spot}
+  revision=2
+  assert(not neural:execute(c,me,nil,retired) and pushes==0,'a retired contact field cannot authorize dispatch')
   local current=offer()
+  current.action.witness={spot=current.action.spot}
   assert(neural:execute(c,me,nil,current) and pushes==1,'dispatch the rechecked leg with receipt proof')
   assert(not neural:execute(c,me,nil,current) and pushes==1,'do not retry a used decision')
+  do -- A checked field leg retains distinct native and Lua decision stamps.
+    local evaluate=map.evaluate_safe_leg
+    local native,stale
+    charon.client_frame=function() return native end
+    map.evaluate_safe_leg=function(...)
+      local fresh,reason=evaluate(...)
+      if fresh then fresh.capture_frame=native and native-(stale and 1 or 0) end
+      return fresh,reason
+    end
+    for _,case in ipairs{'offset','aligned','stale capture','advanced native','unavailable','revision','scope'} do
+      native=charon.frame()+(case=='aligned' and 0 or 917)
+      stale=case=='stale capture'
+      local decision=offer()
+      decision.native_frame,decision.game_id=native,1
+      decision.action.witness={spot=decision.action.spot,capture_frame=native,script_frame=decision.frame}
+      if case=='advanced native' then native=native+1
+      elseif case=='unavailable' then native=nil
+      elseif case=='revision' then revision=revision+1
+      elseif case=='scope' then charon.game_id=function() return 2 end end
+      local before=pushes
+      local valid=case=='offset' or case=='aligned'
+      assert(neural:execute(c,me,nil,decision)==valid and pushes==before+(valid and 1 or 0),
+        'checked coordinate dispatch needs current clock domains and scope: '..case)
+      charon.game_id=function() return 1 end
+    end
+    map.evaluate_safe_leg=evaluate
+    charon.client_frame=nil
+  end
   me.x=0; blocked=true
   assert(neural:routes(c,me).y==-2,'fresh collision refusal falls back to the local leg')
   blocked=false; neural.escape_result.player_id=me.id+1
   assert(neural:routes(c,me).y==-2 and not neural.escape_result,'retire proposals for another player')
   neural:cancel_escape()
   assert(not neural.escape_request,'retirement clears the capture request')
+end
+do -- Equal clocks and cell identity do not preserve a fractional dispatch prefix.
+  for _,native_api in ipairs{false,true} do
+    for _,pose in ipairs{'original','same cell shifted','other cell'} do
+      local c,me=scenario{enemies={}}
+      local controller=c.neural
+      me.x,me.y=.5,.5
+      local frame=charon.frame()
+      local native=frame+(native_api and 917 or 0)
+      if native_api then charon.client_frame=function() return native end end
+      local path={{x=1,y=0},{x=2,y=0},{x=3,y=0},{x=4,y=0}}
+      local spot={found=true,x=4,y=0,path=path,options={},travel_seconds=.3,
+        risk_here=1,risk_there=0,danger_here=1,anchor_x=0,anchor_y=0,
+        capture_frame=native,game_id=1,player_id=me.id,area=me.area,map_revision=7}
+      map.evaluate_safe_leg=function() return spot end
+      local sent=0
+      c.follow_plan=function() sent=sent+1;return true,true end
+      local decision={owner=controller,combat=c,at=charon.now(),frame=frame,native_frame=native,game_id=1,
+        player=me.id,area=me.area,player_type=me.type,player_class=me.class_id,player_name=me.name,
+        global=true,action={name='escape',spot=spot}}
+      assert(c.tactical_leg(me,path).x==4)
+      if pose=='same cell shifted' then
+        me.x=0
+        assert(math.floor(me.x)==spot.anchor_x and c.tactical_leg(me,path).x==3,
+          'same-cell fractional displacement changes the endpoint actually sent')
+      elseif pose=='other cell' then me.x=1.5 end
+      local valid=pose=='original'
+      assert(controller:execute(c,me,nil,decision)==valid and sent==(valid and 1 or 0),
+        'checked endpoint must match the caller pose and real send preview: '..pose)
+    end
+  end
+end
+
+do -- A cached escape can finish between searches, even at a fractional pose.
+  local c,me=scenario{enemies={}}
+  local controller=c.neural
+  controller.coordinate_footprint=true
+  me.x,me.y=10.9,20.9
+  local reached={found=true,x=10,y=20,path={{x=10,y=20}},danger_here=0,missile_here=0}
+  map.safe_spot=function(options)
+    assert(not options.coordinate_footprint,'already at the escape goal: no alternate search')
+    return reached
+  end
+  map.evaluate_safe_leg=function() error('there is no pending leg to validate') end
+  local escape,_,proof=controller:routes(c,me,nil,nil,nil,true)
+  assert(escape==reached and not proof)
+end
+do -- The experimental global dodge checks the exact prefix and can replan its first direction.
+  for _,scope in ipairs{'blocked','clear_after_turn','shifted_clear','shifted_gap','footprint_unavailable','missing_proof','disabled','no_alternate','blocked_at_send',
+    'offset','aligned','stale_native','nil_native','changed_native','revision_at_send','refused','unrelated_clock',
+    'native_stale','native_not_in_game','alternate_stale','alternate_not_in_game'} do
+    local c,me=scenario{enemies={}}
+    local controller=c.neural
+    controller.coordinate_footprint=scope~='disabled' and scope~='unrelated_clock'
+    local clock_case=scope=='offset' or scope=='aligned' or scope=='stale_native' or scope=='nil_native'
+      or scope=='changed_native' or scope=='revision_at_send' or scope=='refused'
+    local native=charon.frame()+(scope=='aligned' and 0 or 917)
+    local clock_reads=0
+    if clock_case or scope=='unrelated_clock' then
+      charon.client_frame=function() clock_reads=clock_reads+1;if scope~='nil_native' then return native end end
+    end
+    me.x,me.y,me.class_id=7646.5,8159.5,1
+    c.target_id=nil
+    c.missile_lanes={{hit=100}}
+    local south,west={x=7646,y=8160},{x=7645,y=8159}
+    local searches,checks,sent=0,0,0
+    local raw={found=true,x=7648,y=8160,path={south,{x=7647,y=8160},{x=7648,y=8160}},
+      danger_here=8,danger_there=0,missile_here=1,missile_there=0}
+    if scope=='shifted_clear' or scope=='shifted_gap' then
+      raw.anchor_x,raw.anchor_y=7647,8159
+      if scope=='shifted_gap' then
+        south.x=7648
+        raw.x,raw.y=7649,8161
+        raw.path={south,{x=7648,y=8161},{x=7649,y=8161}}
+      end
+    end
+    local alternate={found=scope~='no_alternate',x=west.x,y=8157,path={west,{x=west.x,y=8158},{x=west.x,y=8157}},
+      danger_here=8,danger_there=0,missile_here=1,missile_there=0}
+    map.safe_spot=function(options)
+      if not options.coordinate_footprint then return raw end
+      searches=searches+1
+      assert(options.radius==12 and options.missiles==c.missile_lanes)
+      return alternate
+    end
+    map.evaluate_safe_leg=function(options,path)
+      checks=checks+1
+      assert(options.coordinate_footprint and #path==1)
+      local endpoint=path[1]
+      if scope=='native_stale' or scope=='native_not_in_game' then
+        return nil,scope=='native_stale' and 'stale' or 'not_in_game'
+      end
+      if endpoint==west and (scope=='alternate_stale' or scope=='alternate_not_in_game') then
+        return nil,scope=='alternate_stale' and 'stale' or 'not_in_game'
+      end
+      if endpoint==south and scope=='shifted_gap' then return nil,'not_adjacent' end
+      if endpoint==south and not clock_case and scope~='clear_after_turn' and scope~='shifted_clear' and scope~='missing_proof' then
+        return nil,scope=='footprint_unavailable' and scope or 'blocked'
+      end
+      assert(endpoint==west or endpoint==south)
+      if scope=='blocked_at_send' and checks==3 then return nil,'blocked' end
+      if scope=='changed_native' and checks==2 then native=native+1 end
+      return {found=true,x=endpoint.x,y=endpoint.y,path=path,travel_seconds=1/14,
+        coordinate_footprint=scope~='missing_proof',
+        risk_here=1,risk_there=1.1,danger_here=8,danger_there=8.8,missile_here=1,missile_there=1,
+        game_id=1,capture_frame=clock_case and native-(scope=='stale_native' and 1 or 0) or charon.frame(),
+        map_revision=scope=='revision_at_send' and checks>=2 and 8 or 7,
+        player_id=me.id,area=me.area,anchor_x=7646,anchor_y=8159}
+    end
+    act.move=function(x,y)
+      local endpoint=scope=='blocked' and west or south
+      assert(x==endpoint.x and y==endpoint.y)
+      sent=sent+1
+      return scope~='refused'
+    end
+    act.move_observed=function() error('ordinary escape should not enter field-witness dispatch') end
+    if scope=='blocked' then
+      assert(controller:dodge(c,me) and searches==1 and checks==3 and sent==1)
+      assert(c.plan.path==alternate.path and c.plan.y==alternate.y)
+    elseif scope=='clear_after_turn' or scope=='shifted_clear' or scope=='offset' or scope=='aligned' then
+      local decision=controller:decide(c,me,nil,true)
+      assert(decision.action.name=='escape' and decision.action.spot==raw and decision.action.seconds>2/14)
+      assert(controller:execute(c,me,nil,decision) and searches==0 and checks==2 and sent==1)
+      assert(c.plan.path==raw.path and c.plan.x==raw.x)
+    elseif clock_case then
+      assert(not controller:dodge(c,me) and not c.plan and sent==(scope=='refused' and 1 or 0),scope)
+      if scope=='refused' then assert(c.escape_retry_until>charon.now(),'native refusal retains retry behavior') end
+    elseif scope=='native_stale' or scope=='native_not_in_game' then
+      assert(not controller:dodge(c,me) and searches==0 and checks==1 and sent==0 and not c.plan,
+        'explicit native context refusal cannot downgrade to an uncredentialed raw path: '..scope)
+    elseif scope=='alternate_stale' or scope=='alternate_not_in_game' then
+      assert(not controller:dodge(c,me) and searches==1 and checks==2 and sent==0 and not c.plan,
+        'alternate context refusal cannot dispatch either raw path: '..scope)
+    elseif scope=='blocked_at_send' then
+      assert(not controller:dodge(c,me) and searches==1 and checks==3 and sent==0 and not c.plan)
+    elseif scope=='no_alternate' then
+      assert(not controller:dodge(c,me) and searches==1 and checks==1 and sent==0)
+    else
+      local expected_checks=(scope=='disabled' or scope=='unrelated_clock') and 0 or 1
+      assert(controller:dodge(c,me) and searches==0 and checks==expected_checks and sent==1)
+      if scope=='unrelated_clock' then assert(clock_reads==0,'plain movement does not read the native clock') end
+    end
+  end
+end
+do -- Watch g2 f27071: a close portal landing has a checked way out before Static.
+  local life=value.life
+  value.life=function() return 1024 end
+  local skills={{name='Charged Bolt',id=38,level=4,mana=10,usable=true,damage=5},
+    {name='Static Field',id=42,level=1,mana=9,usable=true,damage=0}}
+  local contact_cases={['contact return']=true,['corner outside']=true,['company']=true,['company policy']=true,
+    ['missing receipt']=true,['stale receipt']=true,['wrong owner']=true,['cleared state']=true,
+    ['changed boss']=true,['higher dispatch risk']=true,['toward boss']=true}
+  for _,case in ipairs{'safe','same risk','unavailable','blocked at dispatch','expired','distant','shooter',
+    'contact return','corner outside','company','company policy','missing receipt','stale receipt','wrong owner','cleared state',
+    'changed boss','higher dispatch risk','toward boss'} do
+    local contact=contact_cases[case]
+    local units={{x=(contact or case=='distant') and 14.9 or 12.7,y=10.5,boss=true,ranged=case=='shooter'}}
+    if case=='company' then units[2]={x=11,y=10,area=37} end
+    local c,me,enemies,calls=scenario{hit=18,skills=skills,enemies=units}
+    local target=enemies[1]
+    me.x,me.y,me.area,me.size_x=10.5,10.5,37,2
+    target.life_percent,target.area=36,me.area
+    if contact then
+      target.class_id,target.size_x=156,3
+      if case=='corner outside' then target.x,target.y=15,14 end
+      if case=='company policy' then c.boss_last=target.id end
+      if case~='missing receipt' then
+        c.boss_contact_return={boss=target.id,player=case=='wrong owner' and 99 or me.id,game=1,
+          frame=charon.frame()-(case=='stale receipt' and 75 or 16)}
+      end
+      game.state=function(kind,id,state) return kind=='player' and id==me.id and state==102 and case~='cleared state' end
+    else
+      c.reentry_frame=charon.frame()-(case=='expired' and 1 or 0)
+    end
+    local native_frame=charon.frame()+917
+    charon.client_frame=function() return native_frame end
+    local point={x=case=='toward boss' and 11 or 9,y=10}
+    local raw={found=true,x=point.x,y=point.y,path={point},danger_here=0,danger_there=0,hazard_there=0}
+    map.safe_spot=function(options)
+      assert(not options.coordinate_footprint,'reentry uses an existing search result')
+      return raw
+    end
+    local checked=0
+    map.evaluate_safe_leg=function(options,path)
+      checked=checked+1
+      assert(options.coordinate_footprint and #path==1 and path[1]==point)
+      if case=='unavailable' or (case=='blocked at dispatch' and checked==2) then return nil,'blocked' end
+      return {found=true,path=path,x=point.x,y=point.y,coordinate_footprint=true,travel_seconds=1/14,
+        risk_here=0.3,risk_there=(case=='same risk' or case=='higher dispatch risk' and checked==2) and 0.3 or 0.1,
+        game_id=1,capture_frame=native_frame,map_revision=7,player_id=me.id,area=me.area,anchor_x=10,anchor_y=10}
+    end
+    act.move_observed=function(x,y,walk)
+      assert(x==point.x and y==point.y)
+      calls.moves=calls.moves+1
+      return true,{status='active_exact',same_context=true,matched_before=false,game_id=1,
+        frame=native_frame,player_id=me.id,area=me.area,x=x,y=y,walk=walk}
+    end
+    local decision=c.neural:decide(c,me,target,false)
+    if case=='corner outside' then
+      assert(not decision.escape_preference and checked==0,case)
+    else
+      assert(decision.action.name=='Static Field',case)
+    end
+    if case=='changed boss' then
+      game.unit=function() return {id=target.id,class_id=156,area=37,size_x=3,x=16.2,y=10.5,
+        type='monster',alive=true,owner=-1,attackable=true} end
+    end
+    assert(c.neural:execute(c,me,target,decision),case)
+    local escapes=case=='safe' or case=='contact return'
+    assert(calls.moves==(escapes and 1 or 0) and calls.casts==(escapes and 0 or 1),case)
+    if escapes or case=='blocked at dispatch' or case=='higher dispatch risk' then assert(checked==2,case) end
+    if case=='expired' or case=='distant' or case=='shooter' then assert(checked==0) end
+  end
+  value.life=life
+end
+do -- The optional longer shot competes with movement only in a clear Andariel duel.
+  for _,case in ipairs{'clear','off','other monster','company','engagement boundary','waiting','blocked',
+      'old game','new company','retargeted','moved','closed lane','cast refused','short'} do
+    local c,me,units,calls,advance=scenario{enemies={{x=30.5,y=10.5,boss=true,size_x=3}},
+      build={range=7,element='fire',clear_fire_bolt=case~='off'},cast_refused=case=='cast refused',
+      skills={{name='Fire Bolt',id=36,level=1,mana=3,usable=true,damage=10}}}
+    local target=units[1]
+    me.x,me.y,me.area=10.5,10.5,37
+    target.area,target.class_id=37,case=='other monster' and 1 or 156
+    if case=='short' then target.x=17.5 elseif case=='engagement boundary' then target.x=40.5 end
+    local function add_company()
+      units[2]={id=2,type='monster',class_id=22,alive=true,attackable=true,owner=-1,area=37,x=10.5,y=11.5}
+    end
+    if case=='company' then add_company() end
+    local blocked=case=='blocked'
+    map.line_of_sight=function() return not blocked end
+    local admitted
+    c.neural.rank=function(_,actions)
+      local scores,fire,wait={}
+      for i,a in ipairs(actions) do
+        scores[i]=0
+        if a.name=='Fire Bolt' then fire=i elseif a.name=='wait' then wait=i end
+      end
+      admitted=fire and actions[fire]
+      return (case~='waiting' and fire or wait),scores
+    end
+    local decision=c.neural:decide(c,me,target,false)
+    local eligible=case~='off' and case~='other monster' and case~='company' and case~='engagement boundary' and case~='blocked'
+    assert((admitted~=nil)==eligible and calls.casts==0,'clearfire admission '..case)
+    if eligible then
+      assert((admitted.clearfire~=nil)==(case~='short'),case)
+      if case=='old game' then charon.game_id=function() return 2 end end
+      if case=='new company' then add_company() end
+      if case=='retargeted' then game.unit=function() return nil end end
+      if case=='moved' then target.x=target.x-1 end
+      if case=='closed lane' then blocked=true end
+      local sent=case=='clear' or case=='short' or case=='cast refused'
+      assert(c.neural:execute(c,me,target,decision)==(sent and case~='cast refused'),case)
+      assert(calls.casts==(sent and 1 or 0) and calls.skill==(sent and 36 or nil),case)
+      assert(not c.neural:execute(c,me,target,decision) and calls.casts==(sent and 1 or 0),case)
+      if sent then
+        advance(600)
+        c.neural:decide(c,me,target,false)
+        assert((admitted~=nil)==(case~='clear'),'unchanged long shot after '..case)
+        if case=='clear' then
+          target.life,target.max_life,target.life_percent=0,32768,0 -- Displayed zero alone does not prove death.
+          local finish=c.neural:decide(c,me,target,false)
+          assert(admitted and c.neural:execute(c,me,target,finish) and calls.casts==2)
+          advance(600)
+          c:disengage()
+          target.x=30.125
+          c.neural:decide(c,me,target,false)
+          assert(not admitted,'unchanged cells and 0% must not produce an endless volley')
+          target.x=29.875
+          c.neural:decide(c,me,target,false)
+          assert(admitted,'a fresh target cell can change the ray')
+          target.x,me.y=30.5,11.5
+          c.neural:decide(c,me,target,false)
+          assert(admitted,'a new firing cell can change the ray')
+        end
+      end
+    end
+  end
+end
+do -- Early Fire Bolt enters ordinary ranking only on a held, verified pursuit line.
+  for _,case in ipairs{'clear','loses ranking','absent marker','blocked lane','company','geometry',
+      'turn','contact','late marker','walking caster','pending interaction','motion changed','blocked at send'} do
+    local enemies={{x=18.5,y=10.5,boss=true,size_x=3}}
+    if case=='company' then enemies[2]={x=11.5,y=10.5,area=37} end
+    local c,me,targets,calls=scenario{enemies=enemies,hit=4,
+      build={range=7,element='fire',early_fire_bolt=true},
+      skills={{name='Fire Bolt',id=36,level=1,mana=3,usable=true,damage=10}}}
+    local target=targets[1]
+    me.x,me.y,me.area,me.size_x=10.5,10.5,37,2
+    target.area,target.class_id=37,156
+    if case=='contact' then target.x=18.375 elseif case=='late marker' then target.x=19.5 end
+    local frame,native=charon.frame(),charon.frame()+917
+    charon.client_frame=function() return native end
+    c.boss_spacing_frame,c.boss_spacing_id=frame,target.id
+    local changed=false
+    game.monster_motion=function(id,limit)
+      assert(id==target.id and limit==1)
+      return {id=id,class_id=156,area=37,frame=native,game_id=1,active=true,mode=15,
+        x=target.x+(case=='motion changed' and changed and 0.125 or 0),y=target.y,velocity=768,step_scale=1024,
+        direction_x4096=-4096,direction_y4096=case=='geometry' and 1 or 0,
+        points={{x=case=='turn' and 16 or 12,y=10}}}
+    end
+    game.motion=function()
+      return {frame=native,game_id=1,player_id=me.id,area=37,mode=1,active=case=='walking caster',
+        pending_action=case=='pending interaction' and 1 or 0,queued_action=0}
+    end
+    local animation_reads=0
+    game.cast_animation=function(id)
+      assert(id==36)
+      animation_reads=animation_reads+1
+      return {client_passes=13,speed256=256,markers=case=='absent marker' and {} or {{frame=7,kind=1}}}
+    end
+    map.line_clear=function() return case~='blocked lane' and not (case=='blocked at send' and changed) end
+    local admitted
+    c.neural.rank=function(_,actions)
+      local scores,fire,wait={}
+      for i,a in ipairs(actions) do
+        scores[i]=0
+        if a.name=='Fire Bolt' then fire=i elseif a.name=='wait' then wait=i end
+      end
+      admitted=fire and actions[fire]
+      return (case~='loses ranking' and fire or wait),scores
+    end
+    local decision=c.neural:decide(c,me,target,false)
+    local eligible=case=='clear' or case=='loses ranking' or case=='motion changed' or case=='blocked at send'
+    assert((admitted~=nil)==eligible and calls.casts==0 and not calls.skill,case)
+    if eligible then
+      assert(admitted.earlyfire and admitted.earlyfire.release==7 and admitted.earlyfire.at_marker<=7
+        and admitted.seconds==13/25 and admitted.target_damage>0 and animation_reads==1,case)
+    end
+    changed=true
+    assert(c.neural:execute(c,me,target,decision)==(case=='clear'),case)
+    assert(calls.casts==(case=='clear' and 1 or 0),case)
+    if case=='clear' then assert(calls.skill==36 and calls.standstill and animation_reads==2,case)
+    else assert(not calls.skill,case) end
+  end
+end
+do -- A pursuing Andariel can defer a companion cast only for a checked retreat.
+  for _,case in ipairs{'clear','blocked','changed motion','wrong boss','wrong area','not engaged',
+      'unseen','moving away','already close','too far','closer endpoint'} do
+    local c,me,enemies,calls=scenario{enemies={{x=11.5,y=10.5},{x=17,y=10.5,boss=true}},hit=4}
+    c.build.prefer_boss_spacing=true
+    local target,boss=enemies[1],enemies[2]
+    me.x,me.y,me.area=10.5,10.5,37
+    target.area,boss.area,boss.class_id=37,37,156
+    if case=='already close' then boss.x=13.5 elseif case=='too far' then boss.x=25 end
+    local native=charon.frame()+917
+    charon.client_frame=function() return native end
+    if case~='not engaged' then c.boss_spacing_frame,c.boss_spacing_id=charon.frame(),boss.id end
+    local snapshots=0
+    game.monster_motion=function(id,limit)
+      assert(id==boss.id and limit==1)
+      snapshots=snapshots+1
+      return {game_id=1,frame=native,id=case=='wrong boss' and target.id or id,class_id=boss.class_id,
+        area=case=='wrong area' and 36 or 37,active=true,mode=15,x=boss.x,y=boss.y,velocity=1200,step_scale=1024,
+        direction_x4096=(case=='moving away' or case=='changed motion' and snapshots==2) and 4096 or -4096,
+        direction_y4096=0}
+    end
+    map.line_of_sight=function(_,_,x) return case~='unseen' or x~=boss.x end
+    local point={x=case=='closer endpoint' and 11 or 9,y=10}
+    local raw={found=true,x=point.x,y=point.y,path={point},danger_here=0,danger_there=0,hazard_there=0}
+    map.safe_spot=function() return raw end
+    local checked=0
+    map.evaluate_safe_leg=function(options,path)
+      checked=checked+1
+      assert(options.coordinate_footprint and #path==1 and path[1]==point)
+      if case=='blocked' and checked==2 then return nil,'blocked' end
+      return {found=true,path=path,x=point.x,y=point.y,coordinate_footprint=true,travel_seconds=1/14,
+        risk_here=0.3,risk_there=0.1,game_id=1,capture_frame=native,map_revision=7,
+        player_id=me.id,area=me.area,anchor_x=10,anchor_y=10}
+    end
+    act.move_observed=function(x,y,walk)
+      assert(x==point.x and y==point.y)
+      calls.moves=calls.moves+1
+      return true,{status='active_exact',same_context=true,matched_before=false,game_id=1,
+        frame=native,player_id=me.id,area=me.area,x=x,y=y,walk=walk}
+    end
+    local cast_at=act.cast_at
+    act.cast_at=function(hand,unit,standstill)
+      assert(unit.id==target.id,'the regular combat target must remain the companion')
+      return cast_at(hand,unit,standstill)
+    end
+    c.neural.rank=function(_,actions)
+      local scores={}
+      local cast
+      for i,a in ipairs(actions) do
+        scores[i]=0
+        if a.name=='Charged Bolt' then cast=i end
+      end
+      return assert(cast,case),scores
+    end
+    local decision=c.neural:decide(c,me,target,false)
+    assert(decision.target==target.id and decision.action.name=='Charged Bolt',case)
+    assert(c.neural:execute(c,me,target,decision),case)
+    assert(calls.moves==(case=='clear' and 1 or 0) and calls.casts==(case=='clear' and 0 or 1),case)
+    if case=='clear' or case=='blocked' then assert(checked==2 and snapshots==2,case) end
+    if case=='changed motion' then assert(checked==1 and snapshots==2,case) end
+    if case=='not engaged' then assert(checked==0 and snapshots==0,case) end
+  end
+end
+do -- When a retreat cell has been reached, a late inward step can lose the next firing position.
+  local spot={found=true,x=14,y=10,path={{x=14,y=10}},danger_here=0,danger_there=0,hazard_there=0}
+  local skill={name='Fire Bolt',id=36,level=1,mana=5,usable=true,damage=40}
+  for _,case in ipairs{'radial','across','blocked','company','current cast','changed owner','unsafe','expiry',
+      'still moving inward','reached retreat cell'} do
+    local enemies={{x=18.1,y=10.5,boss=true}}
+    if case=='company' then enemies[2]={x=12,y=10.5} end
+    if case=='current cast' then enemies[1].x=17.4 end
+    local c,me,targets,calls,advance=scenario{enemies=enemies,skills={skill},spot=spot,
+      build={range=7,element='fire',wait_boss_pursuit=true}}
+    local boss=targets[1]
+    me.x,me.y,me.area=10.5,10.5,37
+    boss.area,boss.class_id=37,156
+    local first=charon.frame()
+    charon.frame=function() return first+math.floor((charon.now()-10000)/40) end
+    local native=function() return charon.frame()+800 end
+    charon.client_frame=native
+    c.boss_spacing_frame,c.boss_spacing_id=charon.frame(),boss.id
+    local id=1
+    charon.game_id=function() return id end
+    act.move_observed=function() error('pursuit wait has no checked escape here') end
+    local blocked,unsafe=false,false
+    map.line_clear=function(_,_,x) return not blocked or x==boss.x end
+    map.hazard_clear=function() return not unsafe end
+    game.monster_motion=function(owner,limit)
+      assert(owner==boss.id and limit==1)
+      return {game_id=id,frame=native(),id=owner,class_id=156,area=37,active=true,mode=15,x=boss.x,y=boss.y,
+        velocity=1400,step_scale=1024,direction_x4096=case=='across' and -32 or -4096,
+        direction_y4096=case=='across' and 4096 or 0,points={{x=13,y=10}}}
+    end
+    if case=='still moving inward' or case=='reached retreat cell' then
+      me.mode=3
+      local cell=case=='still moving inward' and 14 or 10
+      game.motion=function()
+        return {active=true,frame=native(),game_id=id,player_id=me.id,area=37,mode=3,target_token_present=false,
+          pending_action=0,queued_action=0,target_x=cell,target_y=10,end_x=cell,end_y=10,goal_x=cell,goal_y=10,
+          waypoint_x=cell,waypoint_y=10}
+      end
+    end
+    local choose_cast=case=='current cast'
+    c.neural.rank=function(_,actions)
+      local pick,scores=nil,{}
+      for i,a in ipairs(actions) do
+        scores[i]=0
+        if choose_cast and a.name=='Fire Bolt' or not choose_cast and (a.name=='approach' or a.name=='close') then pick=i end
+      end
+      return assert(pick,case),scores
+    end
+    local decision=c.neural:decide(c,me,boss,false)
+    if case=='blocked' then blocked=true end
+    if case=='unsafe' then unsafe,c.ground_hazards=true,{{}} end
+    assert(c.neural:execute(c,me,boss,decision),case)
+    local held=case=='radial' or case=='changed owner' or case=='expiry' or case=='reached retreat cell'
+    assert((c.neural.pursuit_wait~=nil)==held and calls.moves==((held or choose_cast) and 0 or 1)
+      and calls.casts==(choose_cast and 1 or 0),case)
+    if held then
+      local due=c.neural.pursuit_wait.due
+      advance(40)
+      c.boss_spacing_frame=charon.frame()
+      if case=='changed owner' then c.boss_spacing_id=2 end
+      assert(c.neural:execute(c,me,boss,c.neural:decide(c,me,boss,false)),case)
+      if case=='changed owner' then
+        assert(calls.moves==1 and not c.neural.pursuit_wait,case)
+      else
+        assert(calls.moves==0 and c.neural.pursuit_wait.due==due,case)
+      end
+      if case=='expiry' then
+        advance(due-charon.now())
+        c.boss_spacing_frame=charon.frame()
+        assert(c.neural:execute(c,me,boss,c.neural:decide(c,me,boss,false)),case)
+        assert(calls.moves==1 and not c.neural.pursuit_wait,case)
+      elseif case=='radial' then
+        advance(due-charon.now())
+        c.boss_spacing_frame=charon.frame()
+        boss.x,choose_cast=17.3,true
+        assert(c.neural:execute(c,me,boss,c.neural:decide(c,me,boss,false)),case)
+        assert(calls.casts==1 and calls.moves==0 and not c.neural.pursuit_wait,case)
+      end
+    end
+  end
 end
 do
   local c,me,enemies,calls,advance=scenario{}
@@ -1674,4 +2814,131 @@ do
 end
 for name,fn in pairs(saved) do value[name]=fn end
 policy=saved_policy
+if policy and policy.bolt_intercept then
+  local positions=assert(policy.bolt_positions)
+  local here={x=100.5,y=100.5,delay=0}
+  do
+    local stationary={{x=106.5,y=100.5,size_x=2}}
+    local path={release=7,dx=0,dy=0,click_radius=20}
+    local far=assert(policy.bolt_intercept(here,stationary,7,path))
+    assert(far.x==120 and far.y==100 and far.primary==3 and far.direct_primary==0)
+    local row=assert(positions({here},stationary,7,path))[1]
+    assert(row.x==far.x and row.y==far.y and row.primary==far.primary)
+    path.max_ms=0
+    local no,reason=policy.bolt_intercept(here,stationary,7,path)
+    assert(no==nil and reason=='budget')
+    for _,radius in ipairs{0,-1,21,1.5,'20',false} do
+      path.click_radius=radius
+      assert(not pcall(policy.bolt_intercept,here,stationary,7,path))
+      assert(not pcall(positions,{here},stationary,7,path))
+    end
+  end
+  local later={x=100.5,y=100.5,delay=4}
+  local shifted={x=101.5,y=102.5,delay=4}
+  local targets={{x=108.5,y=102.5,size_x=2}}
+  local course={release=7,dx=-0.5,dy=0,points={{x=104,y=102},{x=104,y=106}}}
+  local origins={here,later,shifted}
+  local rows=assert(positions(origins,targets,8,course))
+  assert(#rows==#origins and rows[1].x and rows[1].direct_primary~=rows[2].direct_primary)
+  for i,origin in ipairs(origins) do
+    local legacy=policy.bolt_intercept(origin,targets,8,
+      {release=7+origin.delay,dx=course.dx,dy=course.dy,points=course.points})
+    local row=rows[i]
+    if legacy then
+      for _,field in ipairs{'x','y','primary','others','direct_primary','direct_others'} do
+        assert(row[field]==legacy[field],field)
+      end
+    else
+      assert(row.x==nil and row.y==nil and row.primary==row.direct_primary and row.others==row.direct_others)
+    end
+  end
+
+  local stay={release=16,dx=0,dy=0}
+  local far={x=100.5,y=100.5,delay=12}
+  local widest={}
+  for i=1,12 do widest[i]=far end
+  local blocked={targets[1],{x=here.x,y=here.y,size_x=3}}
+  rows=assert(positions(widest,blocked,8,stay))
+  assert(#rows==12 and not policy.bolt_intercept(far,blocked,8,stay))
+  for _,row in ipairs(rows) do
+    assert(row.x==nil and row.y==nil and row.primary==0 and row.direct_primary==0)
+    assert(row.others==8 and row.direct_others==8)
+  end
+
+  local escaping={{x=25,y=0,size_x=2}}
+  local exit_course={release=7,dx=-1,dy=0}
+  assert(positions({here},escaping,8,exit_course))
+  local answer,reason=positions({here,far},escaping,8,exit_course)
+  assert(answer==nil and reason=='unsupported')
+
+  stay.max_ms=0
+  answer,reason=positions(widest,blocked,8,stay)
+  assert(answer==nil and reason=='budget')
+  for _,invalid in ipairs{{},{[2]=here},{here,[3]=far},{here,extra=far},{here,[13]=far},
+    {here,{x=here.x,y=here.y}},{here,{x=here.x,y=here.y,delay='4'}},
+    {here,{x=here.x,y=here.y,delay=0.5}},{here,{x=here.x,y=here.y,delay=-1}},
+    {here,{x=here.x,y=here.y,delay=13}},{here,{x=65536,y=0,delay=0}},
+    {here,{x=-0.5,y=0,delay=0}},{here,{x=0/0,y=0,delay=0}}} do
+    assert(not pcall(positions,invalid,targets,8,stay),'invalid origin hidden by deadline')
+  end
+  for _,invalid in ipairs{{release=17,dx=0,dy=0,max_ms=0},{release=7,dx=0,dy=0,max_ms=-1},
+    {release=7,dx=0,dy=0,max_ms=17},{release=7,dx=0,dy=0,max_ms='0'},
+    {release=7,dx=0,dy=0,max_ms=0,points={{x=1.1,y=0}}}} do
+    assert(not pcall(positions,{here},targets,8,invalid),'invalid course accepted')
+  end
+end
+do -- Only spend a cast on movement if its first leg actually avoids the impact.
+  local c,me,units,calls=scenario()
+  local u=units[1]
+  me.area,me.x,me.y,me.size_x=37,103.5,100.5,2
+  u.area,u.x,u.y,u.size_x,u.mode=37,100,100,2,4
+  local info={mode_chart=0,attack_missile=-1,attack_moves=false,melee_range=0}
+  local anim={ordinary_valid=true,sequence=false,speed256=256,cycle256=4096,phase256=0,
+    attack_target_known=true,attack_target_type=0,attack_target_id=me.id,markers={{frame=11,kind=1}}}
+  game.animation=function(kind,id) assert(kind=='monster' and id==u.id); return anim end
+  local monster,harm,cadence=value.monster,value.harm,value.cadence
+  value.monster=function() return info end
+  value.harm=function() return 20 end
+  value.cadence=function() return 1 end
+  c.hostiles=function() return units end
+  local spot={x=109,y=100,found=true,path={{x=109,y=100}}}
+  local actions={{name='Charged Bolt',attack=true,skill={id=38},seconds=.52},{name='escape',spot=spot}}
+  local net=c.neural
+  local rows={net.scorer:row{lethality_after=.5},net.scorer:row{lethality_after=.1}}
+  local scores={2,1}
+  local function choose() return net:avoid_impact(c,me,actions,rows,scores,1) end
+  assert(choose()==2,'timely step against an observed targeted windup')
+  anim.markers[1].frame=1
+  assert(choose()==1,'an immediate strike reaches both paths')
+  anim.markers[1].frame=14
+  assert(choose()==1,'a later strike is outside the proposed cast')
+  anim.markers[1].frame=11
+  spot.path={{x=102,y=100},{x=109,y=100}}
+  assert(choose()==1,'do not rely on a turn after the dispatched leg')
+  spot.path={{x=109,y=100}}
+  spot.hazard_there=1
+  assert(choose()==1,'do not redirect through a hazard')
+  spot.hazard_there=0
+  net.scorer:set(rows[2],'lethality_after',.6)
+  assert(choose()==1,'the full route also has to be viable')
+  net.scorer:set(rows[2],'lethality_after',.1)
+  info.attack_missile=27
+  assert(choose()==1,'a ranged marker is not a melee swing')
+  info.attack_missile=-1
+  anim.attack_target_id=9
+  assert(choose()==1,'an attack against someone else cannot force a dodge')
+  c.missile_lanes={{}}
+  map.missile_loss=function(_,x,y,tx,ty)
+    assert(x==me.x and y==me.y)
+    if tx then assert(tx==109.5 and ty==100.5); return 0 end
+    return .1
+  end
+  assert(choose()==2,'incoming lane avoids enough loss to repay the step')
+  anim.attack_target_id,u.x=me.id,111
+  assert(choose()==1,'do not introduce a melee contact while avoiding a missile')
+  anim.attack_target_id,net.forecast_deadline=9,100
+  charon.wall=function() return 100 end
+  assert(choose()==1 and calls.moves==0 and calls.casts==0,'expiry keeps the incumbent and never dispatches')
+  value.monster,value.harm,value.cadence=monster,harm,cadence
+end
 print('neural combat checks passed')

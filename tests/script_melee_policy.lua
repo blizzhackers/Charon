@@ -15,6 +15,34 @@ local function result(model, life, events)
     return {policy.melee_risk(model, life, events)}
 end
 local risk_exact = policy.melee_risk_exact
+do
+    local p = {x=103.5,y=100.5,size_x=2}
+    local s = {x=100,y=100,size_x=2,range=0,frames=8,seconds=1}
+    local options, holding = policy.melee_steps(p,{s},14.1)
+    assert(holding == 1 and #options > 0 and #options <= 24)
+    near(options[1].gain,1-6/25)
+    assert(options[1].exposure==0 and options[1].frames==6)
+    local stay,step,added=policy.melee_leg(p,{s},14.1,options[1].x,options[1].y)
+    assert(stay==1 and step==0 and added==false)
+    stay,step,added=policy.melee_leg({x=107.5,y=100.5,size_x=2},{s},14.1,98,100)
+    assert(stay==0 and step==1 and added==true)
+    rejects(function() policy.melee_leg(p,{s},14.1,-1,10) end)
+    rejects(function() policy.melee_leg(p,{s},14.1,100.5,101) end)
+    rejects(function() policy.melee_leg(p,{s},14.1,1) end)
+    rejects(function() policy.melee_leg(p,{false},14.1,1,2) end)
+    assert(#policy.melee_steps(p,{},14.1)==0)
+    rejects(function() policy.melee_steps(p,{[2]=s},14.1) end)
+    rejects(function() policy.melee_steps(p,{s},0) end)
+    rejects(function() policy.melee_steps(p,{s},0/0) end)
+    rejects(function() policy.melee_steps(p,{false},14.1) end)
+    for key,bad in pairs({x=100.5,y=-1,size_x=128,range=255,frames=17,seconds=-1}) do
+        local saved = s[key]
+        s[key] = bad
+        rejects(function() policy.melee_steps(p,{s},14.1) end)
+        rejects(function() policy.melee_leg(p,{s},14.1,110,100) end)
+        s[key] = saved
+    end
+end
 local function same(a, b)
     assert(#a == 4 and #b == 4)
     for i = 1, 4 do near(a[i], b[i]) end

@@ -16,6 +16,7 @@
 --      record credits her kill.
 
 local action = require 'lib.action'
+local andariel = require 'lib.andariel'
 local fsm = require 'lib.fsm'
 local builds = require 'lib.builds'
 local combat_lib = require 'lib.combat'
@@ -32,10 +33,10 @@ local travel = require 'lib.travel'
 local world = require 'lib.world'
 local value = require 'lib.value'
 
-local TOWN, DEN, CATACOMBS_4 = 1, 8, 37
+local TOWN, DEN, CATACOMBS_4 = 1, 8, andariel.AREA
 local COLD_PLAINS = 3 -- earn early recovery supplies on the main route after the Den
-local ANDARIEL_CLASS = 156
-local QUEST_DEN, QUEST_ANDARIEL = 1, 6
+local ANDARIEL_CLASS = andariel.CLASS
+local QUEST_DEN, QUEST_ANDARIEL = 1, andariel.QUEST
 local QUEST_TOWER, COUNTESS_CELLAR = 5, 25 -- Forgotten Tower; Tower Cellar Level 5
 local TOWER_PREP_START, TOWER_MAX_LEVEL = 5, 11 -- optional preparation starts at five; eleven is a hard ceiling
 local TOWER_FAILURE_LIMIT = 3 -- a missing Countess must not restart preparation forever
@@ -275,11 +276,6 @@ local DEEP_POTIONS = { hp = 8, mp = 10, vps = 0, yps = 2, tsc = 1 }
 local CATACOMBS_1 = 34
 local BOSS_HEALING = 3 -- healing doses to walk up to a boss with
 local ADDS_SIGHT = 16 -- a boss's company this close is fought before the boss is singled out
--- Andariel is met back along the way in, not in her hall: she outruns her
--- company, which then arrives through the door a few at a time.
-local LURE_BACK, LURE_MIN, LURE_MS = 30, 12, 6000 -- subtiles walked back; least worth walking; give up after
-local TRAIL_STEP, TRAIL_POINTS = 4, 60 -- breadcrumbs of the approach
-
 local me0 = game.me()
 -- (`act1.build` in the store names a variant of the class's build to try:
 -- see lib/builds. Whoever starts the run sets it; nothing here does.)
@@ -3208,8 +3204,10 @@ bot = fsm.new('warm', {
       if flag('corpse_area') then return 'corpse' end
       -- The Den's reward is Akara's to give, and a new game starts beside her.
       local den = game.quest(QUEST_DEN)
-      if me.in_town and den and den.reward_pending and not den.completed and not m.data.den_reward_tried then
-        return 'den_reward', 'Akara, for the Den'
+      if den and den.reward_pending and not den.completed then
+        -- Credit can arrive during a gear swap. Resume the clear state's return to Akara.
+        if me.area == DEN then return 'clear', 'Den reward pending' end
+        if me.in_town and not m.data.den_reward_tried then return 'den_reward', 'Akara, for the Den' end
       end
       local step, step_why = opening(m, me)
       if step then return step, step_why end
@@ -4397,7 +4395,11 @@ bot = fsm.new('warm', {
         m.data.rogue_shopped = true
         return RAVEN.close(m, 'decide', m:elapsed() > 30000 and 'Rogue shopping deadline reached' or 'Charsi not reached')
       end
-      local charsi = m.data.talker:talk(me, 'Charsi')
+      local charsi, missed = m.data.talker:talk(me, 'Charsi', true)
+      if missed then
+        m.data.rogue_shopped = true
+        return RAVEN.close(m, 'decide', 'Charsi did not answer (' .. missed .. ')')
+      end
       if not charsi then return end
       if not game.ui('npc_shop') then
         if now() - (m.data.trade_at or 0) >= 500 then
@@ -5312,170 +5314,8 @@ bot = fsm.new('warm', {
     end,
   },
 
-  andariel = {
-    -- Every way in is a new approach: its own trail, and its own walk back.
-    enter = function(m)
-      m.data.lure, m.data.lured, m.data.andariel_trail = nil, nil, nil
-      m.data.andariel_mover = move.new({purpose = 'hunt:andariel'})
-    end,
-    tick = function(m)
-      local me = game.me()
-      if me.area ~= CATACOMBS_4 then return 'decide' end
-      if quest_done(QUEST_ANDARIEL) then return 'done', 'Andariel is dead' end
-      if m.data.andariel_credit_refresh then
-        return 'save_exit', 'Andariel remains uncredited after a refresh attempt'
-      end
-      local andariel = world.nearest(game.units('monster'), me, function(u) return u.class_id == ANDARIEL_CLASS end)
-      if andariel and not andariel.alive then
-        m.data.andariel_credit_refresh = andariel.id
-        return 'sync_quests', 'Andariel died; refresh quest credit'
-      end
-      if andariel then
-        m.data.boss_id = andariel.id
-        bot.observe_andariel_damage(m, andariel)
-        m.data.andariel_last_seen = {x=andariel.x,y=andariel.y,id=andariel.id}
-        if not m.data.andariel_logged then
-          m.data.andariel_logged = true
-          print(string.format('andariel: life %.0f at %d%%, %.1f life per second, unique=%s superunique=%s boss=%s',
-            value.life(andariel), andariel.life_percent or 100, value.dps(andariel), tostring(andariel.unique),
-            tostring(andariel.superunique), tostring(andariel.boss)))
-        end
-      end
-      -- The reserve is topped up on the way in; once the fight is on, leaving
-      -- is for the survival rules to decide.
-      if not m.data.boss_engaged then
-        local restock, why = boss_restock(m, me)
-        if restock then return restock, why end
-      end
-      local trail = m.data.andariel_trail or {}
-      m.data.andariel_trail = trail
-      if not m.data.lure and (not trail[#trail] or world.distance(me, trail[#trail]) >= TRAIL_STEP) then
-        trail[#trail + 1] = { x = me.x, y = me.y }
-        if #trail > TRAIL_POINTS then table.remove(trail, 1) end
-      end
-      -- How the duel goes, once a second: her life is what the fight is paid for.
-      if andariel and andariel.alive and now() - (m.data.andariel_noted or 0) >= 1000 then
-        local seen = m.data.andariel_seen
-        local speed = seen and world.distance(seen, andariel) / math.max(0.001, (now() - seen.at) / 1000) or 0
-        m.data.andariel_noted, m.data.andariel_seen = now(), { x = andariel.x, y = andariel.y, at = now() }
-        print(string.format('andariel: %d%% at %.1f, %s, moving %.1f subtiles/s; life %d%% mana %d%%',
-          andariel.life_percent or 100, world.distance(me, andariel),
-          game.state('monster', andariel.id, 11) and 'chilled' or 'not chilled', speed,
-          me.life / me.max_life * 100, (me.max_mana or 0) > 0 and me.mana / me.max_mana * 100 or 0))
-      end
-      -- Once begun, the walk back is finished whether or not she stays in sight.
-      local lure = m.data.lure
-      if lure and not m.data.lured then
-        if world.distance(me, lure) > 3 and now() - lure.since <= LURE_MS
-          and not (andariel and andariel.alive and world.distance(me, andariel) <= 5) then
-          m.data.andariel_mover.purpose = 'retreat:lure' -- the record's label only
-          if m.data.andariel_mover:follow(lure.x, lure.y) ~= 'failed' then return end
-        end
-        m.data.lured = true
-      end
-      if andariel and andariel.alive and world.distance(me, andariel) < 30
-        and map.line_of_sight(me.x, me.y, andariel.x, andariel.y) then
-        services.prepare_antidote(me) -- a delayed item reply must not suspend combat
-        m.data.boss_engaged = true
-        combat.boss_at = now() -- mana is fed ahead of the duel (combat:drink)
-        if not m.data.lured then
-          if not m.data.lure then
-            local back, walked = nil, 0
-            for i = #trail - 1, 1, -1 do
-              walked = walked + world.distance(trail[i], trail[i + 1])
-              back = trail[i]
-              if walked >= LURE_BACK then break end
-            end
-            if back and walked >= LURE_MIN then
-              m.data.lure = { x = math.floor(back.x), y = math.floor(back.y), since = now() }
-              print(string.format('andariel: seen at %.0f; meeting her %.0f subtiles back at (%d,%d)',
-                world.distance(me, andariel), walked, m.data.lure.x, m.data.lure.y))
-            else
-              m.data.lured = true
-            end
-          end
-          if m.data.lure then return end -- the walk back starts on the next tick
-        end
-        -- Her company shoots and resurrects while she is being fought, and
-        -- comes round her meanwhile: it goes first, all of it she can fight,
-        -- and the boss last (the maintainer, 2026-11-15: "when a boss is
-        -- present we'll need to kill it last and focus on clearing monsters
-        -- around us, since they tend to trap us while we're fighting the
-        -- boss making kiting the boss impossible"). Until then the two were
-        -- offered together and the usual target choice took whichever it
-        -- rated higher at the moment: in seven runs every one of sixty
-        -- logged choices aimed at Andariel had another monster being fought
-        -- within five seconds of it.
-        local function hers(u) return u.id ~= andariel.id and world.distance(me, u) <= AVOID.boss_sight end
-        local company = combat:threat(me, AVOID.boss_sight, hers) ~= nil
-        combat.boss_last = company and andariel.id or nil -- (not in what Static Field is cast for, until she is alone)
-        combat:fight(me, 40, company and hers or function(u)
-          return u.id == andariel.id or world.distance(me, u) <= 5
-        end, not company and andariel.id or nil)
-        return
-      end
-      -- On the way in everything within AVOID.boss_sight of her is killed, whatever
-      -- it pays: what is run past follows her to the boss (the maintainer,
-      -- 2026-11-15: "we should actively clear the boss level"). Until then
-      -- the way in was run like any other, after clearing it ended five
-      -- games in a row at the elite Afflicted by the stairs.
-      if reflexes(me, AVOID.boss_sight) then return end
-      local destination, source = andariel or m.data.andariel_last_seen, andariel and 'live' or 'last seen'
-      if not destination then
-        if not m.data.lair then
-          for _, preset in ipairs(map.presets(CATACOMBS_4)) do
-            if preset.type == 'monster' and preset.class_id == ANDARIEL_CLASS then m.data.lair = preset end
-          end
-        end
-        if not m.data.lair then return 'failed', "Andariel's spawn is not in the map data" end
-        destination, source = m.data.lair, 'spawn'
-      end
-      local goal = m.data.andariel_goal
-      -- Keep subcell jitter from resetting route retries while following a moving boss.
-      if not goal or world.distance(goal.observed, destination) > 2.5 then
-        goal = {x=math.floor(destination.x),y=math.floor(destination.y),source=source,
-          observed={x=destination.x,y=destination.y}}
-        m.data.andariel_goal = goal
-        print(string.format('andariel: approach %s position (%d,%d)', source, goal.x, goal.y))
-      else
-        goal.source = source
-      end
-      local walk = m.data.andariel_mover
-      walk.purpose = 'hunt:andariel' -- the record's label only
-      local status = walk:follow(goal.x, goal.y)
-      if (status == 'failed' or status == 'arrived') and source == 'last seen' then
-        -- She has moved on from where she was last seen (we came back on
-        -- foot, or she followed us part of the way): look in her hall.
-        print('andariel: not where she was last seen; trying her hall')
-        m.data.andariel_last_seen, m.data.andariel_goal = nil, nil
-        return
-      end
-      if status == 'failed' or status == 'arrived' then
-        -- Refresh a stale collision snapshot once; never reset the mover's
-        -- retries/door history every tick or renew this allowance after town.
-        if not m.data.lair_refreshed then
-          m.data.lair_refreshed = true
-          map.invalidate('collision')
-          status = walk:plan()
-        end
-        if status == 'failed' or status == 'arrived' then
-          if not m.data.andariel_terminal_logged then
-            m.data.andariel_terminal_logged = true
-            local endpoint = walk.path and walk.path[#walk.path]
-            local function position(unit)
-              return unit and string.format('%.2f,%.2f',unit.x,unit.y) or 'unavailable'
-            end
-            print(string.format('andariel: terminal approach boss=%s alive=%s position=(%s) distance=%s los=%s player=(%s) source=%s goal=(%s) endpoint=(%s) status=%s mover=%s refresh_used=%s',
-              tostring(andariel and andariel.id),tostring(andariel and andariel.alive),position(andariel),
-              tostring(andariel and world.distance(me,andariel)),
-              tostring(andariel and map.line_of_sight(me.x,me.y,andariel.x,andariel.y)),position(me),source,
-              position(goal),position(endpoint),status,tostring(walk.status),tostring(m.data.lair_refreshed)))
-          end
-          return 'save_exit', 'Andariel approach ' .. status .. ' without a visible boss after one map refresh'
-        end
-      end
-    end,
-  },
+  andariel = andariel.new({ combat = combat, boss_sight = AVOID.boss_sight, quest_done = quest_done,
+    restock = boss_restock, reflexes = reflexes }),
 
   -- Death: ESC brings us back to life in town; the corpse stays where we fell.
   -- Instead of a naked walk back, save and exit: in single player the corpse
@@ -5758,11 +5598,7 @@ function bot.town_heals(boss_fight)
   return (boss_fight or flag('progress') or not quest_done(QUEST_DEN) or bot:is('raven')) and true or false
 end
 
-function bot.observe_andariel_damage(m, boss)
-  if boss.class_id == ANDARIEL_CLASS and (boss.alive == false or (boss.alive and boss.life_percent and boss.life_percent < 100)) then
-    m.data.andariel_supply_damaged = true
-  end
-end
+bot.observe_andariel_damage = andariel.observe_damage
 
 function bot.check_recovery_encounter(me)
   local encounter, hop = bot.data.recovery_encounter, trip.hop

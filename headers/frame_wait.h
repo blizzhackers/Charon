@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cmath>
+
 // How long the game's message loop may sleep after an idle pass. Kept free of
 // game dependencies so the arithmetic can be tested against a model of the
 // single player frame gate (tests/frame_wait.cpp).
@@ -7,6 +9,12 @@
 // The gate (SrvProcessAllGames, 0x52fc20) runs a frame once `now - last`
 // reaches `period`, where `last` is the tick it recorded for the frame before.
 namespace FrameWait {
+    // A binary fraction gives the script clock an exact origin for 40 ms
+    // increments. Round forward by less than one microsecond on game entry.
+    inline double GameClockEntryMs(double ms) {
+        return std::ceil(ms * 1024.0) / 1024.0;
+    }
+
     // What the game itself slept after every pass (MessageGameLoop, 0x451c42).
     const unsigned IdleMs = 10;
 
@@ -24,6 +32,28 @@ namespace FrameWait {
         if (stepped) return 0;
         return unsigned(period) < IdleMs ? unsigned(period) : IdleMs;
     }
+
+    // A viewer may slow a deterministic game without changing the time
+    // seen by the simulation. Pace distinct playable frames on a real
+    // deadline. Never make up a loading screen or a pause by fast-forwarding.
+    struct ViewerClock {
+        unsigned due = 0, lastFrame = 0;
+        int lastPeriod = 0;
+
+        unsigned Wait(bool playing, unsigned frame, unsigned now, int period) {
+            if (!playing || period <= 0 || period > 1000) {
+                lastPeriod = 0;
+                return 0;
+            }
+            if (lastPeriod == period && frame == lastFrame) return 0;
+            // Unsigned differences also cover a tick or frame counter wrap.
+            if (lastPeriod != period || frame - lastFrame != 1 || now - due >= unsigned(period)) due = now;
+            due += unsigned(period);
+            lastPeriod = period;
+            lastFrame = frame;
+            return due - now;
+        }
+    };
 
     // The duplicate sender (0x478350) uses 200 ms, or 50 ms for skills.
     // Active single player uses exactly 40 ms per client frame, as scripts do:

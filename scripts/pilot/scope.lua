@@ -6,7 +6,7 @@
 --
 -- Out of scope (the M0 milestone, 2026-11-23): Andariel, the Countess, Blood Raven as a
 -- quest, the respec, and progression past level 12. Everything else `level12` plays on
--- the way to level 12 is ported.
+-- the way to level 12 is ported. The `andyfinish` arm admits Andariel and her supplies.
 --
 -- `SCOPE.refuse` logs the boundary, publishes a typed terminal result in the store, and
 -- unwinds the tick (a Lua error carrying `SCOPE.STOP`, caught by game/pilot.lua), so that

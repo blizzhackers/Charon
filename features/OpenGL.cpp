@@ -423,10 +423,10 @@ public:
         MemoryPatch(0x4fa742) << CALL(SetCanvasCursorPosition) << ASM::NOP;
         if (ScriptDriven() || Headless()) {
             // The window is created always on top (dwExStyle 0x40008 = WS_EX_TOPMOST |
-            // WS_EX_APPWINDOW, pushed at 0x4F582C): a scripted or headless one is neither
-            // on top nor activated by a click (WS_EX_NOACTIVATE), and keeps its taskbar
-            // button.
-            MemoryPatch(0x4f582d) << DATA(DWORD(WS_EX_APPWINDOW | WS_EX_NOACTIVATE));
+            // WS_EX_APPWINDOW, pushed at 0x4F582C). Keep only the taskbar button.
+            // Only an explicitly watched window can be activated by a click.
+            const DWORD style = WS_EX_APPWINDOW | (WatchScript() ? 0 : WS_EX_NOACTIVATE);
+            MemoryPatch(0x4f582d) << DATA(style);
             MemoryPatch(0x4f585d) << CALL(ShowScriptedWindow) << ASM::NOP;
         }
     }

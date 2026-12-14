@@ -7,8 +7,46 @@
 -- of act1 is a field of that table, shared by every pilot module.
 -- Changed by hand since: the stop rule's refusals (`-- pilot: the stop rule`; ADAPTER.md
 -- section 0). The module is the source now; act1 is the reference.
+local waypoint_cost = require('pilot.waypoint_cost')
 return function(P)
 setfenv(1, P)
+local BLACK_MARSH, JAIL_1, INNER_CLOISTER, CATACOMBS_2 = 6, 29, 32, 35
+local CATHEDRAL = 33
+local CATACOMBS_RUN_PACE = 14.1 -- subtiles per second, as in the movement policy
+local cat_waypoint_preset
+
+function OPENING.advance(m, me)
+  if not build.funded_den_advance or me.area ~= 2 or me.level < OPENING.level or not m.data.den_marker
+    or m.data.opening_off or quest_done(QUEST_DEN) then return end
+  local first_spell = combat:known_skills()[build.skills[1]]
+  if not first_spell or (first_spell.base_level or 0) == 0 then return end
+  local held = stock.carried()
+  local cost = math.max(0, OPENING.stock - held.mp) * MANA_POTION_GOLD
+    + math.max(0, 2 - held.hp) * HEALING_POTION_GOLD
+    + (held.tsc == 0 and SCROLL_GOLD or 0)
+  local ready = cost == 0 and me.life >= me.max_life * EARLY_FORWARD_LIFE
+    and me.mana >= me.max_mana * EARLY_FORWARD_MANA
+  if not ready then
+    if m.data.den_advance_tried then return end
+    local gold = stock.gold(me)
+    if gold < cost and gold + PROGRESS.sale_value(m, me) < cost then return end
+  end
+  if #combat:hostiles(me, TRAVEL_SIGHT) > 0 or not combat:ground_clear(me) then return end
+  if ready then
+    m.data.opening_off = true
+    trip:to(DEN)
+    return 'travel', 'the Den directly, with the first spell and the carried reserve'
+  end
+  m.data.den_advance_tried, m.data.den_advance_approach, m.data.moor_cleared = true, true, true
+  return 'den_marker', 'town through the Den marker, to buy the funded reserve'
+end
+
+-- Less than the opening reserve and no way to buy even one mana potion.
+local function unfunded(me)
+  return services.portal_scrolls() == 0 and stock.mana() < OPENING.stock
+    and stock.gold(me) + services.sale_value(me) < MANA_POTION_GOLD
+end
+
 -- The next step of the opening, or nothing when it does not apply (no scroll
 -- left, the waypoint already known, a later game): then the Den is simply next.
 function opening(m, me)
@@ -40,21 +78,41 @@ function opening(m, me)
       return 'travel', 'Blood Moor, where the opening goes on'
     end
     if me.area ~= 2 then return end
+    local direct, why = OPENING.advance(m, me)
+    if direct then return direct, why end
     -- The Blood Moor first, until she can pay for her potions (the
     -- maintainer's route): its monsters are hers at level 1, and with
     -- nothing to her name after the Den she was sent back here at level 3.
-    if build.moor_first and not m.data.moor_done and means(me) < SUPPLY_OK then
+    if build.moor_first and not m.data.moor_done and means(m, me) < SUPPLY_OK then
       return 'opening_moor', string.format('the Blood Moor, until she can pay for %d mana potions', SUPPLY_OK)
     end
     -- The Blood Moor before the Cold Plains: see OPENING.clear_moor.
     if OPENING.clear_moor and not m.data.moor_cleared then
       return 'opening_clear', 'the Blood Moor, until she is level 2 and stocked'
     end
+    -- Price the first rooms before crossing the border. A partial rejuvenation
+    -- may be our last heal, and buys less mana than one blue potion.
+    if build.fund_at_waypoint and build.players_by_gold and build.players
+      and stock.mana_points(me) < stock.mana_dose(me) and unfunded(me) then
+      m.data.plains_players = build.players
+      players(m, m.data.plains_players, true)
+      print('opening: Cold Plains at P' .. m.data.plains_players .. ' without a full mana dose')
+    end
     trip:to(COLD_PLAINS)
     return 'travel', 'Cold Plains'
   end
-  if me.in_town then return 'den_return', 'through the portal to the Den' end
+  if me.in_town then
+    m.data.plains_players = nil
+    return 'den_return', 'through the portal to the Den'
+  end
   if me.area ~= COLD_PLAINS then return end
+  if wp_refused[TOWN] then return 'save_exit', 'the waypoint back to town was refused during the opening' end
+  -- Only search while the activated waypoint can bring us home. A retreat
+  -- or an exhausted search consumes the attempt, so the next decision rides.
+  if build.fund_at_waypoint and not m.data.plains_searched and unfunded(me) then
+    m.data.plains_searched = true
+    return 'opening_moor', 'earn supplies beside the Cold Plains waypoint'
+  end
   m.data.waypoint_to = TOWN
   return 'take_waypoint', 'town, and the portal to the Den'
 end
@@ -75,7 +133,16 @@ function waypoint_budget(me)
     or recovery_anchor(me) and RECOVERY_WAYPOINT_MS or OPTIONAL_WAYPOINT_MS
 end
 
-function select_waypoint(m, me, resume)
+local function nearby_waypoint(me, reach, require_clear)
+  local objects = game.units('object')
+  return world.nearest(objects, me, function(o)
+    return o.waypoint and world.distance(me, o) <= reach and map.line_of_sight(me.x, me.y, o.x, o.y)
+      and (not require_clear or not move.closed_door_ahead(me, o, nil, objects))
+  end)
+end
+
+function select_waypoint(m, me, resume, cat_waypoint, cat_nearby)
+  if cat_waypoint == 'defer' or cat_waypoint == 'owned' then return false end
   local info = game.level_info(me.area)
   if not info or not info.waypoint or me.in_town or known_waypoints()[me.area] then return false end
   -- One seen and clicked that would not open is not tried again this game:
@@ -88,23 +155,33 @@ function select_waypoint(m, me, resume)
   -- (the maintainer, 2026-11-15: "in my decades of playing the game I've
   -- never seen it not spawn... it's more likely that we messed up finding
   -- it"). Until then the verdict stood for the session and she walked past it.
+  -- On the forward boss trip, defer far anchors when the next leg is funded.
+  local goal = m.data.objective
+  local opportunistic = resume == 'farm'
+    and goal and (goal.boss_route or goal.progress) and m.data.farm_area == goal.area
+    and not m.data.boss_supply_stage and not m.data.farm_wp_walk
+    and trip.status == 'moving' and (trip.target == CATACOMBS_2 or trip.target == CATACOMBS_4)
+    and ((build.opportunistic_jail and me.area == JAIL_1)
+      or (build.opportunistic_marsh and me.area == BLACK_MARSH and PROGRESS.supply_deficit() == 0))
+  local blocked = m.data.wp_approach_blocked and m.data.wp_approach_blocked[me.area]
+  local reach = (opportunistic or blocked) and WAYPOINT.beside or WAYPOINT_NEAR
   local seen
-  if m.data.no_wp == me.area or flag('no_wp.' .. me.area) then
-    seen = world.nearest(game.units('object'), me, function(o)
-      return o.waypoint and world.distance(me, o) <= WAYPOINT_NEAR and map.line_of_sight(me.x, me.y, o.x, o.y)
-    end)
-    if not seen then return false end
+  if blocked or m.data.no_wp == me.area or flag('no_wp.' .. me.area) then
+    seen = nearby_waypoint(me, reach, blocked)
+    if not seen then
+      if blocked then m.data.no_wp = me.area end
+      return false
+    end
     print(string.format('waypoint: the one given up on in %s is at (%d,%d), %.1f from her: taking it',
       game.level_name(me.area), seen.x, seen.y, world.distance(me, seen)))
     m.data.no_wp = nil
+    if blocked then m.data.wp_approach_blocked[me.area] = nil end
     set_flag('no_wp.' .. me.area, nil)
   end
   local recovery = recovery_anchor(me)
   if recovery and has_vendor_loot() then return false end -- cash in useful recovery drops before detouring
-  local anchor = WAYPOINT_ANCHORS[me.area] or recovery
-  local nearby = seen or not anchor and world.nearest(game.units('object'), me, function(o)
-    return o.waypoint and world.distance(me, o) <= WAYPOINT_NEAR and map.line_of_sight(me.x, me.y, o.x, o.y)
-  end)
+  local anchor = not opportunistic and (WAYPOINT_ANCHORS[me.area] or recovery)
+  local nearby = seen or cat_nearby or not anchor and nearby_waypoint(me, reach)
   if not anchor and not nearby then return false end
   m.data.wp_spawn, m.data.wp_resume = nearby or nil, resume
   return true
@@ -116,18 +193,23 @@ function finish_waypoint(m, reason)
   return resume, reason
 end
 
+local function can_restock(m, me, healing)
+  local cost, scrolls = PROGRESS.supply_deficit(false, healing)
+  if scrolls == 0 then return false end
+  -- The last scroll is spent getting there. Buy its replacement before the next leg.
+  if scrolls == 1 then cost = cost + SCROLL_GOLD end
+  local gold = stock.gold(me)
+  return gold >= cost or gold + PROGRESS.sale_value(m, me) >= cost
+end
+
 function boss_restock(m, me)
   if stock.healing() >= BOSS_HEALING then
     m.data.boss_supply_attempted = nil
     return
   end
   if m.data.boss_supply_attempted == me.area then return end
-  if me.area == CATACOMBS_4 and store.get('bench.boss_supply_recovery') == true then
-    local cost, scrolls = PROGRESS.supply_deficit()
-    if scrolls == 0 or #combat:hostiles(me, 7) > 0 then return end
-    local budget = cost + (scrolls == 1 and SCROLL_GOLD or 0)
-    local gold = stock.gold(me)
-    if gold < budget and gold + PROGRESS.sale_value(m, me) < budget then return end
+  if me.area == CATACOMBS_4 and (build.balance_route_supplies or store.get('bench.boss_supply_recovery') == true) then
+    if #combat:hostiles(me, 7) > 0 or not can_restock(m, me, BOSS_HEALING) then return end
     m.data.boss_supply_attempted = me.area
     return 'portal_heal', 'restock healing before the boss approach'
   end
@@ -142,15 +224,11 @@ function boss_restock(m, me)
 end
 
 function travel_restock(m, me)
-  local healing, mana = stock.healing(), stock.carried().mp
-  if healing > 1 then m.data.travel_supply_attempted = nil; return end
+  if stock.healing() > 1 then m.data.travel_supply_attempted = nil; return end
   if me.in_town or not quest_done(QUEST_DEN)
     or (m.data.travel_supply_attempted and m.data.travel_supply_attempted[me.area]) then return end
-  local budget = math.max(0, SUPPLY_LOW - mana) * MANA_POTION_GOLD
-    + 2 * HEALING_POTION_GOLD
-  if services.portal_scrolls() > 0 and #combat:hostiles(me, 12) == 0
-    and #(combat.missile_lanes or {}) == 0
-    and (me.gold + (me.stash_gold or 0) >= budget or has_vendor_loot()) and act.ready() then
+  if #combat:hostiles(me, 12) == 0 and #(combat.missile_lanes or {}) == 0
+    and can_restock(m, me) and act.ready() then
     m.data.travel_supply_attempted = m.data.travel_supply_attempted or {}
     m.data.travel_supply_attempted[me.area] = true
     return 'portal_heal', 'restock healing on a quiet stretch of travel'
@@ -223,13 +301,19 @@ end
 -- and pays for all the levelling beyond it. Reckoned from the waypoints she
 -- had, she stayed in the two crypts beside the Cold Plains at level 8,
 -- because the Tower was eight levels' walk away.
-function all_farms(evaluation)
+-- After failed attempts she's only shopping for the next level. Price that
+-- short trip from a usable waypoint. If none is known yet she still needs
+-- the ordinary acquisition route to get one.
+function all_farms(evaluation, owned)
   local level_info = evaluation and evaluation.level_info or game.level_info
   local from = {}
   for level = WORTH.first, WORTH.last do
     local info = level_info(level)
-    if info and info.waypoint then from[level] = leveling.hops_from(level, evaluation) end
+    if info and info.waypoint and (not owned or owned[level]) then
+      from[level] = leveling.hops_from(level, evaluation)
+    end
   end
+  if owned and not next(from) then return all_farms(evaluation) end
   local candidates, via, onward = {}, {}, {}
   for level = WORTH.first, WORTH.last do
     local info = level_info(level)
@@ -304,11 +388,13 @@ function PROGRESS.show(goal)
   set_flag('objective', goal and (goal.progress and 'Andariel: ' or 'Leveling: ') .. game.level_name(goal.area) or nil)
 end
 
-function PROGRESS.supply_deficit(fresh)
+function PROGRESS.supply_deficit(fresh, healing)
   local held = stock.carried(fresh)
-  local hp, mp = held.hp + held.rv, held.mp + held.rv
+  -- Each emergency dose covers one slot. Replacing mana costs more than healing.
+  local mana = math.min(held.rv, math.max(0, SUPPLY_LOW - held.mp))
+  local hp, mp = held.hp + held.rv - mana, held.mp + mana
   local scrolls = spare_scrolls(held.tsc)
-  local cost = math.max(0, 2 - hp) * HEALING_POTION_GOLD
+  local cost = math.max(0, (healing or 2) - hp) * HEALING_POTION_GOLD
     + math.max(0, SUPPLY_LOW - mp) * MANA_POTION_GOLD
     + (scrolls == 0 and SCROLL_GOLD or 0)
   return cost, scrolls, hp, mp
@@ -323,7 +409,7 @@ function PROGRESS.sale_value(m, me)
   return m.data.supply_sale_value
 end
 
-function PROGRESS.supply_farm(m, me, kept)
+function PROGRESS.supply_farm(m, me, kept, recover)
   local known = known_waypoints()
   if kept and kept.level == me.level and known[kept.via]
     and not (m.data.spent and m.data.spent[kept.area])
@@ -347,6 +433,28 @@ function PROGRESS.supply_farm(m, me, kept)
   if #eligible == 0 then return end
   -- A waypoint in the same area avoids another border crossing before a refill.
   if #direct > 0 and spare_scrolls(stock.carried().tsc) == 0 then eligible = direct end
+  if recover then
+    -- Saving and exiting can put her back at the same waypoint with the
+    -- same empty belt. Prefer another reachable area until resupplied.
+    local failed = build.check_boss_departure and flag('recovery_failed_area')
+    if failed and #eligible > 1 then
+      for i, area in ipairs(eligible) do
+        if area == failed then
+          table.remove(eligible, i)
+          print('objective: alternate supply route after ' .. game.level_name(failed))
+          break
+        end
+      end
+    end
+    -- After a supply failure, choose the least demanding reachable cohort first.
+    local lightest, recovery = math.huge, {}
+    for _, area in ipairs(eligible) do
+      local level = evaluation.level_info(area).monster_level
+      if level < lightest then lightest, recovery = level, {} end
+      if level == lightest then recovery[#recovery + 1] = area end
+    end
+    eligible = recovery
+  end
   local policy = combat.neural
   local power = policy and policy.cast_power and policy.cast_power(combat:known_skills()) or 0
   local area, why = leveling.choose(me, build, {candidates=eligible, spent=m.data.spent, hops=reach,
@@ -362,7 +470,7 @@ function PORTAL.stage_boss_supplies(m, me)
   if cost == 0 or gold >= cost or (not m.data.portal_return_unsafe and scrolls > 0) then return end
   local farm = PROGRESS.supply_farm(m, me)
   if not farm then return end
-  SCOPE.refuse('boss_supply_stage', 'unfunded supply reserve after urgent boss portal') -- pilot: the stop rule
+  if not build.andy_finish then SCOPE.refuse('boss_supply_stage', 'unfunded supply reserve after urgent boss portal') end
   m.data.boss_supply_stage = {farm=farm}
   m.data.farm_commit, m.data.town_done = nil, true
   trip:discard_leg_resume()
@@ -429,6 +537,22 @@ function PROGRESS.waypoint_anchor(route, known)
       if level ~= TOWN and known[level] then return level, #route - index end
     end
   end
+end
+
+-- A sale can interrupt a crossing. The portal preserves every hop beyond
+-- the last known waypoint, even when its level is not the final goal.
+function PROGRESS.return_after_sale(goal, origin)
+  if not goal or goal.refresh or not origin then return false end
+  if goal.area == origin then return true end
+  local route = travel.route(TOWN, goal.area)
+  if not route then return false end
+  local known = known_waypoints()
+  for i = #route, 1, -1 do
+    local area = route[i].to
+    if area == origin then return true end
+    if known[area] then return false end
+  end
+  return false
 end
 
 function PROGRESS.acquisition_shortcut(me, anchor, left, walking_hops)
@@ -626,12 +750,214 @@ function PROGRESS.log_route_time(comparison, area, score, timing)
     local row = timing.rows[level]
     if not row then return 'area=' .. level .. ' quote=unavailable' end
     local q = row.quote
-    return string.format('area=%d score=%.6f scale=%s stay_seconds=%d legacy_seconds=%d family=%s via=%s seconds=%.6f edge_hops=%d edge_sample_uses=%d kind_hops=%d kind_sample_uses=%d prior_hops=%d fixed_hops=%d',
+    return string.format('area=%d score=%.6f scale=%s stay_seconds=%g legacy_seconds=%d family=%s via=%s seconds=%.6f edge_hops=%d edge_sample_uses=%d kind_hops=%d kind_sample_uses=%d prior_hops=%d fixed_hops=%d',
       level, row.score, row.kind, row.stay, row.legacy_seconds, q.family, tostring(q.via or 'none'), q.seconds,
       q.edge_hops, q.edge_samples, q.kind_hops, q.kind_samples, q.prior_hops, q.fixed_hops)
   end
   print(string.format('objective: route_time_shadow scope=completion_conditioned comparison=%s legacy_score=%s legacy_area_quote={%s} timed_winner={%s} missing_candidates=%d',
     comparison, score and string.format('%.6f', score) or 'none', describe(area), describe(timing.best), timing.missing))
+end
+
+local function boss_route_reached_marsh(me)
+  -- Keep the forward route after a reset, even if the Marsh waypoint had not opened.
+  if flag('boss_route_started') then return true end
+  local reached = me.area == BLACK_MARSH
+  if not reached then
+    local known = known_waypoints()
+    for area in pairs(WAYPOINT_ANCHORS) do
+      if known[area] then
+        reached = true
+        break
+      end
+    end
+  end
+  if reached then set_flag('boss_route_started', true) end
+  return reached
+end
+
+local function carried_route_reserve(healing, mana, held)
+  held = held or stock.carried()
+  return held.tsc > 0 and held.hp + held.rv >= healing and held.mp + held.rv >= mana
+    and held.hp + held.mp + held.rv >= healing + mana
+end
+
+local function map_point(point)
+  return point and type(point.x) == 'number' and point.x >= 0 and point.x < 65536
+    and type(point.y) == 'number' and point.y >= 0 and point.y < 65536
+end
+
+local function catacombs_onward()
+  local ok, exits = pcall(map.exits, CATACOMBS_2)
+  if not ok or type(exits) ~= 'table' then return end
+  local onward
+  for _, exit in ipairs(exits) do
+    if exit.level == CATACOMBS_4 - 1 then
+      if onward or exit.kind ~= 'warp' or not map_point(exit) then return end
+      onward = exit
+    end
+  end
+  return onward
+end
+
+-- Only carry the experience of a costly detour between matching floors.
+-- Use the preset rather than the live object, whose id changes between games.
+local function catacombs_layout(me, entry)
+  if cat_waypoint_preset == nil then cat_waypoint_preset = waypoint_spawn(CATACOMBS_2) or false end
+  local anchor = cat_waypoint_preset
+  entry.onward = catacombs_onward()
+  if not me.difficulty or not map_point(anchor) or not entry.onward then return end
+  return table.concat({ me.difficulty, anchor.x, anchor.y, entry.onward.x, entry.onward.y }, ',')
+end
+
+local function catacombs_detour_worth_skipping(entry, waypoint)
+  if not map_point(entry) or not map_point(waypoint) then return false end
+  if entry.pricing then return nil end
+  local sample = travel.leg_time_snapshot()
+  if not sample then return false end
+  local restart = 0
+  for from = INNER_CLOISTER, CATACOMBS_1 do
+    local to = from == INNER_CLOISTER and CATHEDRAL or from + 1
+    local seconds, evidence = sample(from, to, from == INNER_CLOISTER and 'border' or 'warp')
+    if evidence ~= 'edge' or not seconds or not (seconds > 0 and seconds < math.huge) then return false end
+    restart = restart + seconds
+  end
+  local onward = entry.onward or catacombs_onward()
+  if not onward then return false end
+  if build.price_catacombs_walk and map.begin_detour then
+    entry.pricing = waypoint_cost.new(waypoint, onward, restart, CATACOMBS_RUN_PACE)
+    return nil
+  end
+  local extra = (world.distance(entry, waypoint) + world.distance(waypoint, onward)
+    - world.distance(entry, onward)) / CATACOMBS_RUN_PACE
+  if not (extra >= 0 and extra < math.huge) then return false end
+  print(string.format('waypoint: Catacombs Level 2 detour %.1fs, measured walk from Inner Cloister %.1fs', extra, restart))
+  return extra > restart
+end
+
+function PROGRESS.cancel_catacombs_quote(m)
+  local entry = m.data.cat_waypoint_entry
+  if entry and entry.pricing then
+    entry.pricing:close()
+    entry.pricing = nil
+  end
+end
+
+function PROGRESS.price_catacombs(m)
+  local entry = m.data.cat_waypoint_entry
+  entry.skip = entry.pricing:step(map, charon.wall, bot.travel_deadline)
+  if entry.skip ~= nil then entry.pricing = nil end
+end
+
+function PROGRESS.catacombs_waypoint(m, me)
+  local goal, deferred = m.data.objective, m.data.cat_waypoint_deferred
+  if build.value_catacombs_detour and me.area ~= CATACOMBS_2 then
+    PROGRESS.cancel_catacombs_quote(m)
+    m.data.cat_waypoint_entry = nil
+  end
+  if me.in_town or not goal or not goal.progress or goal.area ~= CATACOMBS_4
+    or goal.via ~= CATACOMBS_2 or m.data.farm_area ~= goal.area
+    or m.data.boss_supply_stage or m.data.farm_wp_walk
+    or (me.area ~= CATACOMBS_2 and not (deferred and me.area == CATACOMBS_4 - 1)) then
+    m.data.cat_waypoint_deferred, m.data.cat_waypoint_bypass = nil, nil
+    return
+  end
+  local entry = m.data.cat_waypoint_entry
+  if build.value_catacombs_detour and me.area == CATACOMBS_2 and not entry then
+    entry = { x = me.x, y = me.y }
+    if build.remember_interrupted_detour then
+      entry.layout = catacombs_layout(me, entry)
+      entry.interrupted = entry.layout and entry.layout == flag('interrupted_catacombs')
+    end
+    m.data.cat_waypoint_entry = entry
+  end
+  if entry then m.data.cat_waypoint_bypass = entry.interrupted or entry.direct end
+  local known = known_waypoints()
+  if known[CATACOMBS_2] then m.data.cat_waypoint_deferred = nil; return end
+  local hop, mover = trip.hop, trip.mover
+  if (hop and hop.from == me.area and hop.interacted_at)
+    or (mover and mover.owns_object and mover:owns_object()) then return 'owned' end
+  -- With an earlier anchor, pay the detour only if we need another
+  -- approach. Keep that choice for as long as this entry stays current.
+  if build.direct_first_pass and entry and not entry.direct and known[INNER_CLOISTER]
+    and not flag('onward_once') then
+    set_flag('onward_once', true)
+    entry.direct, m.data.cat_waypoint_bypass = true, true
+  end
+  if m.data.cat_waypoint_bypass and known[INNER_CLOISTER] then
+    -- Repeating a blocked excursion can consume the entire reserve. Keep
+    -- the direct route through level 3 unless the waypoint is on our path.
+    if me.area == CATACOMBS_2 then
+      local nearby = nearby_waypoint(me, WAYPOINT.beside, true)
+      if nearby then return nil, nearby end
+      if not deferred then
+        print(entry and entry.direct and 'waypoint: first approach, continue direct'
+          or 'waypoint: interrupted detour, continue direct')
+      end
+      m.data.cat_waypoint_deferred = true
+    end
+    return 'defer'
+  end
+  local held = stock.carried()
+  -- Use the healthy admission reserve only when committing to the detour.
+  -- An advancing funded route need not reverse on an ordinary hit. The
+  -- supervisor can still act on acute damage before this elective decision.
+  local life_floor = build.retain_funded_catacombs_route and deferred and PORTAL_DANGER_LIFE or EARLY_FORWARD_LIFE
+  if not known[INNER_CLOISTER] or me.life < me.max_life * life_floor
+    or not carried_route_reserve(BOSS_HEALING, SUPPLY_LOW, held) or spare_scrolls(held.tsc) == 0
+    or not combat:ground_clear(me) then
+    m.data.cat_waypoint_deferred = nil
+    return
+  end
+  if me.area == CATACOMBS_4 - 1 then return 'defer' end
+
+  if entry and not map_point(me) then return end
+  local live = world.nearest(game.units('object'), me, function(object)
+    return object.waypoint and (not entry or map_point(object))
+  end)
+  if not live and cat_waypoint_preset == nil then cat_waypoint_preset = waypoint_spawn(CATACOMBS_2) or false end
+  local waypoint = live or cat_waypoint_preset
+  if not waypoint or (entry and not map_point(waypoint)) or world.distance(me, waypoint) <= WAYPOINT_NEAR then
+    return nil, live and map.line_of_sight(me.x, me.y, live.x, live.y) and live or nil
+  end
+  if entry then
+    if entry.skip == nil then entry.skip = catacombs_detour_worth_skipping(entry, waypoint) end
+    if entry.pricing then return 'quote' end
+    if not entry.skip then return end
+  end
+  if not deferred then print('waypoint: Catacombs Level 2 is a detour on the funded walk to Andariel') end
+  m.data.cat_waypoint_deferred = true
+  return 'defer'
+end
+
+local function headstart_ready(me, goal, reached_marsh, poor)
+  -- Both P1 and P3 have worthwhile packs on the way through the Passage and Dark Wood.
+  local opening = me.level < 6
+  if not build.headstart_route or (opening and (me.level < 3 or (build.players ~= 3 and build.players ~= 1)))
+    or (not reached_marsh and not me.in_town and not EARLY_FORWARD_AREAS[me.area]) then return false end
+  local den = game.quest(QUEST_DEN)
+  if not den or not den.completed then return false end
+
+  -- Price supplies at each crossing. Spending them mid-leg calls for a refill,
+  -- not a new farming target that gives up the portal back to this fight.
+  local walking = not me.in_town and goal and goal.headstart_from ~= nil
+  if walking and goal.headstart_from == me.area then return true end
+  if opening and poor then return false end
+  if not carried_route_reserve(opening and 2 or walking and BOSS_HEALING or POTIONS.hp,
+    (opening or walking) and SUPPLY_LOW or SUPPLY_OK) then return false end
+  if me.in_town then return not wp_refused[TOWN] and best_waypoint(CATACOMBS_2) ~= nil end
+  if not reached_marsh and not known_waypoints()[COLD_PLAINS] then return false end
+  return travel.route(me.area, CATACOMBS_2) ~= nil
+end
+
+local function xp_horizon(me)
+  local den = game.quest(QUEST_DEN)
+  if not den or not den.completed then return end
+  local levels = require('pilot.economy').LEVELS
+  local start, next_level = levels[me.level], levels[me.level + 1]
+  local xp = me.experience
+  if start and next_level and type(xp) == 'number' and xp >= start and xp < next_level then
+    return next_level - xp, (next_level - xp) / (next_level - start)
+  end
 end
 
 function objective(m, me, evaluation, entering_farm)
@@ -651,12 +977,43 @@ function objective(m, me, evaluation, entering_farm)
   -- moves it ("we struggle with andariel prior to level 12, so that's why we
   -- set the hard rule, but I'm open to trying anything", 2026-11-21).
   local short = require('lib.progression').short(me, build)
+  if short and build.reserve_progress_gate then
+    if flag('reserve_progress') then
+      if progressing(me) then
+        short = false
+      else
+        set_flag('reserve_progress', nil)
+        set_flag('progress', nil)
+        visit = new_visit()
+        m.data.town_done, m.data.objective, goal = nil, nil, nil
+      end
+    elseif me.level >= 8 and not me.in_town and (flag('progress_fails.' .. me.level) or 0) == 0
+      and carried_route_reserve(POTIONS.hp, SUPPLY_OK) and boss_route_reached_marsh(me) then
+      local den, skills = game.quest(QUEST_DEN), combat:known_skills()
+      local static = skills['Static Field']
+      if den and den.completed and static and (static.base_level or 0) > 0 then
+        set_flag('reserve_progress', true)
+        short = false
+        print('objective: early boss route has its carried reserve and Static Field')
+      end
+    end
+  end
+  if build.boss_route and not short and not flag('progress') then
+    set_flag('progress', true)
+    visit = new_visit()
+    m.data.town_done, m.data.objective, goal = nil, nil, nil
+    print('objective: level gate open; on to Andariel')
+  end
   if progressing(me) and not short then
-    SCOPE.refuse('andariel', 'progression: Andariel stands before the next act') -- pilot: the stop rule
+    if not build.andy_finish then SCOPE.refuse('andariel', 'progression: Andariel stands before the next act') end
     if not goal or goal.area ~= CATACOMBS_4 then
       trip:discard_leg_resume()
-      local _, via = all_farms(evaluation or leveling.new_evaluation())
-      goal = { area = CATACOMBS_4, via = via[CATACOMBS_4], level = me.level, progress = true,
+      local via = CATACOMBS_2
+      if not build.boss_route then
+        local _, waypoints = all_farms(evaluation or leveling.new_evaluation())
+        via = waypoints[CATACOMBS_4]
+      end
+      goal = { area = CATACOMBS_4, via = via, level = me.level, progress = true,
         why = game.level_name(CATACOMBS_4) .. ': Andariel stands before the next act' }
       m.data.objective = goal
       PROGRESS.show(goal)
@@ -664,13 +1021,41 @@ function objective(m, me, evaluation, entering_farm)
     end
     return goal
   end
-  if goal and goal.level == me.level and goal.poor == poor and not m.data.spent[goal.area]
-    and flag('farm_left') ~= goal.area .. ':' .. me.level then
-    return goal
+  local reached_marsh = build.boss_route and short and boss_route_reached_marsh(me)
+  if build.boss_route and short and flag('boss_route_setback_level') ~= me.level
+    and not m.data.spent[CATACOMBS_2] and flag('farm_left') ~= CATACOMBS_2 .. ':' .. me.level then
+    local usual = reached_marsh and me.level >= 7
+    local headstart = not usual and headstart_ready(me, goal, reached_marsh, poor)
+    if usual or headstart then
+      if not goal or not goal.boss_route then
+        trip:discard_leg_resume()
+        goal = { area = CATACOMBS_2, via = CATACOMBS_2, level = me.level, boss_route = true,
+          why = game.level_name(CATACOMBS_2) .. ': level on the way to Andariel' }
+        m.data.objective = goal
+        PROGRESS.show(goal)
+        print('objective: ' .. goal.why .. (headstart and ' (funded early route)' or ''))
+      end
+      goal.level, goal.headstart_from = me.level, headstart and me.area or nil
+      return goal
+    end
   end
-  trip:discard_leg_resume()
+  -- progress_failed calls for one level before retrying, even when this
+  -- build normally makes a long-term investment in a farming waypoint.
+  local recovering = build.progress_by_waypoint and build.boss_route and flag('progress')
+    and not short and not progressing(me)
+  local horizon_enabled = recovering or (build.xp_horizon and build.boss_route and short)
+  local cached = goal and not goal.boss_route and goal.level == me.level and goal.poor == poor
+    and not m.data.spent[goal.area] and flag('farm_left') ~= goal.area .. ':' .. me.level
+  if cached and (not horizon_enabled or goal.xp_origin == me.area
+    and (not entering_farm or goal.xp_at == me.experience)) then return goal end
+  local xp_needed, xp_fraction
+  if horizon_enabled then xp_needed, xp_fraction = xp_horizon(me) end
+  local reprice = cached and xp_needed ~= nil
+  if cached and not reprice then return goal end
+  if not reprice then trip:discard_leg_resume() end
   evaluation = evaluation or leveling.new_evaluation()
-  local every, via, onward, from = all_farms(evaluation)
+  local owned = recovering and known_waypoints() or nil
+  local every, via, onward, from = all_farms(evaluation, owned)
   local afoot = leveling.hops_from(me.area, evaluation)
   local candidates, reach = {}, {}
   for _, level in ipairs(every) do
@@ -695,16 +1080,17 @@ function objective(m, me, evaluation, entering_farm)
   end
   local options = { candidates = candidates, spent = m.data.spent, hops = reach, cast = power > 0 and power or nil,
     context = leveling.context(me,build,power,game.players().configured), time_quotes = here_time,
-    executable_quotes = executable }
+    executable_quotes = executable, xp_horizon = xp_needed and { needed = xp_needed, fraction = xp_fraction } }
   local area, why, ranking, score, live_time = leveling.choose(me, build, options, evaluation)
   if not area then
+    if reprice then trip:discard_leg_resume() end
     if live_time then PROGRESS.log_route_time('live', area, score, live_time) end
     m.data.objective = nil
     PROGRESS.show(nil)
     return nil
   end
   local fresh_area, _, _, fresh, fresh_time = leveling.choose(me, build, { candidates = candidates, hops = reach,
-    cast = options.cast, context = options.context, time_quotes = here_time }, evaluation)
+    cast = options.cast, context = options.context, time_quotes = here_time, xp_horizon = options.xp_horizon }, evaluation)
   -- A new game starts in town. To use an unactivated waypoint, first get there.
   local anew = {}
   for _, level in ipairs(candidates) do
@@ -712,7 +1098,7 @@ function objective(m, me, evaluation, entering_farm)
     if entry then anew[level] = entry.fixed + entry.walk + onward[level] end
   end
   local renewed_area, _, _, renewed, renewed_time = leveling.choose(me, build, { candidates = candidates, hops = anew,
-    cast = options.cast, context = options.context, time_quotes = restart_time }, evaluation)
+    cast = options.cast, context = options.context, time_quotes = restart_time, xp_horizon = options.xp_horizon }, evaluation)
   -- Does the next act pay more by now?
   local beyond, far = {}, {}
   local next_quotes = edge_time and {}
@@ -761,16 +1147,23 @@ function objective(m, me, evaluation, entering_farm)
     end
   end
   if go_next then
-    SCOPE.refuse('andariel', 'progression: the next act pays more') -- pilot: the stop rule
+    if not build.andy_finish then SCOPE.refuse('andariel', 'progression: the next act pays more') end
     print(string.format('objective: %s in the next act pays %.1f against %.1f for the best of this one; on to Andariel',
       game.level_name(next_area), next_score, fresh))
     set_flag('progress', true)
+    visit = new_visit() -- The next town visit can stock antidotes as soon as the boss is the objective.
+    m.data.town_done = nil
     m.data.objective = nil
     return objective(m, me, evaluation)
   end
-  goal = { area = area, via = via[area], level = me.level, poor = poor, why = why, ranking = ranking,
-    refresh = refresh
-      and string.format('what is left pays %.1f against %.1f in a new game', score, renewed) or nil }
+  -- A refreshed quote for the same stop keeps the route's owner and any resumable leg.
+  if not reprice or goal.area ~= area or goal.via ~= via[area] then
+    if reprice then trip:discard_leg_resume() end
+    goal = { area = area, via = via[area], level = me.level, poor = poor }
+  end
+  goal.why, goal.ranking, goal.xp_origin = why, ranking, xp_needed and me.area or nil
+  goal.xp_at = xp_needed and me.experience or nil
+  goal.refresh = refresh and string.format('what is left pays %.1f against %.1f in a new game', score, renewed) or nil
   m.data.objective = goal
   PROGRESS.show(goal)
   print('objective: ' .. (poor and string.format('poor (%d mana doses in hand or within her gold), so the staff before a restock and chests opened: ',
@@ -807,21 +1200,21 @@ function cash_in(m, me)
   -- is no reason to give up where she stands.
   local full = not me.in_town and 40 - loot_lib.used_cells() <= CASH.room and spare_scrolls() > 0
   if not m.data.poor and not full then return nil end
-  pack_value()
+  local sales = PROGRESS.sale_value(m, me)
   if me.in_town then
     -- What a visit left unsold does not send her back for another.
-    if m.data.town_done then m.data.cash_left = cash.value end
+    if m.data.town_done then m.data.cash_left = sales end
     return nil
   end
-  if full and cash.value > (m.data.cash_left or 0) and cash.value >= CASH.least then
-    m.data.cash_left = cash.value
+  if full and sales > (m.data.cash_left or 0) and sales >= CASH.least then
+    m.data.cash_left = sales
     m.data.portal_town_only, m.data.portal_passage, m.data.portal_sell = true, true, true
-    return 'portal_heal', string.format('her pack is full, with what sells for %d; a portal to town to sell it', cash.value)
+    return 'portal_heal', string.format('her pack is full, with what sells for %d; a portal to town to sell it', sales)
   end
-  if not m.data.poor or cash.value <= (m.data.cash_left or 0)
-    or means(me) < MEANS.enough then return nil end
-  m.data.cash_left = cash.value
-  local why = string.format('poor with %d gold, carrying what sells for %d', stock.gold(me), cash.value)
+  if not m.data.poor or sales <= (m.data.cash_left or 0)
+    or means(m, me) < MEANS.enough then return nil end
+  m.data.cash_left = sales
+  local why = string.format('poor with %d gold, carrying what sells for %d', stock.gold(me), sales)
   if spare_scrolls() > 0 then
     m.data.portal_town_only, m.data.portal_passage, m.data.portal_sell = true, true, true
     return 'portal_heal', why .. '; a portal to town to sell it'

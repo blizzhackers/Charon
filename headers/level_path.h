@@ -31,15 +31,31 @@ struct LevelPathAnchor {
     uint32_t playerId;
     int area;
     Pathing::Point start;
-    bool operator==(const LevelPathAnchor& other) const {
+    bool SameContext(const LevelPathAnchor& other) const {
         return gameId == other.gameId && revision == other.revision && playerId == other.playerId &&
-            area == other.area && start == other.start;
+            area == other.area;
     }
+    bool operator==(const LevelPathAnchor& other) const { return SameContext(other) && start == other.start; }
 };
 
-inline bool CheckLevelPathAnchor(const LevelPathAnchor& captured, const LevelPathAnchor& current, bool& stale) {
-    stale = stale || !(captured == current);
+// While a route is being built its cells are not available yet. Bound movement
+// now and require an exact match on the finished path before publishing it.
+constexpr int MaxFollowSteps = 64;
+inline bool CheckLevelPathAnchor(const LevelPathAnchor& captured, const LevelPathAnchor& current, bool& stale,
+    int followSteps = 0) {
+    stale = stale || followSteps < 0 || followSteps > MaxFollowSteps ||
+        !captured.SameContext(current) ||
+        std::abs(int64_t(current.start.x) - captured.start.x) > followSteps ||
+        std::abs(int64_t(current.start.y) - captured.start.y) > followSteps;
     return !stale;
+}
+
+inline std::optional<size_t> LevelPathSuffix(const std::vector<Pathing::Point>& cells, Pathing::Point start,
+    int followSteps) {
+    if (followSteps < 0 || followSteps > MaxFollowSteps) return std::nullopt;
+    for (size_t i = 0; i < cells.size() && i <= size_t(followSteps); ++i)
+        if (cells[i] == start) return i;
+    return std::nullopt;
 }
 
 struct LevelPathFrameGate {
@@ -71,7 +87,9 @@ struct LevelPathOptions {
     const int* levels = nullptr; // Lua-rooted scratch, if explicitly supplied for a point route
     size_t levelCount = 0;
     int avoidCount = 0; // supplied rows, including zero-radius entries filtered below
+    int avoidCost = 0; // optional movement cost multiplier inside the union of zones
     bool reuseGoal = false;
+    int followSteps = 0;
     // Who asked (`owner`, at most 31 characters): only one route job is open at a time,
     // and whoever finds the slot taken can name the holder (map.route_job_holder).
     std::array<char, 32> owner{};
@@ -88,6 +106,16 @@ inline Pathing::Point ReadPathPoint(lua_State* L) {
         return int(cell);
     };
     return {coordinate(1),coordinate(2)};
+}
+
+inline void ReadZoneExposure(lua_State* L, Pathing::Zone& zone) {
+    Script::RawField(L, -1, "exposure");
+    if (!lua_isnil(L, -1)) {
+        zone.exposure = Script::ArgNumber(L, -1);
+        if (!(zone.exposure > 0 && zone.exposure <= 25.5))
+            throw Script::Error("path zone exposure must be positive and at most 25.5");
+    }
+    lua_pop(L, 1);
 }
 
 inline void ReadLevelPathAvoid(lua_State* L, LevelPathOptions& options) {
@@ -109,6 +137,7 @@ inline void ReadLevelPathAvoid(lua_State* L, LevelPathOptions& options) {
         Script::RawField(L, -1, "x"); zone.x = Script::ArgNumber(L, -1); lua_pop(L, 1);
         Script::RawField(L, -1, "y"); zone.y = Script::ArgNumber(L, -1); lua_pop(L, 1);
         Script::RawField(L, -1, "radius"); zone.radius = Script::ArgNumber(L, -1); lua_pop(L, 1);
+        ReadZoneExposure(L, zone);
         // BlockZones rounds centers down and iterates through radius <=40.
         for (double point : {zone.x, zone.y})
             if (!std::isfinite(point) || point < double(INT32_MIN)+40 || point >= double(INT32_MAX)-40)
@@ -120,11 +149,17 @@ inline void ReadLevelPathAvoid(lua_State* L, LevelPathOptions& options) {
     }
 }
 
-enum class RouteOptionsKind { Level, Point, AsyncPoint };
+enum class RouteOptionsKind { Level, Point, AsyncPoint, AsyncLevel };
+
+inline int ReadAvoidCost(lua_State* L) {
+    const int cost = Script::ArgInt(L,-1);
+    if (cost < 2) throw Script::Error("avoid_cost must be an integer of at least 2");
+    return cost;
+}
 
 inline LevelPathOptions ReadLevelPathOptions(lua_State* L, int fallback, RouteOptionsKind kind = RouteOptionsKind::Level) {
     LevelPathOptions options{fallback, 0, {}};
-    const bool point = kind != RouteOptionsKind::Level;
+    const bool point = kind == RouteOptionsKind::Point || kind == RouteOptionsKind::AsyncPoint;
     const int index = point ? 3 : 2;
     if (lua_isnoneornil(L,index)) return options;
     if (lua_type(L,index) != LUA_TTABLE) throw Script::Error("path options must be a table");
@@ -136,8 +171,15 @@ inline LevelPathOptions ReadLevelPathOptions(lua_State* L, int fallback, RouteOp
             options.spacing = Script::ArgInt(L, -1);
             if (options.spacing < 2) throw Script::Error("path step must be at least 2");
         } else if (key && length == 5 && std::memcmp(key, "avoid", 5) == 0) ReadLevelPathAvoid(L, options);
+        else if (key && length == 10 && std::memcmp(key,"avoid_cost",10) == 0) options.avoidCost = ReadAvoidCost(L);
         else if (kind == RouteOptionsKind::AsyncPoint && key && length == 10 && std::memcmp(key,"reuse_goal",10) == 0)
             options.reuseGoal = Script::ArgBool(L,-1);
+        else if ((kind == RouteOptionsKind::AsyncPoint || kind == RouteOptionsKind::AsyncLevel)
+            && key && length == 12 && std::memcmp(key,"follow_steps",12) == 0) {
+            options.followSteps = Script::ArgInt(L,-1);
+            if (options.followSteps < 0 || options.followSteps > MaxFollowSteps)
+                throw Script::Error("path follow_steps must be in 0..64");
+        }
         else if (key && length == 5 && std::memcmp(key,"owner",5) == 0) {
             const std::string owner = Script::ArgString(L,-1);
             if (owner.size() >= options.owner.size()) throw Script::Error("path owner is longer than 31 characters");
@@ -174,6 +216,9 @@ inline LevelPathOptions ReadLevelPathOptions(lua_State* L, int fallback, RouteOp
             options.levelCount = length;
         }
     }
+    if (!options.avoidCost)
+        for (int i = 0; i < options.count; ++i)
+            if (options.zones[i].exposure) throw Script::Error("path zone exposure requires avoid_cost");
     return options;
 }
 
@@ -272,14 +317,15 @@ class LevelRoute {
     RouteGoal target;
     std::vector<Pathing::Zone> avoid;
     size_t cap, detourCap;
+    int avoidCost;
     std::vector<Pathing::Point> cells;
-    const Pathing::Grid* routeGrid = nullptr;
+    const Pathing::Grid *routeGrid = nullptr, *margin = nullptr;
     Phase phase = Phase::Direct;
     Status status = Status::Running;
-    bool hitLimit = false, acceptedDetour = false, squeezed = false, blockedStart = false, unwalkableTarget = false;
+    bool hitLimit = false, acceptedDetour = false, blockedStart = false, unwalkableTarget = false;
 
     bool StartSearch(const Pathing::Grid& grid, size_t maxPops, bool squeeze = false,
-        const Pathing::Point* directEnd = nullptr) {
+        const Pathing::Point* directEnd = nullptr, std::vector<uint8_t> exposure = {}) {
         Pathing::Point hint = target.hint;
         Pathing::GoalTest goal;
         if (target.level) {
@@ -291,13 +337,16 @@ class LevelRoute {
             goal = [hint](int x, int y) { return x == hint.x && y == hint.y; };
         }
         if (squeeze) search = std::make_unique<Pathing::PathSearch>(grid, *padded, start, goal, hint, 12, maxPops);
+        else if (directEnd && avoidCost)
+            search = std::make_unique<Pathing::PathSearch>(grid, *patch, start, goal, hint, avoidCost, maxPops,
+                std::move(exposure));
         else search = std::make_unique<Pathing::PathSearch>(grid, start, goal, hint, maxPops);
         return true;
     }
 
-    void Found(const Pathing::Grid& grid, bool squeezing = false) {
+    void Found(const Pathing::Grid& grid, const Pathing::Grid* squeezeMargin = nullptr) {
         routeGrid = &grid;
-        squeezed = squeezing;
+        margin = squeezeMargin;
         status = Status::Found;
     }
 
@@ -317,6 +366,13 @@ class LevelRoute {
         case Phase::Avoid:
             acceptedDetour = found && WorthDetour(search->Result().size(), cells.size());
             if (acceptedDetour) cells = std::move(*search).Result();
+            if (acceptedDetour && avoidCost) {
+                // A partial crossing still needs the mover's through-pack defense.
+                acceptedDetour = std::all_of(cells.begin(),cells.end(),
+                    [&](Pathing::Point p) { return patch->Passable(p.x,p.y); });
+                Found(*padded,patch.get());
+                break;
+            }
             Found(acceptedDetour ? *patch : *padded);
             break;
         case Phase::Opened:
@@ -327,7 +383,7 @@ class LevelRoute {
         case Phase::Exact:
             if (!found) { Unavailable(Status::Exhausted); return; }
             cells = std::move(*search).Result();
-            Found(patch ? *patch : *exact, true);
+            Found(patch ? *patch : *exact, padded.get());
             break;
         default: throw std::logic_error("cannot settle level path setup");
         }
@@ -336,9 +392,9 @@ class LevelRoute {
 public:
     LevelRoute(std::shared_ptr<const Pathing::Grid> grid, Pathing::Point start, RouteGoal target,
         std::vector<Pathing::Zone> zones = {}, size_t maxPops = RouteExpansions, size_t maxDetourPops = DetourExpansions,
-        std::shared_ptr<Pathing::ReversePathSearch> reusedSearch = {})
+        std::shared_ptr<Pathing::ReversePathSearch> reusedSearch = {}, int avoidCost = 0)
         : padded(std::move(grid)), reverse(std::move(reusedSearch)), start(start), target(target), avoid(std::move(zones)),
-          cap(maxPops), detourCap(maxDetourPops) {
+          cap(maxPops), detourCap(maxDetourPops), avoidCost(avoidCost) {
         if (reverse) phase = Phase::Reverse;
         else if (!padded->Passable(start.x, start.y)) phase = Phase::PrepareOpened;
         else if (!StartSearch(*padded, cap)) phase = Phase::PrepareExact;
@@ -358,7 +414,7 @@ public:
         if (!routeGrid) throw std::logic_error("level path has no selected grid");
         return *routeGrid;
     }
-    const Pathing::Grid* SqueezeMargin() const { return squeezed ? padded.get() : nullptr; }
+    const Pathing::Grid* SqueezeMargin() const { return margin; }
 
     size_t Advance(size_t work) {
         if (!work || status != Status::Running) return 0;
@@ -382,17 +438,19 @@ public:
         case Phase::PrepareDirect:
             phase = StartSearch(*padded,cap) ? Phase::Direct : Phase::PrepareExact;
             return 0;
-        case Phase::PrepareAvoid:
+        case Phase::PrepareAvoid: {
             search.reset();
             patch = std::make_unique<Pathing::Grid>(*padded);
-            if (Pathing::BlockZones(*patch, avoid, start, &cells.back()) &&
-                StartSearch(*patch, detourCap, false, &cells.back())) {
+            std::vector<uint8_t> exposure;
+            if (Pathing::BlockZones(*patch, avoid, start, &cells.back(), !avoidCost, avoidCost ? &exposure : nullptr) &&
+                StartSearch(avoidCost ? *padded : *patch, detourCap, false, &cells.back(), std::move(exposure))) {
                 phase = Phase::Avoid;
             } else {
                 patch.reset();
                 Found(*padded);
             }
             return 0;
+        }
         case Phase::PrepareOpened:
             patch = std::make_unique<Pathing::Grid>();
             if (MarginDeparture(*padded, start, *patch) && StartSearch(*patch, cap)) {
@@ -465,11 +523,16 @@ inline std::vector<Pathing::Point> SimplifyLevelRoute(const Pathing::Grid& grid,
 
 // Capture into Lua-rooted scratch with no Lua calls while native owners are live.
 inline RouteValues FreezeLevelRoute(const Pathing::Grid& grid, const std::vector<Pathing::Point>& cells,
-    int spacing, Pathing::Point* points, size_t capacity, const Pathing::Grid* margin = nullptr) {
-    const auto waypoints = SimplifyLevelRoute(grid, cells, spacing, margin);
+    int spacing, Pathing::Point* points, size_t capacity, const Pathing::Grid* margin = nullptr, size_t offset = 0) {
+    if (offset >= cells.size()) throw Script::Error("invalid level path start");
+    // Re-simplify the suffix with the same collision and margin rules. Cutting
+    // the old waypoint list could put a wall across the first segment.
+    const auto waypoints = offset ? SimplifyLevelRoute(grid,
+        std::vector<Pathing::Point>(cells.begin() + offset, cells.end()), spacing, margin)
+        : SimplifyLevelRoute(grid, cells, spacing, margin);
     if (waypoints.empty() || waypoints.size() > capacity) throw Script::Error("invalid level path result size");
     for (size_t i = 0; i < waypoints.size(); ++i) new (points+i) Pathing::Point(waypoints[i]);
-    return DescribeRoute(waypoints, cells.size());
+    return DescribeRoute(waypoints, cells.size() - offset);
 }
 
 inline int PushRoute(lua_State* L, const RouteValues& route, const Pathing::Point* points) {

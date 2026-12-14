@@ -65,6 +65,18 @@ function explore.new(level, reset, avoid, keep_off)
     loaded={}, blocked={}, excluded={}, known={}, wayward={}, farthest=0}, explore)
 end
 
+-- A mandatory sweep can be interrupted by gear or supplies. Carry the last
+-- seen positions and time spent checking each unresolved hint. The new
+-- mover observes the client and plans from the actual position.
+function explore:remember(hints, game_id, player)
+  if not game_id or not player then return end
+  if hints and hints.game == game_id and hints.player == player and hints.level == self.level then
+    self.known, self.wayward = hints.known, hints.wayward
+  end
+  self.remembering = true
+  return {game=game_id, player=player, level=self.level, known=self.known, wayward=self.wayward}
+end
+
 -- Whether a point lies on ground to keep off.
 function explore:kept_off(point)
   for _, zone in ipairs(self.avoid and self.avoid() or {}) do
@@ -91,7 +103,10 @@ function explore:observe(me, units)
   self.observed_frame = frame
   local loaded, present = {}, {}
   for _, unit in ipairs(units or game.units('monster')) do
-    if unit.id then present[unit.id] = true end
+    if unit.id then
+      present[unit.id] = true
+      if self.remembering then self.wayward[unit.id] = nil end
+    end
     if self:eligible(unit) then
       loaded[unit.id] = true
       if not self.loaded[unit.id] then self.new_monsters = true end
@@ -136,7 +151,7 @@ function explore:cleanup()
   return true
 end
 
-function explore:choice_inputs(me)
+function explore:choice_inputs(me, planning)
   local now, targets, exclude = charon.now(), {}, {}
   for id, until_at in pairs(self.blocked) do
     if now >= until_at then self.blocked[id] = nil end
@@ -150,8 +165,15 @@ function explore:choice_inputs(me)
   -- legs of ninety steps and more.
   local beyond = {}
   for id in pairs(self.loaded) do
-    local unit = game.unit('monster', id)
-    if self:eligible(unit) and not self.blocked[id] then
+    local unit
+    if planning then
+      -- observe already priced these monsters on this frame.
+      unit = self.known[id]
+    else
+      local current = game.unit('monster', id)
+      if self:eligible(current) then unit = current end
+    end
+    if unit and not self.blocked[id] then
       local at_hand = (unit.x-me.x)^2 + (unit.y-me.y)^2 <= SIGHT*SIGHT
         or (not self.forward and map.explore_seen(math.floor(unit.x), math.floor(unit.y)))
       local list = at_hand and targets or beyond
@@ -161,7 +183,9 @@ function explore:choice_inputs(me)
   -- And those that walked off, where they were last seen.
   for id, last in pairs(self.wayward) do
     local list = not self.forward and map.explore_seen(math.floor(last.x), math.floor(last.y)) and targets or beyond
-    if not self.blocked[id] and #list < 512 then list[#list+1] = {id=id,x=last.x,y=last.y} end
+    if not self.blocked[id] and #list < 512 and not (self.remembering and self:kept_off(last)) then
+      list[#list+1] = {id=id,x=last.x,y=last.y}
+    end
   end
   local kept = {}
   for _, point in ipairs(self.excluded) do
@@ -181,14 +205,19 @@ function explore:cancel_choice()
   if query and query.job then query.job:close() end
 end
 
-function explore:advance_choice(me, deadline)
+function explore:advance_choice(me, deadline, planning)
   if charon.wall() >= deadline then return nil, true end
+  local x,y = math.floor(me.x),math.floor(me.y)
   local query = self.choice_query
+  if planning and query and (query.x ~= x or query.y ~= y or query.marked ~= self.marked) then
+    self:cancel_choice()
+    query = nil
+  end
   if not query or not query.job then
-    local x,y = math.floor(me.x),math.floor(me.y)
+    if planning and planning.explore_step then return nil, true end
     if not query or query.x ~= x or query.y ~= y or self.new_monsters then
-      local options, beyond = self:choice_inputs(me)
-      query = {options=options,beyond=beyond,x=x,y=y}
+      local options, beyond = self:choice_inputs(me,planning)
+      query = {options=options,beyond=beyond,x=x,y=y,marked=self.marked}
     end
     if charon.wall() >= deadline then return nil, true end
     local job, reason = map.begin_explore(query.options)
@@ -202,11 +231,12 @@ function explore:advance_choice(me, deadline)
         error('begin exploration: '..tostring(reason))
       end
     end
-    return nil, true
+    if not planning or not job then return nil, true end
   end
   if not query.complete then
     local remaining = deadline-charon.wall()
-    if remaining <= 0 then return nil, true end
+    if remaining <= 0 or planning and planning.explore_step then return nil, true end
+    if planning then planning.explore_step = true end
     local status = query.job:step(65536,math.min(16,remaining))
     if status == 'running' then return nil, true end
     if status ~= 'complete' then
@@ -233,10 +263,14 @@ function explore:advance_choice(me, deadline)
   end
   self.choice_query = nil
   if not choice.found and self.new_monsters then return nil, true end
+  if planning and choice.kind == 'patch' and map.explore_seen(choice.x,choice.y) then
+    return nil, true
+  end
   if choice.kind == 'monster' then
     local monster = game.unit('monster',choice.id)
     local seen = self:eligible(monster) and monster or self.wayward[choice.id]
-    if not seen or math.floor(seen.x) ~= choice.x or math.floor(seen.y) ~= choice.y then
+    if not seen or math.floor(seen.x) ~= choice.x or math.floor(seen.y) ~= choice.y
+      or planning and (self.blocked[choice.id] or self:kept_off(seen)) then
       self.new_monsters = true
       return nil, true
     end
@@ -244,11 +278,11 @@ function explore:advance_choice(me, deadline)
   return choice
 end
 
-function explore:next_target(me, deadline)
+function explore:next_target(me, deadline, planning)
   local choice
   if deadline then
     local pending
-    choice, pending = self:advance_choice(me,deadline)
+    choice, pending = self:advance_choice(me,deadline,planning)
     if pending then return nil, true end
   else
     local options, beyond = self:choice_inputs(me)
@@ -276,6 +310,10 @@ function explore:failed(target, why)
   local now = charon.now()
   if target.kind == 'monster' then
     self.blocked[target.id] = now + RETRY_MS
+  elseif self.remembering and target.kind == 'wayward' then
+    -- A remembered point the mover cannot reach would immediately win
+    -- again. Coverage remains open and a fresh sighting restores the ID.
+    self.wayward[target.id] = nil
   else
     self.excluded[#self.excluded+1] = {x=target.x,y=target.y,until_at=now+RETRY_MS}
     if #self.excluded > 64 then table.remove(self.excluded, 1) end
@@ -286,10 +324,44 @@ function explore:failed(target, why)
   self.mover:stop()
 end
 
+local function route_pending(mover)
+  while mover do
+    if mover.route_plan then return true end
+    mover = mover.door_mover
+  end
+  return false
+end
+
 function explore:tick(me, deadline)
+  -- The pilot's frame context also gives its point mover the same deadline.
+  local planning = type(deadline) == 'table' and deadline or nil
+  if planning then deadline = planning.deadline end
   deadline = map.begin_explore and deadline or nil
+  local mover = self.mover
+  if not planning and mover.async_doors then
+    if route_pending(mover) then
+      mover:stop()
+      self.target = nil
+    end
+    self:cancel_choice()
+  end
+  if planning or mover.async_doors then
+    local async = planning and true or nil
+    local current = mover
+    while current do
+      current.async_routes, current.async_doors, current.route_deadline = async, async, async and deadline
+      current = current.door_mover
+    end
+  end
   if self.choice_query and (not deadline or me.area ~= self.level) then self:cancel_choice() end
   if me.area ~= self.level then
+    if planning and route_pending(mover) then
+      mover:stop()
+      self.target, self.cross_since = nil, nil
+    end
+    -- An installed leg can finish crossing a border, but don't start a point
+    -- search from that other level.
+    if planning then mover.route_deadline = charon.wall() end
     if not self.target then return 'outside' end
     self.cross_since = self.cross_since or charon.now()
     if charon.now() - self.cross_since >= CROSS_LEVEL_MS then self.mover:stop() end
@@ -305,6 +377,19 @@ function explore:tick(me, deadline)
   local now = charon.now()
   local frame = charon.frame and charon.frame() or now
   local resumed = self.tick_frame and frame > self.tick_frame + 1
+  if self.remembering then
+    local target = self.target
+    local hint = target and target.kind == 'wayward' and self.wayward[target.id]
+    if hint and self.tick_time then
+      -- Charge one eligible interval even if every other frame belongs
+      -- to combat. Skipped frames and changes of mover spend no budget.
+      local elapsed = math.max(0, now - self.tick_time)
+      if resumed and charon.frame then elapsed = elapsed / (frame - self.tick_frame) end
+      hint.searched_ms = (hint.searched_ms or 0) + elapsed
+      self.pursued_at = now - hint.searched_ms
+    end
+    self.tick_time = now
+  end
   self.tick_frame = frame
   -- Routine reselection must not cancel an interaction already owned by movement.
   if self.mover:owns_object() then
@@ -345,15 +430,16 @@ function explore:tick(me, deadline)
       return 'moving'
     end
   elseif target and target.kind ~= 'wayward' and map.explore_seen(target.x, target.y)
-    and (resumed or self.rooms_marked or world.distance(me,target) <= COMMIT_DISTANCE) then
+    and (planning and mover.route_plan or resumed or self.rooms_marked or world.distance(me,target) <= COMMIT_DISTANCE) then
     -- (A patch already searched is done. A monster that walked off has its own
     -- end above: dropped here as searched ground, it was chosen again at once,
     -- every 7 frames, and she stood 60 s with a fresh route each time.)
     target, self.target = nil, nil
+    if planning then mover:stop() end
   end
   local due = not self.queried_at or now-self.queried_at >= CHOOSE_MS
   if self.choice_query or due and (not target or (target.kind == 'patch' and self.new_monsters)) then
-    local choice, pending = self:next_target(me,deadline)
+    local choice, pending = self:next_target(me,deadline,planning)
     if pending then
       if not target then return 'moving' end
       choice = target

@@ -21,6 +21,21 @@ local STATES = { 'warm', 'decide', 'sync_quests', 'hire', 'sync_waypoints', 'tow
 return function(P)
   local states = {}
   for _, name in ipairs(STATES) do states[name] = require('pilot.states.' .. name)(P) end
+  if P.build.andy_finish then
+    states.andariel = require('lib.andariel').new({ combat = P.combat, boss_sight = P.AVOID.boss_sight,
+      quest_done = P.quest_done, restock = P.boss_restock, reflexes = P.reflexes,
+      retreat_owner = P.build.retreat_owner, hold_retreat = P.build.hold_boss_retreat,
+      hold_approach_retreat = P.build.hold_boss_approach_escape,
+      hold_lure = P.build.hold_boss_lure,
+      gate_pull = P.build.pull_across_gate and require('pilot.gate_pull'),
+      wait_across_gate = P.build.wait_across_gate,
+      guard_radius = P.build.guard_boss_room and P.ADDS_SIGHT or nil,
+      guard_cast = P.build.guard_boss_cast,
+      company_window = P.build.local_boss_company, route_approach = P.build.approach_boss_through_route,
+      company_pursuit = P.build.bound_boss_company_pursuit,
+      path_watch = P.build.boss_path_watch,
+      can_press = function() return P.PROGRESS.supply_deficit() == 0 end })
+  end
   -- act1 3059 and 5663: the same initial state and repeat watch; the machine is named for
   -- the driver, so the harness tells the two apart (run.ps1 -Fsm).
   local bot = P.fsm.new('warm', states, { name = 'pilot', repeats = { limit = 12, ms = 30000 } })
@@ -28,7 +43,7 @@ return function(P)
   local go = bot.go
   bot.raw_go = go
   bot.go = function(self, state, reason)
-    if P.SCOPE.STATES[state] then P.SCOPE.refuse(state, reason) end
+    if P.SCOPE.STATES[state] and not states[state] then P.SCOPE.refuse(state, reason) end
     if P.SCOPE.settled and state ~= 'save_exit' and state ~= 'failed' then return end -- nothing after the stop
     return go(self, state, reason)
   end

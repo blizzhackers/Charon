@@ -717,6 +717,8 @@ do
     'a new game starts a new antidote budget without attributing a reused GUID')
 
   reset(); items={potion(100,'yps'),potion(101,'yps'),potion(102,'yps'),potion(103,'yps')}
+  game.inventory_slots=game.items
+  game.items=function() error('antidote selection should only need inventory slots') end
   assert(services.prepare_antidote(me) and sent.use==1)
   t=t+440; assert(services.prepare_antidote(me) and sent.use==2)
   for _=1,3 do t=t+440; assert(not services.prepare_antidote(me) and sent.use==2) end

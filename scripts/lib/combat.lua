@@ -65,9 +65,23 @@ end
 -- and no blow it will strike (`stuck_since`, `stuck_seen`); true once that
 -- has lasted STUCK_MS, which is a step back and the walk up to a blow.
 local STUCK_MS = 2000
+local STUCK_REPORT_MS = 400 -- tolerate gaps between decisions, including a short dodge
+function combat:report_stuck(blocked)
+  if not blocked then
+    self.stuck_since, self.stuck_seen = nil, nil
+    return
+  end
+  local t = charon.now()
+  if not self.stuck_since or not self.stuck_seen or t < self.stuck_seen or t - self.stuck_seen > STUCK_REPORT_MS then
+    self.stuck_since = t
+  end
+  self.stuck_seen = t
+end
+
 function combat:stuck()
   local t = charon.now()
-  return self.stuck_since ~= nil and t - self.stuck_since >= STUCK_MS and t - (self.stuck_seen or 0) <= 400
+  return self.stuck_since ~= nil and t - self.stuck_since >= STUCK_MS
+    and t - self.stuck_seen <= STUCK_REPORT_MS
 end
 
 local INTAKE_MS = 2000 -- life lost is measured over this window: long enough for a few blows
@@ -82,6 +96,7 @@ local BELT_RETRY_MS = 3000 -- retry refused inventory transfers without flooding
 local ACTION_MS = 80        -- selection is synchronous; animation readiness governs cast cadence
 local RETARGET_MS = 400     -- keep focus without chasing a stale target through a pack
 local MISSILE_LEAD = 600    -- ms of observed flight to avoid while starting the next cast
+combat.MISSILE_LEAD = MISSILE_LEAD
 local DODGE_CHECK_MS = 120  -- short native searches, at most eight per second
 local ESCAPE_RETRY_MS = 400 -- let attacks proceed between refused native paths, then reassess changing traffic
 local LOOT_WALK = 12       -- match nearby loot range; only straight walks, never planned detours
@@ -89,7 +104,7 @@ local LOOT_MELEE = 7       -- melee reach plus room for enemies to close during 
 local LOOT_SIGHT = 24      -- match the nearby missile observation radius for ranged exposure
 local LOOT_DOOR = 4        -- wide doors can block a corridor away from their center
 
-function combat.new(build)
+function combat.new(build, controller)
   local self = setmetatable({
     build = build,
     ignored = {},        -- unit id -> time until which it is skipped
@@ -98,7 +113,7 @@ function combat.new(build)
     losses = {}, -- recent drops in life, for intake()
     misses = 0, -- casts at the target since its life last dropped
   }, combat)
-  self.neural = require('lib.neural_combat').new()
+  self.neural = controller or require('lib.neural_combat').new()
   return self
 end
 
@@ -114,6 +129,14 @@ function combat:known_skills()
   return known
 end
 
+local function skill_level_cap(info, level)
+  local cap = info.max_level
+  if level and info.required_level and info.required_level > 0 then
+    cap = math.min(cap, math.max(0, level - info.required_level + 1))
+  end
+  return cap
+end
+
 -- Next skill to put a point in, following the build order and learning
 -- prerequisites first.
 function combat:next_skill(me)
@@ -122,7 +145,9 @@ function combat:next_skill(me)
   local by_name, by_id = {}, {}
   for _, info in ipairs(game.class_skills()) do by_name[info.name], by_id[info.id] = info, info end
   local function learnable(info, depth)
-    if depth > 4 or info.required_level > me.level or (ranks[info.id] or 0) >= info.max_level then return nil end
+    if depth > 4 or info.required_level > me.level or (ranks[info.id] or 0) >= skill_level_cap(info, me.level) then
+      return nil
+    end
     for _, required in ipairs(info.prerequisites) do
       if (ranks[required] or 0) == 0 then
         return by_id[required] and learnable(by_id[required], depth + 1)
@@ -131,13 +156,22 @@ function combat:next_skill(me)
     return info
   end
   local wanted = {}
+  local overflow = self.build.skill_overflow
   for _, name in ipairs(self.build.skills) do
     wanted[name] = (wanted[name] or 0) + 1
     local info = by_name[name]
     if info and (ranks[info.id] or 0) < wanted[name] then
-      return learnable(info, 0) -- hold the point when the next planned skill is not ready
+      local pick = learnable(info, 0)
+      if pick then return pick end
+      if overflow and overflow ~= name and info.required_level <= me.level
+        and (ranks[info.id] or 0) >= skill_level_cap(info, me.level) then
+        local spare = by_name[overflow]
+        if spare then return learnable(spare, 0) end
+      end
+      return nil -- hold the point when the next planned skill is not ready
     end
   end
+  if overflow and by_name[overflow] then return learnable(by_name[overflow], 0) end
 end
 
 -- Whether the points already spent stray from the build order: a skill the
@@ -153,13 +187,21 @@ function combat:off_build()
       spent = spent + skill.base_level
     end
   end
-  local wanted = {}
+  local wanted, overflow_cap = {}, 0
+  local overflow = self.build.skill_overflow
   for i = 1, math.min(spent, #self.build.skills) do
     local name = self.build.skills[i]
     wanted[name] = (wanted[name] or 0) + 1
   end
+  if overflow then
+    for _, name in ipairs(self.build.skills) do
+      if name == overflow then overflow_cap = overflow_cap + 1 end
+    end
+  end
   for name, rank in pairs(ranks) do
-    if rank > (wanted[name] or 0) then return true, name end
+    local cap = wanted[name] or 0
+    if overflow and name == overflow then cap = math.max(cap, overflow_cap) end
+    if rank > cap then return true, name end
   end
   return false
 end
@@ -323,10 +365,14 @@ function combat:spend_points(me)
   return 'failed'
 end
 
+local function potion_slots()
+  return (game.inventory_slots or game.items)()
+end
+
 -- Uses a belt slot, or the inventory when the belt has none of that kind.
 local function use_potion(me,prefix,kind)
   local best
-  for _,item in ipairs(game.items()) do
+  for _,item in ipairs(potion_slots()) do
     if world.potion_kind(item.code)==prefix and supplies.available(item,me)
       and (item.location=='belt' or item.location=='container' and item.page==0)
       and (not best or item.location=='belt' and (best.location~='belt' or item.grid_x<best.grid_x)) then best=item end
@@ -363,12 +409,12 @@ local function health_potion(me, gap, emergency, critical, fight)
     return not current or candidate.amount > current.amount
       or (candidate.amount == current.amount and before(candidate.item, current.item))
   end
-  for _, item in ipairs(game.items()) do
-    if supplies.available(item,me) and (item.location == 'belt' or (item.location == 'container' and item.page == 0)) then
+  for _, item in ipairs(potion_slots()) do
+    if item.location == 'belt' or (item.location == 'container' and item.page == 0) then
       -- Only potions fit a belt, so an unlisted tier there is still a dose;
       -- loose inventory items must be exact potion codes.
       local kind = item.location == 'belt' and item.code and item.code:sub(1, 2) or world.potion_kind(item.code)
-      if kind == 'hp' or kind == 'rv' then
+      if (kind == 'hp' or kind == 'rv') and supplies.available(item,me) then
         local amount
         if HEALTH_DOSES[item.code] and HEALTH_COEFFICIENT[me.class] then
           amount = HEALTH_DOSES[item.code] * HEALTH_COEFFICIENT[me.class]
@@ -397,11 +443,12 @@ local function health_potion(me, gap, emergency, critical, fight)
     or (emergency and first_rv) or rv
   if not selected then return false end
   local item = selected.item
-  if not supplies.use(me,item,'health') then return false end
+  local sent,receipt=supplies.use(me,item,'health')
+  if not sent then return false end
   print(string.format('combat: health potion request %s (normal %s, unfilled %.1f, %s)', item.code,
     selected.amount and string.format('%.1f', selected.amount) or 'unknown', gap,
     item.location == 'belt' and ('belt slot ' .. item.grid_x) or 'inventory'))
-  return true
+  return true,receipt
 end
 
 -- Her hireling is given a healing potion from the belt when she is hurt, as
@@ -432,7 +479,7 @@ function combat:tend(me)
     local own=t<(store.get(key..'until') or 0) and math.max(0,2-(store.get(key..'count') or 0)) or 2
     own=math.max(0,own-supplies.outstanding(me,'antidote'))
     local count,first=0,nil
-    for _,item in ipairs(game.items()) do
+    for _,item in ipairs(potion_slots()) do
       if item.code=='yps' and item.location=='container' and item.page==0 and supplies.available(item,me) then
         count=count+1; first=first or item
       end
@@ -442,7 +489,7 @@ function combat:tend(me)
   if t-(self.tended_at or 0)<HIRELING_POTION.every and t>=(self.tended_at or 0) then return end
   if (with.life_percent or 100)>=HIRELING_POTION.below then return end
   local count,belt,loose=0,nil,nil
-  for _,item in ipairs(game.items()) do
+  for _,item in ipairs(potion_slots()) do
     if world.potion_kind(item.code)=='hp' and supplies.available(item,me) then
       if item.location=='belt' then
         count=count+1
@@ -472,12 +519,32 @@ function combat:projected_health_percent(me, life)
   end
 end
 
+-- Reuse the race through an action's animation while its encounter is live.
+local function live_fight_projection(self, me)
+  local projection = self.fight_projection
+  if not projection or self.target_id ~= projection.target or not me or not me.alive or me.in_town
+    or me.id ~= projection.player or me.name ~= projection.player_name or me.class_id ~= projection.player_class
+    or me.area ~= projection.area or me.max_life ~= projection.max_life
+    or (charon.game_id and charon.game_id()) ~= projection.game_id then return end
+  local age = now() - projection.at
+  if age < 0 or age > WIN_MS then return end
+  local target = game.unit('monster', projection.target)
+  if not target or not target.alive or target.id ~= projection.target
+    or target.class_id ~= projection.target_class or target.area ~= projection.target_area then return end
+  -- Damage beyond the estimate for the entire fight invalidates the old race.
+  -- Keep the remaining heal budget conservative while the current action settles.
+  local lost = math.max(0, projection.life - me.life)
+  if lost > projection.loss then return end
+  return projection, projection.budget - lost
+end
+
 function combat:drink(me)
   supplies.upkeep(me)
   while supplies.poll(me,'belt')=='done' do end
   -- Town is safe and the healer (services) restores life and mana for free.
   if me.in_town then return end
-  supplies.poll(me,'health')
+  local health_state,health_receipt=supplies.poll(me,'health')
+  if self.boss_delivery then self.boss_delivery:receipt(me,health_state,health_receipt) end
   supplies.poll(me,'mana')
   self:tend(me)
   local life = me.max_life > 0 and me.life / me.max_life or 1
@@ -500,8 +567,11 @@ function combat:drink(me)
         gap = nil
       end
     end
-    if gap and health_potion(me, gap, emergency, life < REJUV_LIFE, for_fight) then
+    local used,receipt
+    if gap then used,receipt=health_potion(me, gap, emergency, life < REJUV_LIFE, for_fight) end
+    if used then
       self.last_potion = now()
+      if self.boss_delivery then self.boss_delivery:requested(me,receipt,health_active) end
     elseif health_active and not emergency and not self.health_wait_logged then
       print('combat: waiting for queued health recovery (' .. (gap and string.format('unfilled %.1f', gap) or 'projection pending') .. ')')
       self.health_wait_logged = true
@@ -510,8 +580,8 @@ function combat:drink(me)
   local mana = me.max_mana > 0 and me.mana / me.max_mana or 1
   -- A potion restores mana over seconds: the fight in hand that needs more than
   -- we hold is fed from its first cast, not from the moment the mana is gone.
-  local ahead = self.mana_need and now() - (self.outlast_at or 0) <= WIN_MS and me.mana < self.mana_need
-    and mana < 0.8
+  local ahead = self.mana_need and me.mana < self.mana_need and mana < 0.8
+    and live_fight_projection(self, me) ~= nil
   local low = mana < POTION_MANA or ahead
   -- A boss in sight (the campaign says so each tick) takes more mana than the
   -- pool holds: Andariel was met at 38% mana with ten potions in the belt,
@@ -532,11 +602,11 @@ function combat:refill_belt(me)
   self.last_refill = now()
   self.belted = self.belted or {}
   local next_item, next_retry
-  for _, item in ipairs(game.items()) do
+  for _, item in ipairs(potion_slots()) do
     local kind = world.potion_kind(item.code)
     local retry = self.belted[item.id] or 0
-    if supplies.available(item,me) and item.location == 'container' and item.page == 0 and now() >= retry
-      and (kind == 'hp' or kind == 'mp' or kind == 'rv') and game.belt_slot(item) ~= nil then
+    if item.location == 'container' and item.page == 0 and (kind == 'hp' or kind == 'mp' or kind == 'rv')
+      and now() >= retry and supplies.available(item,me) and game.belt_slot(item) ~= nil then
       -- A refused potion must not monopolize every later refill tick.
       if not next_item or retry < next_retry then next_item, next_retry = item, retry end
     end
@@ -617,9 +687,11 @@ end
 
 -- Release engagement ownership without asking the client to do anything.
 function combat:disengage(observed)
+  self.stuck_since, self.stuck_seen = nil, nil
   if observed and observed.id == self.target_id and observed.alive == false then self.kills = self.kills + 1 end
   self.target_id, self.target_life, self.target_progress = nil, nil, nil
   self.plan, self.escape_progress, self.resting = nil, nil, false
+  self.fight_projection, self.mana_need = nil, nil
   self.neural.wait_at, self.neural.wait_target = nil, nil
 end
 
@@ -640,7 +712,9 @@ end
 -- Whether the fight in hand is being won where we stand: the policy's own
 -- projection leaves at least `margin` of what the fight may cost us.
 function combat:winning(margin)
-  return self.outlast ~= nil and now() - self.outlast_at <= WIN_MS and self.outlast >= margin
+  if not self.fight_projection then return false end
+  local projection, budget = live_fight_projection(self, game.me())
+  return projection ~= nil and projection.loss <= (1 - margin) * budget
 end
 
 -- The fight with the monsters standing around `unit`, fought the way she
@@ -721,18 +795,25 @@ end
 -- closed doors block it). A pack behind a wall is
 -- not a threat until it walks round into view; counting it made us flee from,
 -- and chase, monsters we could neither hit nor be hit by.
-local SIGHT_CACHE_MS = 250
 function combat:in_sight(unit)
   if not unit.x then return false end
-  local t = now()
-  if not self.me_at or t - self.me_at > 50 then self.me, self.me_at = game.me(), t end
-  local me = self.me
+  -- A door can change even when both actors stand still. Share the ray
+  -- across selectors in this client update, with the same player snapshot.
+  local frame = charon.frame and charon.frame() or now()
+  if self.sight_frame ~= frame then
+    self.sight_me, self.sight_frame = game.me(), frame
+  end
+  local me = self.sight_me
   self.sight = self.sight or {}
   local cached = self.sight[unit.id]
-  if cached and t - cached.at < SIGHT_CACHE_MS then return cached.seen end
+  if cached and cached.frame == frame and cached.x == unit.x and cached.y == unit.y then return cached.seen end
   local ok, seen = pcall(map.line_of_sight, me.x, me.y, unit.x, unit.y)
   seen = not ok or seen -- no answer (between rooms): count it, as before
-  self.sight[unit.id] = { at = t, seen = seen }
+  if not cached then
+    cached = {}
+    self.sight[unit.id] = cached
+  end
+  cached.frame, cached.x, cached.y, cached.seen = frame, unit.x, unit.y, seen
   return seen
 end
 
@@ -765,7 +846,28 @@ function combat:mending(me)
   return (me.life or 0) < (me.max_life or 0) and game.state('player', me.id, HEALTH_POTION_STATE) or false
 end
 
--- Best hostile to fight within `radius` (see value.priority), or nil.
+-- Smith's rule minimizes cumulative harm for independent targets that
+-- keep attacking until killed. Estimate that order for a bolt caster on
+-- the road. Use one snapshot for both initial choice and retargeting.
+local function priority(self, me, unit)
+  if not self.build.order_by_exposure or not me.area or me.area < 26 or me.area >= 37
+    or unit.class_id == 156 then return value.priority(unit, me, self.build.element) end
+  local frame = charon.frame and charon.frame() or now()
+  if self.order_frame ~= frame or self.order_area ~= me.area then
+    self.order_frame, self.order_area = frame, me.area
+    self.order_scores, self.order_skills = {}, self:known_skills()
+  end
+  local score = self.order_scores[unit.id]
+  if score then return score end
+  local seconds = self.neural.clear_seconds(self.order_skills, me, unit)
+  score = seconds and value.harm(unit, me) / seconds or -1
+  -- Keep the resurrector preference from value.priority within reach.
+  if seconds and value.is_resurrector(unit) and world.distance(me, unit) <= self.build.range then score = score + 50 end
+  self.order_scores[unit.id] = score
+  return score
+end
+
+-- Best hostile to fight within `radius`, or nil.
 -- While a healing potion is still at work in her, an elite and its minions
 -- are not picked a fight with (the maintainer, 2026-11-15: "let her avoid
 -- engaging elite monsters when a potion is still doing work"): only one
@@ -778,8 +880,8 @@ function combat:threat(me, radius, accept)
   for _, unit in ipairs(self:monsters()) do
     local put_off = mending and not unit.boss and (unit.unique or unit.superunique or unit.champion or unit.minion)
       and unit.x and world.distance(me, unit) > MENDING_UPON
-    if not put_off and self:usable(unit) and unit.x and world.distance(me, unit) <= radius and (not accept or accept(unit)) then
-      local score = value.priority(unit, me, self.build.element)
+    if not put_off and unit.x and world.distance(me, unit) <= radius and self:usable(unit) and (not accept or accept(unit)) then
+      local score = priority(self, me, unit)
       -- Immune monsters only matter when they are in our face.
       if score >= 0 or world.distance(me, unit) < 4 then
         if not best_score or score > best_score then best, best_score = unit, score end
@@ -813,34 +915,118 @@ local function exact_coordinate_motion(motion, point)
     and motion.end_x == point.x and motion.end_y == point.y
 end
 
-local function at_checked_center(me, leg)
-  return me and me.alive and me.id == leg.player_id and me.area == leg.area
-    and me.x == leg.x+0.5 and me.y == leg.y+0.5
+local function arrival_mode(mode)
+  return mode == 1 or mode == 2 or mode == 3 or mode == 6
+end
+local function arrival_integer(n)
+  return type(n) == 'number' and n >= 0 and n < 9007199254740992 and n == math.floor(n)
+end
+local function arrival_coord(n)
+  if type(n) == 'number' and n >= 0 and n <= 65535 then return math.floor(n) end
+end
+local function at_arrival_point(me, leg, owned_cell)
+  return me and me.alive and not me.in_town and me.id == leg.player_id and me.area == leg.area
+    and (not leg.name or me.name == leg.name)
+    and (me.x == leg.x+0.5 and me.y == leg.y+0.5
+      or owned_cell and arrival_coord(me.x) == leg.x and arrival_coord(me.y) == leg.y)
+end
+local function movement_native_frame(frame)
+  if charon.client_frame then return charon.client_frame() end
+  return frame -- legacy checked-path proofs require aligned counters
+end
+local function arrival_superseded(motion, leg)
+  if motion.target_token_present == true or motion.path_target
+    or arrival_integer(motion.pending_action) and motion.pending_action ~= 0
+    or arrival_integer(motion.queued_action) and motion.queued_action ~= 0 then return true end
+  if motion.active ~= true then return false end
+  for _,key in ipairs({'target_x','goal_x','end_x'}) do
+    if arrival_integer(motion[key]) and motion[key] ~= leg.x then return true end
+  end
+  for _,key in ipairs({'target_y','goal_y','end_y'}) do
+    if arrival_integer(motion[key]) and motion[key] ~= leg.y then return true end
+  end
+  return false
 end
 
--- A pending decision can disappear while the last dispatched leg still completes.
+-- A stopped player in the final cell has finished an owned path even if GetHit
+-- stopped the player just before its center.
 local function reconcile_escape_arrival(self, me)
   local progress = self.escape_progress
-  local leg = progress and progress.exact_leg
-  if not leg or not at_checked_center(me, leg) or not game.motion or not game.me
+  local leg = progress and (progress.arrival or progress.exact_leg)
+  if not leg then return end
+  local owned_cell = leg.final_plan and self.plan == leg.final_plan
+  local at_center = at_arrival_point(me, leg)
+  local at_endpoint = at_center or owned_cell and at_arrival_point(me, leg, true)
+  local hit_endpoint = me.mode == 4 and at_endpoint
+  if self.last_action ~= leg.at or not me.alive or me.in_town or not (arrival_mode(me.mode) or hit_endpoint)
+    or me.id ~= leg.player_id or me.area ~= leg.area or leg.name and me.name ~= leg.name then
+    progress.arrival, progress.exact_leg = nil, nil;return
+  end
+  if not at_endpoint or not game.motion or not game.me
     or not charon.game_id or charon.game_id() ~= leg.game_id then return end
   local frame = charon.frame and charon.frame()
-  if not frame or frame <= leg.frame then return end
+  if not frame or not leg.script_frame or frame <= leg.script_frame then return end
+  local native_frame = charon.client_frame and charon.client_frame()
+  if charon.client_frame and not arrival_integer(native_frame) then return end
   local motion = game.motion()
-  if not motion or motion.frame ~= frame or motion.game_id ~= leg.game_id
-    or motion.player_id ~= leg.player_id or motion.area ~= leg.area
-    or (motion.active and not exact_coordinate_motion(motion, leg)) then return end
+  if not motion or not arrival_integer(motion.frame)
+    or charon.client_frame and motion.frame ~= native_frame
+    or leg.native_frame and motion.frame <= leg.native_frame then return end
+  if arrival_integer(motion.game_id) and motion.game_id ~= leg.game_id
+    or arrival_integer(motion.player_id) and motion.player_id ~= leg.player_id
+    or arrival_integer(motion.area) and motion.area ~= leg.area then
+    progress.arrival, progress.exact_leg = nil, nil;return
+  end
+  if motion.game_id ~= leg.game_id or motion.player_id ~= leg.player_id or motion.area ~= leg.area then return end
+  if arrival_superseded(motion, leg) then
+    progress.arrival, progress.exact_leg = nil, nil;return
+  end
   local ok, live = pcall(game.me)
-  if not ok or not at_checked_center(live, leg) or charon.game_id() ~= leg.game_id
+  if hit_endpoint then
+    -- GetHit preserves the observation until the player can move again.
+    if ok and live and (not at_arrival_point(live, leg, owned_cell) or live.mode ~= 4) then
+      progress.arrival, progress.exact_leg = nil, nil
+    end
+    return
+  end
+  if not at_center and (motion.mode ~= 1 or motion.active ~= false) then return end
+  if motion.mode ~= me.mode or not arrival_mode(motion.mode)
+    or not (exact_coordinate_motion(motion, leg) or motion.active == false
+      and motion.pending_action == 0 and motion.queued_action == 0
+      and motion.target_token_present == false and not motion.path_target) then return end
+  if not ok or not at_arrival_point(live, leg, owned_cell) or live.x ~= me.x or live.y ~= me.y
+    or live.mode ~= motion.mode or charon.game_id() ~= leg.game_id
     or charon.frame() ~= frame then return end
-  progress.exact_leg, self.escape_progress = nil, nil
-  if self.plan and self.plan.exact_leg == leg then self.plan.exact_leg = nil end
+  local exact = progress.exact_leg
+  progress.arrival, progress.exact_leg, self.escape_progress = nil, nil, nil
+  if self.plan and self.plan.exact_leg == exact then self.plan.exact_leg = nil end
 end
 
 local function escape_progress_state(me, progress, t)
   if t-progress.requested > EVADE_TIMEOUT+ESCAPE_RETRY_MS then return 'inactive' end
   if world.distance(me, progress) >= ESCAPE_PROGRESS then return 'moved' end
   if t-progress.at >= EVADE_TIMEOUT then return 'stalled' end
+end
+
+-- Charge only an interval observed entirely in forced hit recovery. A gap,
+-- changed request or uncertain identity cannot extend the movement budget.
+-- The plan, action cadence and absolute expiry still use their original times.
+local function observe_recovery(self, me, ready)
+  local p = self.escape_progress
+  if not p or not p.issue_game then return end
+  local frame = charon.client_frame and charon.client_frame()
+  local t = now()
+  if ready or me.mode ~= 4 or p.requested ~= self.last_action
+    or me.id ~= p.issue_player or me.area ~= p.issue_area or charon.game_id() ~= p.issue_game
+    or not arrival_integer(frame) or t < p.requested then
+    p.hit_frame = nil
+    return
+  end
+  if p.hit_frame and frame == p.hit_frame + 1 and t > p.hit_at
+    and p.hit_at >= p.at and p.hit_at - p.at < EVADE_TIMEOUT then
+    p.at = p.at + (t - p.hit_at)
+  end
+  p.hit_frame, p.hit_at = frame, t
 end
 
 -- Accepted requests can still be blocked by live traffic; replacement plans
@@ -891,7 +1077,7 @@ end
 function combat:hostiles(me, radius)
   local list = {}
   for _, unit in ipairs(self:monsters()) do
-    if world.hostile(unit) and unit.x and self:in_sight(unit) and world.distance(me, unit) <= radius then list[#list + 1] = unit end
+    if world.hostile(unit) and unit.x and world.distance(me, unit) <= radius and self:in_sight(unit) then list[#list + 1] = unit end
   end
   return list
 end
@@ -946,9 +1132,7 @@ function combat:observe_missiles(me)
           or t-(old.seen or old.at)>200) then old = nil end
         if owners[unit.owner] == nil then
           local owner = game.unit('monster', unit.owner)
-          owners[unit.owner] = owner and world.hostile(owner) or false
-          -- What one of its missiles takes from us, by its owner's damage.
-          hits[unit.owner] = owners[unit.owner] and value.dps(owner) or nil
+          owners[unit.owner] = owner and world.hostile(owner) and owner or false
         end
         if owners[unit.owner] or (old and old.hostile) then
           local sample = { x=unit.x, y=unit.y, at=t, seen=t,
@@ -967,8 +1151,17 @@ function combat:observe_missiles(me)
             end
           end
           if sample.vx and #lanes < 64 and map.line_of_sight(me.x, me.y, unit.x, unit.y) then
-            lanes[#lanes+1] = {x=unit.x, y=unit.y, hit=hits[unit.owner],
-              share=math.min(1,(hits[unit.owner] or me.life or 1)/math.max(1,me.life or 1)),
+            local owner = owners[unit.owner]
+            local hit
+            if owner then
+              local by_class = hits[unit.owner] or {}
+              hits[unit.owner] = by_class
+              local id = unit.class_id or false
+              hit = by_class[id] or value.incoming(owner, id)
+              by_class[id] = hit
+            end
+            lanes[#lanes+1] = {x=unit.x, y=unit.y, hit=hit, source=unit.owner, kind=unit.class_id,
+              share=math.min(1,(hit or me.life or 1)/math.max(1,me.life or 1)),
               to_x=unit.x+sample.vx*MISSILE_LEAD, to_y=unit.y+sample.vy*MISSILE_LEAD}
           end
         end
@@ -1069,7 +1262,9 @@ function combat:dodge(me, target, passage_heading, retain_engagement)
   reconcile_escape_arrival(self, me)
   local burning = not self:ground_clear(me)
   if now() < (self.escape_retry_until or 0) then return burning end
-  if not act.ready() or now()-self.last_action < ACTION_MS then
+  local ready = act.ready()
+  if self.build.recovery_clock then observe_recovery(self, me, ready) end
+  if not ready or now()-self.last_action < ACTION_MS then
     return burning or self.dodge_cast or self.plan and self.plan.missile or false
   end
   self.dodge_cast = nil -- travel may resume only after the defensive cast is ready again
@@ -1141,11 +1336,13 @@ local function exact_leg_remaining(self, me, point, walk, leg, motion)
     or me.id ~= leg.player_id or me.area ~= leg.area or me.mode ~= leg.mode
     or not charon.game_id or charon.game_id() ~= leg.game_id then return end
   local frame = charon.frame and charon.frame()
-  if not frame or frame <= leg.frame then return end
+  local native_frame = movement_native_frame(frame)
+  if not frame or not leg.script_frame or frame <= leg.script_frame
+    or not arrival_integer(native_frame) or native_frame <= leg.frame then return end
   local remaining = leg_remaining(me, point)
   if remaining >= leg.remaining then return end
   if motion == nil and game.motion then motion = game.motion() end
-  if not exact_coordinate_motion(motion, point) or motion.frame ~= frame
+  if not exact_coordinate_motion(motion, point) or motion.frame ~= native_frame
     or motion.game_id ~= leg.game_id or motion.player_id ~= leg.player_id or motion.area ~= leg.area
     or motion.map_revision ~= leg.map_revision or motion.mode ~= leg.mode then return end
   return remaining
@@ -1182,8 +1379,102 @@ function combat:holds_checked_leg(me, motion)
     and self:ground_clear(me, point)
 end
 
+local function matching_move_receipt(accepted, receipt, game_id, me, point, walk)
+  return accepted == true and type(receipt) == 'table' and receipt.status == 'active_exact'
+    and receipt.same_context == true and receipt.matched_before == false
+    and game_id and game_id ~= 0 and receipt.game_id == game_id
+    and me.id ~= nil and receipt.player_id == me.id and me.area ~= nil and receipt.area == me.area
+    and receipt.x == point.x and receipt.y == point.y and receipt.walk == walk
+end
+
+local function record_ordinary_retreat(self, me, point, walk, accepted, receipt, game_id, approach_dodge)
+  local cell = {x=math.floor(point.x),y=math.floor(point.y)}
+  if not matching_move_receipt(accepted, receipt, game_id, me, cell, walk) then return end
+  local motion = receipt.motion
+  local frame = charon.frame()
+  local native_frame = movement_native_frame(frame)
+  if not frame or not arrival_integer(native_frame) or receipt.frame ~= native_frame or type(receipt.map_revision) ~= 'number'
+    or not exact_coordinate_motion(motion, cell) or motion.frame ~= native_frame or motion.player_id ~= me.id
+    or type(motion.path_flags) ~= 'number' or type(motion.path_count) ~= 'number'
+    or type(motion.path_index) ~= 'number' or type(motion.waypoint_x) ~= 'number'
+    or type(motion.waypoint_y) ~= 'number' then return end
+  local waypoint = {x=motion.waypoint_x,y=motion.waypoint_y}
+  self.ordinary_retreat = {receipt=receipt, waypoint=waypoint, issue_frame=frame,frame=frame,native_frame=native_frame,
+    at=self.last_action, remaining=leg_remaining(me, waypoint), approach_dodge=approach_dodge,
+    transit=self.transit_escape}
+end
+
+-- The client can finish a retreat after combat drops its engagement. This
+-- receipt arbitrates elective exploration and hunting and has no effect on resends.
+function combat:holds_ordinary_retreat(me)
+  local leg = self.ordinary_retreat
+  if not leg then return false end
+  local receipt = leg.receipt
+  local frame = charon.frame and charon.frame()
+  local native_frame = movement_native_frame(frame)
+  if frame == leg.issue_frame and frame == leg.frame and native_frame == receipt.frame then
+    return false -- the issue tick has no movement observation
+  end
+  local same_sample = frame == leg.frame and native_frame == leg.native_frame and frame ~= leg.issue_frame
+  local next_sample = frame and frame == leg.frame+1 and native_frame == leg.native_frame+1
+  local prior = receipt.motion
+  local motion = game.motion and game.motion()
+  if not arrival_integer(native_frame) or not (same_sample or next_sample) or not me.alive or me.in_town
+    or me.id ~= receipt.player_id or me.area ~= receipt.area or me.mode ~= prior.mode
+    or not charon.game_id or charon.game_id() ~= receipt.game_id
+    or self.last_action ~= leg.at or now() < (self.escape_retry_until or 0)
+    or (math.floor(me.x) == receipt.x and math.floor(me.y) == receipt.y)
+    or not exact_coordinate_motion(motion, receipt) or motion.frame ~= native_frame
+    or motion.player_id ~= receipt.player_id or motion.game_id ~= receipt.game_id
+    or motion.area ~= receipt.area or motion.mode ~= prior.mode or motion.map_revision ~= receipt.map_revision
+    -- 0x08 records crossed cells. The same active path can toggle it in flight.
+    or type(motion.path_flags) ~= 'number'
+    or bit.band(bit.bxor(motion.path_flags, prior.path_flags), bit.bnot(0x08)) ~= 0
+    or motion.path_count ~= prior.path_count
+    or motion.path_index ~= prior.path_index or motion.waypoint_x ~= leg.waypoint.x
+    or motion.waypoint_y ~= leg.waypoint.y then
+    self.ordinary_retreat = nil
+    return false
+  end
+  local remaining = leg_remaining(me, leg.waypoint)
+  if same_sample then
+    if remaining == leg.remaining and me.x == leg.sample_x and me.y == leg.sample_y then return true end
+    self.ordinary_retreat = nil
+    return false
+  end
+  if remaining >= leg.remaining then
+    self.ordinary_retreat = nil
+    return false
+  end
+  leg.frame, leg.native_frame, leg.remaining = frame, native_frame, remaining
+  leg.sample_x, leg.sample_y = me.x, me.y
+  return true
+end
+
+function combat:holds_clear_retreat(me)
+  local prior = self.ordinary_retreat
+  if not prior then return false end
+  local lanes = self.missile_lanes or {}
+  local w = prior.waypoint
+  if self:holds_ordinary_retreat(me) and self:ground_clear(me, w)
+    and (#lanes == 0 or map.missile_exposure(lanes, w.x + 0.5, w.y + 0.5) == 0) then return true end
+  self.ordinary_retreat = nil
+  return false
+end
+
+-- Fresh hazards still get the usual dodge decision before a retained move
+-- can delay an elective approach. A duel retreat may have just broken sight.
+function combat:dodge_with_retreat_owner(me, target, passage)
+  local prior = self.ordinary_retreat
+  self.observe_approach_dodge = true
+  local dodged = self:dodge(me, target, passage, true)
+  self.observe_approach_dodge = nil
+  if not prior or self.ordinary_retreat ~= prior then return dodged end
+  return self:holds_clear_retreat(me) or dodged
+end
+
 -- Returns tick ownership and whether a leg was issued (with proof when required).
-function combat:follow_plan(me, require_exact)
+function combat:follow_plan(me, require_exact, ordinary_retreat, approach_dodge)
   reconcile_escape_arrival(self, me)
   local observed
   if require_exact and self.plan and not self.plan.ground then
@@ -1229,14 +1520,22 @@ function combat:follow_plan(me, require_exact)
     end
     plan.exact_leg = nil
     local accepted, receipt, game_id
+    local issue_frame = charon.frame and charon.frame()
+    local issue_game = charon.game_id and charon.game_id()
+    local requested_x, requested_y = point.x, point.y
+    local observe_retreat = (approach_dodge or (self.transit_escape and ordinary_retreat)
+      or ((self.build.retreat_owner or self.boss_retreat)
+      and ordinary_retreat and not plan.missile))
+      and not plan.ground and charon.frame and charon.game_id and game.motion and act.move_observed
+    self.ordinary_retreat = nil -- a new request supersedes the last proof
     -- The record's label (lib/intent): the same leg again is a resend.
     intent.purpose, intent.step = plan.purpose, plan.issued and plan.sent_x == point.x and plan.sent_y == point.y and 'resend' or nil
     plan.sent_x, plan.sent_y = point.x, point.y
-    if observed then
-      game_id = charon.game_id and charon.game_id()
-      accepted, receipt = observed(point.x, point.y, walk)
+    if observed or observe_retreat then
+      game_id = issue_game
+      accepted, receipt = (observed or observe_retreat)(requested_x, requested_y, walk)
     else
-      accepted = act.move(point.x, point.y, walk)
+      accepted = act.move(requested_x, requested_y, walk)
     end
     if accepted == false then
       self.plan, self.escape_progress = nil, nil
@@ -1247,21 +1546,43 @@ function combat:follow_plan(me, require_exact)
     end
     self.escape_progress = self.escape_progress or {x=me.x,y=me.y,at=now()}
     self.escape_progress.exact_leg = nil
+    self.escape_progress.arrival = nil -- each request supersedes its predecessor
     self.escape_progress.requested = now()
     self.last_action = now()
-    if observed and not (accepted == true and type(receipt) == 'table' and receipt.status == 'active_exact'
-        and receipt.same_context == true and receipt.matched_before == false
-        and game_id and game_id ~= 0 and receipt.game_id == game_id
-        and me.id ~= nil and receipt.player_id == me.id and me.area ~= nil and receipt.area == me.area
-        and receipt.x == point.x and receipt.y == point.y and receipt.walk == walk) then
+    if self.build.recovery_clock then
+      local p = self.escape_progress
+      p.hit_frame, p.issue_game = nil, nil
+      if accepted == true and arrival_integer(issue_game) and issue_game > 0
+        and arrival_integer(me.id) and arrival_integer(me.area) and charon.game_id() == issue_game then
+        p.issue_game, p.issue_player, p.issue_area = issue_game, me.id, me.area
+      end
+    end
+    local cell_x, cell_y = arrival_coord(requested_x), arrival_coord(requested_y)
+    if accepted == true and cell_x and cell_y
+      and (me.x ~= cell_x+0.5 or me.y ~= cell_y+0.5)
+      and me.alive and not me.in_town and arrival_mode(me.mode)
+      and arrival_integer(me.id) and arrival_integer(me.area) and type(me.name) == 'string'
+      and arrival_integer(issue_frame) and arrival_integer(issue_game) and issue_game ~= 0 and charon.frame() == issue_frame
+      and charon.game_id() == issue_game then
+      local final_plan = self.build.settle_retreat_cell and plan.x == cell_x and plan.y == cell_y
+        and (arrival_coord(me.x) ~= cell_x or arrival_coord(me.y) ~= cell_y) and plan or nil
+      self.escape_progress.arrival = {x=cell_x,y=cell_y,player_id=me.id,name=me.name,area=me.area,final_plan=final_plan,
+        game_id=issue_game,script_frame=issue_frame,at=self.last_action,
+        native_frame=type(receipt)=='table' and arrival_integer(receipt.frame) and receipt.frame or nil}
+    end
+    if observed and not matching_move_receipt(accepted, receipt, game_id, me, point, walk) then
       self.plan = nil -- The admitted request consumed the tick, but the route needs a fresh decision.
       return true, false
     end
+    if observe_retreat then record_ordinary_retreat(self, me, point, walk, accepted, receipt, game_id, approach_dodge) end
     if observed and exact_coordinate_motion(receipt.motion, point) and type(receipt.frame) == 'number'
+      and issue_frame and charon.frame() == issue_frame
+      and arrival_integer(receipt.frame) and receipt.frame == movement_native_frame(issue_frame)
       and type(receipt.map_revision) == 'number' and receipt.motion.frame == receipt.frame
       and receipt.motion.player_id == receipt.player_id then
       plan.exact_leg = {x=receipt.x,y=receipt.y,walk=walk,mode=receipt.motion.mode,at=self.last_action,
-        game_id=game_id,frame=receipt.frame,player_id=receipt.player_id,area=receipt.area,
+        game_id=game_id,frame=receipt.frame,script_frame=issue_frame,native_frame=receipt.frame,
+        player_id=receipt.player_id,area=receipt.area,
         map_revision=receipt.map_revision,remaining=leg_remaining(me,point)}
       self.escape_progress.exact_leg = plan.exact_leg
     end
@@ -1356,7 +1677,7 @@ function combat:fight(me, radius, accept, focus_id)
     replace = focus ~= nil or (shaman_priority and value.is_resurrector(candidate) and value.is_resurrectable(target))
       or (clearing and value.is_resurrector(target))
       or (next_d < 3.5 and d > 4.5) or ((target.life_percent or 100)>25
-      and value.priority(candidate,me,self.build.element)>value.priority(target,me,self.build.element)*1.5)
+      and priority(self,me,candidate)>priority(self,me,target)*1.5)
   end
   if replace then
     target = candidate

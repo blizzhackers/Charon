@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace Pathing {
@@ -56,37 +57,100 @@ private:
 
 using GoalTest = std::function<bool(int x, int y)>;
 
+constexpr size_t MaxPassageDisks = 32;
+constexpr size_t MaxPassageWork = 65536;
+
+struct PassageDisk {
+    double x = 0, y = 0, radius = 0, pace = 0;
+    double vx = 0, vy = 0; // center velocity in world subtiles per second
+};
+
+// Optional, moving region of extra travel cost. The clock starts at the
+// original departure and does not restart at a turn. Time is in seconds.
+struct PassageExposure {
+    double x = 0, y = 0, radius = 0, cost = 0;
+    double vx = 0, vy = 0, begin = 0, end = 3600;
+};
+
+struct PassageOptions {
+    double startX = 0, startY = 0;
+    Point goal;
+    double pace = 0, detourSeconds = 0, horizon = 0;
+    const PassageDisk* disks = nullptr;
+    size_t diskCount = 0;
+    const PassageExposure* exposures = nullptr;
+    size_t exposureCount = 0;
+};
+
+enum class PassageStatus { Invalid, Blocked, Budget, Direct, Via };
+
+struct PassageResult {
+    PassageStatus status = PassageStatus::Invalid;
+    Point via;
+    double seconds = 0, extraSeconds = 0;
+    size_t reads = 0, work = 0;
+    double exposureSeconds = 0;
+    std::optional<double> directExposureSeconds;
+};
+
+// Least-cost clear direct leg or two legs through one cell center. With
+// exposures, minimize time plus the integral of cost * max(0,1-distance^2 /
+// radius^2) over each region's active interval. The detour limit is still
+// measured in unweighted travel seconds. Direct wins a tie. Point values
+// name floor cells (centers at +0.5). Start and disk positions are fractional
+// world subtiles in [0,65536). The goal may differ from start by 16 per axis.
+// Via centers lie in the +/-20-cell window around floor(start), project
+// strictly between the endpoints, and give both legs length at least 2.5.
+// Ties favor the first via in row-major order. `blocked` supplies coordinate
+// clearance, once per touched cell, with only floor(start) exempt. A disk
+// moves at constant velocity (each component within +/-1000) for both legs.
+// Its radius grows at its pace for `horizon` seconds and then stays fixed.
+// Contact, including tangency, is unsafe. Pace is [0.01,1000] subtiles/sec,
+// times are [0,60] seconds, and disk radii and paces are [0,1000].
+// The deadline callback may be omitted. Budget results carry counters only.
+PassageResult FindPassage(const PassageOptions& options, const GoalTest& blocked,
+    const std::function<bool()>& expired = {});
+
 enum class PathSearchStatus { Running, Found, Exhausted, Limit };
+enum class PathSearchOutput { Path, Cost };
 
 // Offline A*. Both grids are borrowed and must stay alive and immutable for
 // the job. The goal callable is owned, but its captured inputs must also stay
 // alive and immutable. Supply a bounded predicate over the frozen inputs only.
 // The hint steers heap order; only the predicate decides whether a cell is a goal.
 // The padded overload applies the same margin cost as FindPathSqueezing.
+// BlockZones can supply a per-cell surcharge in tenths of a step instead.
+// A zero entry leaves the normal margin rule in effect.
 class PathSearch {
 public:
-    PathSearch(const Grid& grid, Point start, GoalTest isGoal, Point goalHint, size_t maxExpansions = 2000000);
+    PathSearch(const Grid& grid, Point start, GoalTest isGoal, Point goalHint, size_t maxExpansions = 2000000,
+        PathSearchOutput output = PathSearchOutput::Path);
     PathSearch(const Grid& exact, const Grid& padded, Point start, GoalTest isGoal, Point goalHint,
-        int marginCost = 12, size_t maxExpansions = 2000000);
+        int marginCost = 12, size_t maxExpansions = 2000000, std::vector<uint8_t> exposure = {});
     ~PathSearch();
 
     PathSearchStatus Status() const;
     // One unit initializes up to 256 cells, pops one entry (up to eight
     // relaxations), or traces/emits one path cell. Zero does no work. The legacy
     // maxExpansions cap counts heap pops including stale entries, independently
-    // of this budget. A goal pop still needs reconstruction before Found.
+    // of this budget. Path output needs reconstruction before Found; cost
+    // output finishes at the goal pop and does not reconstruct cell links.
     // Construction allocates uninitialized scratch without cloning the grids.
     // Heap comparisons, allocations, callbacks and destruction carry their own
     // cost; work units are not a wall-time guarantee. Discard a job if Step throws.
     PathSearchStatus Step(size_t maxWork);
     uint64_t WorkDone() const;
+    // Found goal cost in tenths of a subtile (10 straight, 14 diagonal before
+    // any margin cost). Throws unless Found.
+    int CostTenths() const;
     // Throws while Running. Exhausted and Limit have empty results. A Found
-    // result includes both endpoints. The rvalue overload consumes the result.
+    // path result includes both endpoints. Cost-only searches have empty paths.
+    // The rvalue overload consumes the result.
     const std::vector<Point>& Result() const &;
     std::vector<Point> Result() &&;
 private:
     PathSearch(const Grid& grid, const Grid* padded, int marginCost, Point start,
-        GoalTest isGoal, Point goalHint, size_t maxExpansions);
+        GoalTest isGoal, Point goalHint, size_t maxExpansions, PathSearchOutput output);
     struct Impl;
     std::unique_ptr<Impl> impl;
 };
@@ -146,15 +210,22 @@ std::vector<Point> SimplifySqueezing(const Grid& exact, const Grid& padded, cons
 // Ground to keep off when another way exists (a dangerous pack): a disc.
 struct Zone {
     double x = 0, y = 0, radius = 0;
+    double exposure = 0; // extra travel time per second at the center, 0 for uniform zones
 };
 
-// Marks the cells of every zone impassable, except zones that hold `start` or
-// `goal`: what we stand in, or must reach, cannot be gone around. Returns how
-// many zones were marked.
-size_t BlockZones(Grid& grid, const std::vector<Zone>& zones, Point start, const Point* goal);
+// Hard exclusions skip zones containing either endpoint. A cost mask can
+// include both, since traversal is still legal. Returns the number marked.
+// Optional graded surcharges use one byte per cell only when needed.
+size_t BlockZones(Grid& grid, const std::vector<Zone>& zones, Point start, const Point* goal,
+    bool exemptEndpoints = true, std::vector<uint8_t>* exposure = nullptr);
 
 // True when every cell on the line from a to b is passable.
 bool LineClear(const Grid& grid, Point a, Point b);
+
+// Farthest proper prefix cell with its own clear direct line from start.
+// Uses the ordinary line raster and corner checks. At most 12 cell steps
+// along either axis, with no result for a start-only prefix or longer line.
+std::optional<Point> ShortenLocalLine(Point start, Point goal, const GoalTest& passable);
 
 // Reduces a cell path to waypoints with clear straight lines, each at most `maxStep` apart.
 std::vector<Point> Simplify(const Grid& grid, const std::vector<Point>& path, int maxStep);
@@ -226,8 +297,9 @@ struct SafeSpotSettings {
     double range = 7;
     double rangeWeight = 0.15;  // score cost per subtile beyond the target range
     double headingX = 0, headingY = 0; // normalized internally; prefer onward progress only on score ties
-    double headingWeight = 0;   // score gained per subtile of progress along the heading: with it a dodge on
-                                // the way somewhere goes onward out of a lane, not back or aside (0: ties only)
+    bool hasProgressGoal = false;
+    double progressGoalX = 0, progressGoalY = 0; // world coordinates; score progress between cell centers
+    double headingWeight = 0;   // score per subtile of heading or goal progress (0: ties only)
     // Rate every cell by the life she would lose instead of by who stands
     // near it (see FindSafeSpot). `occupied` is then a monster's own body.
     bool risk = false;
@@ -244,6 +316,7 @@ struct SafeSpotSettings {
 };
 
 struct SafeSpotOptions : SafeSpotSettings {
+    bool coordinateFootprint = false; // binding requests native ordinary coordinate clearance
     std::vector<Missile> missiles; // avoid crossing imminent flight lanes
     std::vector<GroundHazard> hazards; // confirmed harmful client ground effects
     std::vector<Target> targets;
@@ -309,6 +382,16 @@ private:
 double Danger(const std::vector<Threat>& threats, double x, double y, double reach);
 
 double MissileDanger(const std::vector<Missile>& missiles, double x, double y);
+// Closest approach while moving to a waypoint and then holding. Travel is
+// how far the player could move in the time spanned by the missile lanes.
+// If supplied, releases[i] is in [0,1) and lane i occupies only the
+// remaining fraction of that window. All lanes end at the same time.
+// Aimed lanes keep their flight length and take their direction once,
+// toward the center of the player's projected cell at release.
+enum class MissileWeight { Raw, LifeShare };
+double MissileDangerOnLeg(const Missile* missiles, size_t count, double x, double y,
+                          double toX, double toY, double travel, MissileWeight weight = MissileWeight::Raw,
+                          const double* releases = nullptr, const bool* aimAtRelease = nullptr);
 // The same lanes as shares of her life: each missile's `hit`, whole on its line.
 double MissileShare(const std::vector<Missile>& missiles, double x, double y);
 // The share of her life a second the ground effects under a point take.

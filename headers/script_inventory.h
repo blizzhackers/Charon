@@ -101,4 +101,37 @@ int ReadAndPushInventorySlots(lua_State* L, ReadPlayer readPlayer, ReadTxt readT
     return 1;
 }
 
+// The native total also prices charges and replenishment. Only items in
+// the durability branch of 0x62FE60 can supply durability receipts.
+template<class Price, class CanRepair, class HasDurability, class Maximum, class Stat>
+int ReadAndPushRepairQuote(lua_State* L, const Inventory* inventory, Price price,
+    CanRepair canRepair, HasDurability hasDurability, Maximum maximum, Stat stat) {
+    Unit* const* cells = ExistingBodySlots(inventory);
+    if (!cells) {
+        lua_pushnil(L);
+        lua_pushliteral(L, "inventory_unavailable");
+        return 2;
+    }
+    struct Target { uint32_t id; int durability; };
+    Target targets[13];
+    int count = 0;
+    for (int i = 0; i < 13; ++i) {
+        Unit* item = cells[i];
+        if (!item || !canRepair(item) || !hasDurability(item)) continue;
+        const int most = maximum(item);
+        if (most > 0 && stat(item, 72, 0) != most)
+            targets[count++] = {item->guid, most};
+    }
+    const int bill = price();
+    // Lua allocations can run finalizers. Publish only the frozen values.
+    lua_pushinteger(L, bill);
+    lua_createtable(L, 0, count);
+    for (int i = 0; i < count; ++i) {
+        lua_pushnumber(L, double(targets[i].id));
+        lua_pushinteger(L, targets[i].durability);
+        lua_rawset(L, -3);
+    }
+    return 2;
+}
+
 } // namespace Game

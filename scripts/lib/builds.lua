@@ -5,6 +5,9 @@
 --   range       preferred attack distance in subtiles
 --   stats       stat ids spent in rotation (0 str, 1 energy, 2 dex, 3 vit)
 --   skills      skill names in the order points are spent (repeat a name to rank it up)
+--   skill_overflow  optional skill name that takes spare points when an unlocked
+--               planned skill is at its character-level cap (level - req + 1) or max rank
+--   respec_skills / respec_skill_overflow  planned post-respec skill order (around level 18-20)
 --   den_level   character level at which the Den of Evil is worth entering
 --   den_marker  true: open with the starting scroll's portal beside the Den,
 --               clear on to the Cold Plains waypoint and level 2, and come
@@ -62,13 +65,60 @@
 --               act would pay; from it, and without it, the boss becomes the
 --               objective once the next act pays more (game/act1.lua)
 --
--- Build guides are Maxroll's and no one else's (the maintainer, 2026-11-15:
--- "make sure all of our different build variants align to maxroll going
--- forward, including our existing speedrun build"; "if maxroll doesn't
--- expose an early game variant for a build, consider it to be an invalid
--- build choice"). For the sorceress that leaves one build before level 75:
--- its fire and cold guides both say "This build guide assumes you have a
--- Character at Level 75 before transitioning to it".
+-- The Sorceress commits to Charged Bolt until her Nova respec around level
+-- 18-20 (the maintainer, 2026-12-14: Maxroll's D2R leveling order depends on
+-- shopping a +3 Charged Bolt staff early, so dump Charged Bolt instead, with
+-- Frost Nova at 6 and Static Field at 8 when committing to Andariel). The
+-- Maxroll order stays available as the `maxroll` variant for comparison.
+
+-- Committed Charged Bolt leveling order until the Nova respec (around level 18-20):
+--   levels 2 to 5 and the Den's reward   Charged Bolt (ranks 1 to 5)
+--   level 6                              Frost Nova (1)
+--   level 7                              Charged Bolt (6)
+--   level 8 (commit to Andariel)         Static Field (1)
+--   levels 9 to respec (18-20)           Charged Bolt (to rank 20, spare points to Static Field)
+local CHARGED_BOLT = {
+  'Charged Bolt', 'Charged Bolt', 'Charged Bolt', 'Charged Bolt', 'Charged Bolt',
+  'Frost Nova',
+  'Charged Bolt',
+  'Static Field',
+  'Charged Bolt', 'Charged Bolt', 'Charged Bolt', 'Charged Bolt', 'Charged Bolt',
+  'Charged Bolt', 'Charged Bolt', 'Charged Bolt', 'Charged Bolt', 'Charged Bolt',
+  'Charged Bolt', 'Charged Bolt', 'Charged Bolt', 'Charged Bolt',
+  'Static Field', 'Static Field', 'Static Field', 'Static Field', 'Static Field',
+  'Static Field', 'Static Field', 'Static Field', 'Static Field', 'Static Field',
+  'Static Field', 'Static Field', 'Static Field', 'Static Field', 'Static Field',
+  'Static Field', 'Static Field', 'Static Field', 'Static Field',
+}
+
+-- Planned post-respec Nova order (around level 18-20):
+--   1 point each in Warmth, Frost Nova, Static Field, Telekinesis, Teleport
+--   hard into Nova (capped at level - 12 + 1 per level, up to rank 20)
+--   spare points (while Nova is capped at the current level, or once maxed) into Static Field
+local NOVA_RESPEC = {
+  'Warmth', 'Frost Nova', 'Static Field', 'Telekinesis', 'Teleport',
+  'Nova', 'Nova', 'Nova', 'Nova', 'Nova', 'Nova', 'Nova', 'Nova', 'Nova', 'Nova',
+  'Nova', 'Nova', 'Nova', 'Nova', 'Nova', 'Nova', 'Nova', 'Nova', 'Nova', 'Nova',
+  'Static Field', 'Static Field', 'Static Field', 'Static Field', 'Static Field',
+  'Static Field', 'Static Field', 'Static Field', 'Static Field', 'Static Field',
+  'Static Field', 'Static Field', 'Static Field', 'Static Field', 'Static Field',
+  'Static Field', 'Static Field', 'Static Field', 'Static Field',
+}
+
+-- Historical Maxroll Sorceress Leveling order (https://maxroll.gg/d2/guides/sorceress-leveling),
+-- retained as the `maxroll` variant for comparisons.
+local MAXROLL = {
+  'Charged Bolt', 'Charged Bolt', 'Charged Bolt', 'Charged Bolt',
+  'Frost Nova', 'Static Field',
+  'Static Field', 'Static Field', 'Static Field',
+  'Telekinesis',
+  'Frozen Armor',
+  'Nova', 'Nova', 'Nova', 'Nova', 'Nova', 'Nova',
+  'Teleport', 'Nova',
+  'Nova', 'Nova',
+  'Static Field',
+  'Nova', 'Nova', 'Nova', 'Nova', 'Nova', 'Nova',
+}
 --
 -- builds.for_class(class [, variant]) gives a class's build, or that build
 -- with the named variants laid over it ('level12', or several joined with
@@ -196,42 +246,11 @@ builds.sorceress = {
   -- from memory of the data like the potion table in lib/supplies: used to
   -- rank gear, never to time a cast).
   cast_frames = { { 0, 13 }, { 9, 12 }, { 20, 11 }, { 37, 10 }, { 63, 9 }, { 105, 8 }, { 200, 7 } },
-  -- Maxroll's Sorceress Leveling guide, as it stands (the maintainer of
-  -- Telekinesis at 10: "I don't like it, but I don't really see a reason to
-  -- change that part of the build, so we can use it as they defined it"):
-  --   levels 2 to 4 and the Den's reward   Charged Bolt
-  --   level 5                              kept
-  --   level 6                              Frost Nova and Static Field
-  --   levels 7 to 9                        Static Field (its reach grows a
-  --                                        subtile a level: "it is often hard
-  --                                        to get close enough to enemies
-  --                                        until you reach Skill Level 3")
-  --   level 10                             Telekinesis (for Teleport at 18)
-  --   level 11                             Frozen Armor
-  --   levels 12 to 17                      Nova ("Don't use it at Level 12, it
-  --                                        has a terrible Mana per cast
-  --                                        efficiency": lib/neural_combat casts
-  --                                        it when it buys more damage for
-  --                                        the mana than her other spells)
-  --   Radament's reward and level 18       Teleport and Nova
-  --   levels 19 and 20                     Nova
-  --   Izual's reward                       Static Field
-  --   levels 21 to 26                      Nova, and then its respec to Blizzard
-  -- https://maxroll.gg/d2/guides/sorceress-leveling
-  -- Until 2026-11-15 every point after level 6 went to Charged Bolt, one
-  -- each to Frost Nova and Static Field (another site's "fastest leveling").
-  skills = {
-    'Charged Bolt', 'Charged Bolt', 'Charged Bolt', 'Charged Bolt',
-    'Frost Nova', 'Static Field',
-    'Static Field', 'Static Field', 'Static Field',
-    'Telekinesis',
-    'Frozen Armor',
-    'Nova', 'Nova', 'Nova', 'Nova', 'Nova', 'Nova',
-    'Teleport', 'Nova',
-    'Nova', 'Nova',
-    'Static Field',
-    'Nova', 'Nova', 'Nova', 'Nova', 'Nova', 'Nova',
-  },
+  -- Committed Charged Bolt leveling order (see CHARGED_BOLT above) and planned
+  -- post-respec Nova order (NOVA_RESPEC, around level 18-20).
+  skills = CHARGED_BOLT,
+  respec_skills = NOVA_RESPEC,
+  respec_skill_overflow = 'Static Field',
 }
 
 -- Charged Bolt with every point to level 12 but one each in Static Field and
@@ -245,6 +264,11 @@ local CB_MAX = {
   'Nova', 'Nova', 'Nova', 'Nova', 'Nova', 'Telekinesis', 'Teleport', 'Nova', 'Nova', 'Nova',
   'Static Field', 'Nova', 'Nova', 'Nova', 'Nova', 'Nova', 'Nova',
 }
+
+-- With the Den point, the first post-opening spell can slow a pack on the
+-- approach to the monastery. Static Field is learned at the next level.
+local CHILL_FIRST = {unpack(CB_MAX)}
+CHILL_FIRST[6], CHILL_FIRST[7] = CHILL_FIRST[7], CHILL_FIRST[6]
 
 -- Fire Bolt from level 2 (the build optimizer's fastest orders to level 12 from
 -- level 1, work/yarb/buildopt V3b, 2026-11-22): a straight missile that lands
@@ -300,14 +324,24 @@ builds.variants = {
     -- +-78): the time to 12 is not in the casting.
     level12 = { progress_level = 12, players = 5, den_players = 8, poor_players = 1,
       loot_sale = { min = 30, per_cell = 30 }, skills = CB_MAX },
-    -- Maxroll's points again, for a comparison against the level-12 default.
-    maxroll = { skills = builds.sorceress.skills },
+    -- The fast Act I route can commit once the Sorceress reaches level 10.
+    earlyandy = { progress_level = 10 },
+    -- Normal speed run. Charged Bolt through Act I with Frost Nova at 6 and
+    -- Static Field at 8, where she commits to killing Andariel.
+    sprint = { progress_level = 8, players = 3, den_players = 8, poor_players = 1,
+      loot_sale = { min = 30, per_cell = 30 }, skills = CHARGED_BOLT },
+    -- Post-respec Nova order (around level 18-20): Warmth, Frost Nova, Static Field,
+    -- Telekinesis, Teleport, then Nova with spare points into Static Field.
+    novarespec = { skills = NOVA_RESPEC, skill_overflow = 'Static Field' },
+    -- Maxroll's points, kept for comparison against the Charged Bolt order.
+    maxroll = { skills = MAXROLL },
     -- The players count after the Den, for the level-12 screen (2026-11-22).
     -- Monster life and experience both scale by (N + 1) / 2, so experience a
     -- cast is the same at any count and experience a subtile walked grows
     -- with it; walking and running were 2,430 s of a run at one player,
     -- casting 733. What a fight costs in time and potions at the higher
     -- count is what the screen measures.
+    p1 = { players = 1 },
     p3 = { players = 3 },
     p5 = { players = 5 },
     p8 = { players = 8 },
@@ -345,6 +379,7 @@ builds.variants = {
     -- four times what it is alone. Both keep Frost Nova for the chill. What
     -- follows level 11 is Maxroll's, unchanged.
     cbmax = { skills = CB_MAX },
+    chillfirst = { skills = CHILL_FIRST },
     cbstatic = { skills = {
       'Charged Bolt', 'Charged Bolt', 'Charged Bolt', 'Charged Bolt', 'Charged Bolt',
       'Static Field', 'Frost Nova', 'Static Field', 'Static Field', 'Charged Bolt', 'Charged Bolt',

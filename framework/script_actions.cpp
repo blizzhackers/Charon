@@ -228,6 +228,57 @@ int ActInteractNow(lua_State* L) {
     return 0;
 }
 
+// Use the stock immediate object-click gate, without its walk fallback.
+int ActUseShrine(lua_State* L) {
+    Unit* player = RequirePlayer();
+    uint32_t type, guid;
+    ArgTarget(L, 1, type, guid);
+    const int expected = Script::ArgInt(L, 2);
+    Unit* object = type == UnitType::Object ? FindUnit(type, guid) : nullptr;
+    const bool allowed = expected == 1 || expected == 2 || expected == 3 || expected == 14 || expected == 15;
+    const bool onFoot = player->mode == 1 || player->mode == 2 || player->mode == 3;
+    const bool ready = allowed && ClientGameType() == 0 && onFoot && player->data &&
+        !static_cast<const PlayerData*>(player->data)->pending &&
+        !(player->inventory && player->inventory->cursorItem);
+    const bool inReach = ready && object && object->mode == 0 && (object->flags & 2) &&
+        ShrineCode(object) == expected && UnitRoom(player) && UnitRoom(object) &&
+        // Keep room for the next ordinary step before the server handles the click.
+        (player->mode == 1 || UnitDistance(player, object) <= 2) &&
+        ObjectInInteractRange(player, object) && !InteractingCollision(player, object, 0x804);
+    if (inReach) ExecuteAction(Interact, player, int(type), int(guid), 0);
+    lua_pushboolean(L, inReach);
+    return 1;
+}
+
+// A distant or blocked 0x16 request starts a server-side approach. Both the
+// read-only query and nearby pickup use the same live client gate.
+bool PickupInReach(Unit* player, Unit* item) {
+    return item->mode == 3 && UnitRoom(player) && UnitRoom(item)
+        && UnitDistance(player, item) <= 4 && !InteractingCollision(player, item, 0x804);
+}
+
+// act.pickup_in_reach(itemId | item) -> whether the nearby pickup gate passes
+int ActPickupInReach(lua_State* L) {
+    if (lua_gettop(L) != 1) throw Script::Error("pickup_in_reach expects one item");
+    const bool table = lua_type(L, 1) == LUA_TTABLE;
+    if (table) {
+        Script::RawField(L, 1, "type_id");
+        const bool itemType = lua_type(L, -1) == LUA_TNUMBER && lua_tonumber(L, -1) == UnitType::Item;
+        lua_pop(L, 1);
+        if (!itemType) throw Script::Error("not an item");
+        Script::RawField(L, 1, "id");
+    }
+    const int index = table ? -1 : 1;
+    const double id = lua_type(L, index) == LUA_TNUMBER ? lua_tonumber(L, index) : -1.0;
+    if (table) lua_pop(L, 1);
+    if (!std::isfinite(id) || id < 0 || id > 4294967295.0 || std::floor(id) != id)
+        throw Script::Error("item id must be an unsigned 32-bit integer");
+    Unit* player = Player();
+    Unit* item = player && !LeavingGame() ? FindUnit(UnitType::Item, static_cast<uint32_t>(id)) : nullptr;
+    lua_pushboolean(L, item && PickupInReach(player, item));
+    return 1;
+}
+
 // act.pickup(itemId | item [, toCursor [, nearbyOnly]]) -> request sent
 int ActPickup(lua_State* L) {
     Unit* player = RequirePlayer();
@@ -239,10 +290,7 @@ int ActPickup(lua_State* L) {
     const bool nearbyOnly = Script::OptBool(L, next + 1, false);
     Unit* item = type == UnitType::Item ? FindUnit(UnitType::Item, guid) : nullptr;
     if (!item) throw Script::Error("item not found");
-    // A distant/blocked 0x16 request starts a server-side approach. Check the
-    // shared range/collision rules against live client units before sending.
-    if (nearbyOnly && (item->mode != 3 || !UnitRoom(player) || !UnitRoom(item)
-        || UnitDistance(player, item) > 4 || InteractingCollision(player, item, 0x804))) {
+    if (nearbyOnly && !PickupInReach(player, item)) {
         lua_pushboolean(L, false);
         return 1;
     }
@@ -572,22 +620,7 @@ int ActSend(lua_State* L) {
 // already under way.
 int ActLeaveGame(lua_State* L) {
     RequirePlayer();
-    BOOL* const quitApplication = reinterpret_cast<BOOL*>(0x70EE8C);
-    BOOL* const leaveRequested = reinterpret_cast<BOOL*>(0x7A0674);
-    BOOL* const stopGameLoop = reinterpret_cast<BOOL*>(0x7A0620);
-    if (*leaveRequested || *stopGameLoop) {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-    // The menu's own Save and Exit restores the escape menu's saved panel state;
-    // that state is only valid after a normal escape-menu open, so require it closed.
-    if (UIOpen(9)) throw Script::Error("close the escape menu before leaving");
-    const HWND window = D2::hwndD2GFX_Window;
-    if (!window) throw Script::Error("no game window");
-    *quitApplication = FALSE;
-    SendMessageA(window, WM_CLOSE, 0, 0);
-    *leaveRequested = TRUE;
-    lua_pushboolean(L, 1);
+    lua_pushboolean(L, SaveAndExit());
     return 1;
 }
 
@@ -660,7 +693,9 @@ const bool registered = (Script::RegisterModule(Script::InGame, [](lua_State* L)
         { "cast_at", Script::Bind<ActCastAt> },
         { "interact", Script::Bind<ActInteract> },
         { "interact_now", Script::Bind<ActInteractNow> },
+        { "use_shrine", Script::Bind<ActUseShrine> },
         { "pickup", Script::Bind<ActPickup> },
+        { "pickup_in_reach", Script::Bind<ActPickupInReach> },
         { "use_belt", Script::Bind<ActUseBelt> },
         { "add_stat", Script::Bind<ActAddStat> },
         { "add_skill", Script::Bind<ActAddSkill> },
@@ -692,6 +727,19 @@ const bool registered = (Script::RegisterModule(Script::InGame, [](lua_State* L)
 }
 
 namespace Game {
+
+bool SaveAndExit() {
+    if (LeavingGame()) return false;
+    if (!Player()) throw Script::Error("not in game");
+    // The escape menu owns the temporary panel state while it is open.
+    if (UIOpen(9)) throw Script::Error("close the escape menu before leaving");
+    const HWND window = D2::hwndD2GFX_Window;
+    if (!window) throw Script::Error("no game window");
+    *reinterpret_cast<BOOL*>(0x70EE8C) = FALSE; // quit application after leaving
+    SendMessageA(window, WM_CLOSE, 0, 0);
+    *reinterpret_cast<BOOL*>(0x7A0674) = TRUE; // leave requested
+    return true;
+}
 
 int AutomaticBeltSlot(Unit* player, uint32_t itemGuid) {
     if (!player || !player->inventory || LeavingGame() || player->inventory->cursorItem

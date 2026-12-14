@@ -226,6 +226,41 @@ do
 end
 
 do
+  local function resumed_attempt(goal, fresh)
+    local s, me = scenario()
+    local mover = move.new({active_attempt_watch = true})
+    s.accepted, me.id = true, 8
+    charon.game_id = function() return 2 end
+    charon.client_frame = function() return s.frame + 100 end
+    game.motion = function()
+      return { frame = charon.client_frame() - (fresh and 0 or 1), game_id = 2, player_id = me.id,
+        area = me.area, active = true, mode = me.mode, goal_x = goal, goal_y = 0,
+        pending_action = 0, target_token_present = false }
+    end
+    mover:to(30, 0)
+    mover:tick()
+    mover.replans = 4
+    me.x, me.mode = -0.3, 2
+    s:tick(mover, 1520, 38)
+    return s, mover, function() goal = 15 end
+  end
+
+  local s, hunt, restore = resumed_attempt(-5, true)
+  assert(hunt.status == 'moving' and hunt.replans == 4 and #s.calls == 2 and s.calls[2].x == 15
+    and hunt.progress_at == s.now and #s.invalidations == 0,
+    'a fresh retreat preemption rearms the hunt watchdog only after the approach is accepted again')
+  restore()
+  for _ = 1, 38 do s:tick(hunt) end
+  assert(hunt.status == 'failed' and hunt.replans == 5, 'restored approach motion must still exhaust its stall budget')
+
+  for _, test in ipairs({ {goal = 15, fresh = true}, {goal = -5, fresh = false} }) do
+    local probe, mover = resumed_attempt(test.goal, test.fresh)
+    assert(mover.status == 'failed' and mover.replans == 5 and #probe.calls == 1,
+      'matching motion and stale motion cannot excuse an expired attempt')
+  end
+end
+
+do
   local s,me,mover=scenario()
   mover:to_level(2); mover:tick()
   assert(s.steps[2]==7 and mover.replans==1,'level routes must also shorten refused native waypoints')
@@ -285,9 +320,9 @@ do -- ground to keep off is handed to the planner, and the route says whether it
   end}
   map.path_to_level=function(_,options) return map.path(30,0,options) end
   local zones={{x=10,y=0,radius=12}}
-  local mover=move.new({avoid=function() return zones end})
+  local mover=move.new({avoid=function() return zones end,avoid_cost=8})
   mover:to(30,0)
-  assert(asked.avoid==zones and mover.detour and not mover.through,'a route around what is kept off is marked as one')
+  assert(asked.avoid==zones and asked.avoid_cost==8 and mover.detour and not mover.through,'a route around what is kept off is marked as one')
   outcome=nil
   mover:to_level(2)
   assert(asked.avoid==zones and not mover.detour and mover.through,'a route that could not go around says so')
@@ -389,6 +424,77 @@ for _,door in ipairs({false,true}) do
   for _=1,30 do s:tick(mover,40) end
   assert(asked.state=='failed' and asked.why:find('execution unfinished',1,true) and counts()==1,
     'retained intent has a finite execution budget too')
+end
+
+-- A failed deferred click that never moved can leave the door in every optimistic route.
+for _, case in ipairs({'container', 'sync', 'async'}) do
+  local door = case ~= 'container'
+  local s,me,mover,object,counts=obstruction(door)
+  local seen_zones
+  local hazard={x=25,y=25,radius=3}
+  map.path=function(_,_,options)
+    seen_zones=options.avoid
+    return {{x=5,y=-3},{x=30,y=0}}, seen_zones and seen_zones[1].x==object.x
+  end
+  if case=='async' then
+    mover.async_routes=true
+    mover.avoid_cost=8
+    map.begin_path=function(x,y,options)
+      assert(options.avoid_cost==(options.avoid and options.avoid[1]==hazard and 8 or nil))
+      local path, detour=map.path(x,y,options)
+      return {step=function() return 'found' end, result=function() return path,0,0,detour end, close=function() end}
+    end
+  end
+  local function publish()
+    if case=='async' then s:tick(mover); s:tick(mover) end
+  end
+  mover:tick()
+  s.motion={pending_action=1,queued_action=0x13,pending_type=2,pending_id=71}
+  for _=1,30 do
+    s:tick(mover,40)
+    if not mover.object_action then break end
+  end
+  publish()
+  assert(counts()==1)
+  assert(#s.calls==0,'recovery planning precedes the next coordinate dispatch')
+  if case=='async' then
+    assert(seen_zones and #seen_zones==1 and seen_zones[1].x==object.x and seen_zones[1].y==object.y
+      and seen_zones[1].radius==2 and mover.detour,'seek a detour around the still-closed door')
+    mover.avoid=function() return {hazard} end
+    mover:plan(true)
+    publish()
+    assert(#seen_zones==1 and seen_zones[1]==hazard and mover.through,
+      'preserve the existing fallback when the route already avoids threats')
+    mover.avoid=nil
+    object.mode=2
+    mover:plan(true)
+    publish()
+    assert(not seen_zones and not mover.detour,'a changed door loses its temporary exclusion')
+  else
+    assert(not seen_zones and not mover.detour,'containers and synchronous movers retain their route options')
+  end
+end
+
+-- Polling a confirmed interaction can leave replanning to the next movement tick.
+do
+  local s,me,mover,door,counts = obstruction(true)
+  local path, calls = map.path, 0
+  map.path = function(...)
+    calls = calls + 1
+    return path(...)
+  end
+  mover:tick()
+  local asked = mover.object_action
+  assert(asked and asked.state == 'pending' and asked.door.id == door.id
+    and asked.door.x == door.x and asked.door.y == door.y and asked.door.area == me.area,
+    'synchronous door requests retain the identity used for movement ownership')
+  door.mode = 1
+  mover:poll_object(true)
+  assert(asked.state == 'done' and counts() == 1 and calls == 0 and mover.replan_pending,
+    'receipt servicing does not start route work')
+  s:tick(mover)
+  assert(calls == 1 and not mover.replan_pending and #s.calls == 0,
+    'the next movement tick takes the deferred replan before dispatch')
 end
 
 -- Disappearance requires loaded-room collision clearance; an unloaded object is unavailable.

@@ -21,9 +21,23 @@ struct alignas(8) Watermark {
     volatile LONG pid;
     volatile LONG mode; // 0 awaiting writer, 1 pipe, 2 startup fallback
     volatile LONG error; // startup failure or first runtime write error
+    volatile LONG stop; // +20, set once by the launcher on request
+    volatile LONG polled; // +24, launcher's GetTickCount at its last stop-file poll, zero if unsupported
+    volatile LONG grid; // +28, 0 unsupported, 1 no dumpgrid file, 2 file present
 };
 static_assert(offsetof(Watermark, attempted) == 0 && offsetof(Watermark, pid) == 8 &&
-    offsetof(Watermark, mode) == 12 && offsetof(Watermark, error) == 16, "YARB log watermark layout");
+    offsetof(Watermark, mode) == 12 && offsetof(Watermark, error) == 16 &&
+    offsetof(Watermark, stop) == 20 && offsetof(Watermark, polled) == 24 &&
+    offsetof(Watermark, grid) == 28, "YARB log watermark layout");
+
+// The harness polls on its own process. Revert to the file if the launcher
+// stopped updating. Unsigned milliseconds also cover a tick counter wrap.
+enum class StopState { Unavailable, Running, Requested };
+inline StopState ReadStop(LONG requested, DWORD polled, DWORD now) {
+    if (requested) return StopState::Requested;
+    if (!polled || now - polled > 2000) return StopState::Unavailable;
+    return StopState::Running;
+}
 
 class Writer {
     HANDLE pipe = INVALID_HANDLE_VALUE;
@@ -32,6 +46,16 @@ class Writer {
 
 public:
     bool Active() const { return pipe != INVALID_HANDLE_VALUE; }
+    bool CanWrite() const { return Active() && !failed; }
+    StopState Stop(LONG* grid = nullptr) const {
+        if (grid) *grid = 0;
+        if (!watermark || !Active()) return StopState::Unavailable;
+        const auto polled = DWORD(InterlockedCompareExchange(&watermark->polled,0,0));
+        const auto requested = InterlockedCompareExchange(&watermark->stop,0,0);
+        const auto state = ReadStop(requested,polled,GetTickCount());
+        if (grid && state == StopState::Running) *grid = InterlockedCompareExchange(&watermark->grid,0,0);
+        return state;
+    }
 
     // Call once at scripting startup. The harness has already created both endpoints.
     DWORD Start(const wchar_t* token) {

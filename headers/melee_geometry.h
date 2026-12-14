@@ -23,4 +23,31 @@ int32_t Distance(Body attacker, Body target);
 // monster base IDs 0x102/0x105. Callers supply the relevant attack context.
 bool BasicGeometryInRange(Body attacker, Body target, int32_t resolvedRange, int32_t extension);
 
+// Straight evasive steps against observed, stationary monster windups.
+// Geometry only. The caller must check terrain, occupancy and other attacks.
+constexpr int MaxStrikes = 16;
+constexpr int MaxSteps = 24;
+struct Strike {
+    Body attacker;
+    int range, frames;  // resolved melee range and frames to the attack marker
+    double seconds;     // caller's cost of exposure at the marker
+};
+struct Step {
+    int x, y, frames;
+    double exposure, gain;  // remaining exposure, net seconds saved vs standing
+};
+struct StepOptions {
+    Step steps[MaxSteps];
+    int count;
+    double holding;
+};
+// Price an existing movement candidate, including contacts it would add.
+// The player runs toward the destination cell center and then holds there.
+struct Exposure {
+    double holding, moving;
+    bool introduced;
+};
+Exposure CompareLeg(double x, double y, int sizeX, double speed, const Strike* strikes, int count, int tx, int ty);
+StepOptions Evade(double x, double y, int sizeX, double speed, const Strike* strikes, int count);
+
 }

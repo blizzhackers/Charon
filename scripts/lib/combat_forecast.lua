@@ -304,6 +304,12 @@ local function pending_source(me,unit,melee_geometry)
   return {base=base,pending=pending,range=info.melee_range,chance=chance}
 end
 
+-- The live controller can reuse the same admission checks without
+-- invoking the rollout, scoring a route or retaining the unit snapshot.
+function forecast.melee_windup(me,unit)
+  return pending_source(me,unit,true)
+end
+
 local function observe(me,monsters,actions,pace,first_actions,missiles,deadline,split,admission,melee_geometry)
   local bounded=not melee_geometry and policy and policy.compile_melee and policy.melee_risk_exact
   local melee=game.animation and (melee_geometry or policy and (bounded or policy.rollout) and game.attack_chance)

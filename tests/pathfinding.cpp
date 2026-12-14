@@ -4,6 +4,7 @@
 #include "headers/script_missiles.h"
 #include <cassert>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -56,6 +57,354 @@ void CheckPendingPath(const Search& search) {
     bool withheld = false;
     try { search.Result(); } catch (const std::logic_error&) { withheld = true; }
     assert(withheld);
+}
+
+PassageResult BrutePassage(const PassageOptions& options, const std::vector<Point>& walls) {
+    using XY = std::pair<double, double>;
+    const XY start{options.startX, options.startY};
+    const auto center = [](Point cell) -> XY { return {cell.x + 0.5, cell.y + 0.5}; };
+    const XY goal = center(options.goal);
+    const Point floor{int(std::floor(start.first)), int(std::floor(start.second))};
+    const auto clear = [&](XY a, XY b, double lo, double hi) {
+        // The cell-clipping oracle enumerates the blocked cells and clips in
+        // normalized line parameters. It does not use the search's raster.
+        for (Point wall : walls) {
+            if (wall == floor) continue;
+            double enter = 0, leave = 1;
+            const auto clip = [&](double from, double to, int c) {
+                if (from == to) return from >= c && from <= c + 1;
+                const double x = (c - from) / (to - from), y = (c + 1 - from) / (to - from);
+                enter = std::max(enter, std::min(x, y));
+                leave = std::min(leave, std::max(x, y));
+                return enter <= leave;
+            };
+            if (clip(a.first, b.first, wall.x) && clip(a.second, b.second, wall.y)) return false;
+        }
+        // Solve the physical-time quadratic together with the two interval
+        // ends. This oracle evaluates the position at the vertex directly.
+        const double vx = hi == lo ? 0 : (b.first - a.first) / (hi - lo);
+        const double vy = hi == lo ? 0 : (b.second - a.second) / (hi - lo);
+        for (size_t i = 0; i < options.diskCount; ++i) {
+            const auto& disk = options.disks[i];
+            const double ax = a.first - disk.x - lo * disk.vx, ay = a.second - disk.y - lo * disk.vy;
+            const auto safe = [&](double t) {
+                return std::hypot(a.first + vx * (t - lo) - (disk.x + disk.vx * t),
+                                  a.second + vy * (t - lo) - (disk.y + disk.vy * t))
+                    > disk.radius + disk.pace * std::min(t, options.horizon);
+            };
+            if (!safe(lo) || !safe(hi)) return false;
+            const double cut = std::clamp(options.horizon, lo, hi);
+            if (!safe(cut)) return false;
+            const double ux = vx - disk.vx, uy = vy - disk.vy;
+            const double rate2 = ux * ux + uy * uy;
+            const double projection = ax * ux + ay * uy;
+            if (rate2 > 0 && hi > cut) {
+                const double t = lo - projection / rate2;
+                if (t > cut && t < hi && !safe(t)) return false;
+            }
+            const double coefficient = rate2 - disk.pace * disk.pace;
+            if (coefficient > 0 && cut > lo) {
+                const double t = lo + ((disk.radius + disk.pace * lo) * disk.pace - projection) / coefficient;
+                if (t > lo && t < cut && !safe(t)) return false;
+            }
+        }
+        return true;
+    };
+
+    const double gx = goal.first - start.first, gy = goal.second - start.second;
+    const double direct = std::hypot(gx, gy);
+    if (clear(start, goal, 0, direct / options.pace)) return {PassageStatus::Direct, {}, direct / options.pace};
+    PassageResult best{PassageStatus::Blocked};
+    double shortest = direct + options.detourSeconds * options.pace;
+    for (int y = floor.y - 20; y <= floor.y + 20; ++y) {
+        for (int x = floor.x - 20; x <= floor.x + 20; ++x) {
+            const XY via = center({x, y});
+            const double dx = via.first - start.first, dy = via.second - start.second;
+            if (dx * gx + dy * gy <= 0 || (goal.first - via.first) * gx + (goal.second - via.second) * gy <= 0)
+                continue;
+            if (dx * gy == dy * gx) continue;
+            const double a = std::hypot(dx, dy), b = std::hypot(goal.first - via.first, goal.second - via.second);
+            if (a < 2.5 || b < 2.5 || a + b > shortest || (best.status == PassageStatus::Via && a + b == shortest))
+                continue;
+            const double t = a / options.pace;
+            if (!clear(start, via, 0, t) || !clear(via, goal, t, t + b / options.pace)) continue;
+            shortest = a + b;
+            best = {PassageStatus::Via, {x, y}, shortest / options.pace, (shortest - direct) / options.pace};
+        }
+    }
+    return best;
+}
+
+void CheckPassage() {
+    using Status = PassageStatus;
+    const GoalTest open = [](int, int) { return false; };
+    const PassageOptions straight{100.5, 200.5, {110, 200}, 5, 0, 2};
+    auto options = straight;
+    options.startX = 100.25;
+    size_t selfReads = 0;
+    auto result = FindPassage(options, [&](int x, int y) {
+        if (Point{x,y} == Point{100,200}) { ++selfReads; return true; }
+        return false;
+    });
+    assert(result.status == Status::Direct && result.seconds == 2.05 && result.extraSeconds == 0);
+    assert(selfReads == 0 && result.reads == 10 && result.work == 11);
+    options.goal = {100, 200};
+    options.startX = 100.5;
+    result = FindPassage(options, open);
+    assert(result.status == Status::Direct && result.seconds == 0 && result.reads == 0);
+
+    // At five subtiles per second the diameter takes 0.8 seconds.
+    // Mean price along a diameter is two thirds of the peak.
+    PassageExposure risk{105.5, 200.5, 2, 3};
+    options = straight;
+    options.exposureCount = 1;
+    assert(FindPassage(options, open).status == Status::Invalid);
+    options.exposures = &risk;
+    result = FindPassage(options, open);
+    assert(result.status == Status::Direct && std::abs(result.exposureSeconds - 1.6) < 1e-10);
+    assert(result.directExposureSeconds == result.exposureSeconds);
+    options.detourSeconds = 0.5;
+    result = FindPassage(options, open);
+    assert(result.status == Status::Via && result.via.y != 200 && result.extraSeconds <= 0.5);
+    assert(result.extraSeconds + result.exposureSeconds < *result.directExposureSeconds);
+    assert(std::abs(*result.directExposureSeconds - 1.6) < 1e-10);
+    const auto narrow = [](int, int y) { return y != 200; };
+    result = FindPassage(options, narrow);
+    assert(result.status == Status::Direct && std::abs(result.exposureSeconds - 1.6) < 1e-10);
+    size_t checked = 0;
+    result = FindPassage(options, [&](int, int) { ++checked; return false; }, [&] { return checked > 10; });
+    assert(result.status == Status::Budget && result.reads == checked && result.seconds == 0);
+    assert(result.exposureSeconds == 0 && !result.directExposureSeconds);
+    // A grazing or expired hazard costs nothing. A co-moving hazard has
+    // constant separation. Add two windows and cross one on the second leg.
+    risk.y += 2;
+    assert(FindPassage(options, open).exposureSeconds == 0);
+    risk = {105.5, 200.5, 2, 3, 0, 0, 0, 0.5};
+    assert(FindPassage(options, open).exposureSeconds == 0);
+    options.detourSeconds = 0;
+    risk = {100.5, 201.5, 2, 3, 5, 0, 0.3, 1.5};
+    assert(std::abs(FindPassage(options, open).exposureSeconds - 2.7) < 1e-10);
+    risk = {105.5, 205.5, 2, 3, 0, -5, 1, 2};
+    assert(std::abs(FindPassage(options, open).exposureSeconds - 0.8 / std::sqrt(2.)) < 1e-10);
+    PassageExposure windows[]{{100.5, 200.5, 100, 2, 0, 0, 0, .1},
+                              {110.5, 200.5, 100, 3, 0, 0, 1.8, 1.9}};
+    options.exposures = windows;
+    options.exposureCount = 2;
+    options.detourSeconds = 0.5;
+    result = FindPassage(options, [](int x, int y) { return x == 105 && y == 200; });
+    assert(result.status == Status::Via && !result.directExposureSeconds);
+    assert(result.exposureSeconds > .499 && result.exposureSeconds <= .5);
+    windows[1].end = windows[1].begin;
+    assert(FindPassage(options, open).status == Status::Invalid);
+    windows[1].end = 1.9;
+    windows[0].cost = NAN;
+    assert(FindPassage(options, open).status == Status::Invalid);
+    options.exposureCount = MaxPassageDisks + 1;
+    assert(FindPassage(options, open).status == Status::Invalid);
+
+    options = straight;
+    options.detourSeconds = 2;
+    std::array<int, 41 * 41> reads{};
+    const auto wall = [](int x, int y) { return x == 105 && y == 200; };
+    result = FindPassage(options, [&](int x, int y) {
+        assert(x >= 80 && x <= 120 && y >= 180 && y <= 220);
+        assert(++reads[(y - 180) * 41 + x - 80] == 1);
+        return wall(x, y);
+    });
+    assert(result.status == Status::Via && result.via == (Point{105,199}));
+    assert(std::abs(result.seconds - 2 * std::sqrt(26.) / 5) < 1e-12);
+    assert(std::abs(result.extraSeconds - (result.seconds - 2)) < 1e-12);
+    assert(result.reads == size_t(std::count(reads.begin(), reads.end(), 1)) && result.reads < result.work);
+    options.detourSeconds = 0.03;
+    assert(FindPassage(options, wall).status == Status::Blocked);
+    options.goal = {104,200};
+    options.detourSeconds = 0.14;
+    assert(FindPassage(options, [](int x, int y) { return x == 101 && y == 200; }).status == Status::Blocked);
+
+    options = straight;
+    options.startX = 100.25;
+    options.startY = 200.25;
+    options.goal = {104,204};
+    const auto corner = [](int x, int y) { return x == 101 && y == 200; };
+    assert(FindPassage(options, corner).status == Status::Blocked);
+    options.startY += 1. / 65536;
+    assert(FindPassage(options, corner).status == Status::Direct);
+    options.startX = 101;
+    options.startY = 201;
+    assert(FindPassage(options, [](int x, int y) { return x == 100 && y == 200; }).status == Status::Blocked);
+
+    PassageDisk disk{105.5,201.5,1,0};
+    options = straight;
+    options.disks = &disk;
+    options.diskCount = 1;
+    assert(FindPassage(options, open).status == Status::Blocked); // static interior tangency
+    disk = {100.5,200.5,0,0};
+    assert(FindPassage(options, open).status == Status::Blocked); // initial disk contact is unsafe
+    disk = {102.5,204.5,2,3};
+    assert(FindPassage(options, open).status == Status::Blocked); // growing disk tangent at one second
+    options.horizon = 1;
+    assert(FindPassage(options, open).status == Status::Blocked); // tangency at the exact split
+    options.horizon = 0.99;
+    assert(FindPassage(options, open).status == Status::Direct);
+    options.horizon = 2;
+    disk.radius = 1.99;
+    assert(FindPassage(options, open).status == Status::Direct);
+    disk = {105.5,202.5,0.5,2};
+    assert(FindPassage(options, open).status == Status::Blocked);
+    options.horizon = 0.5;
+    assert(FindPassage(options, open).status == Status::Direct);
+
+    // The detour budget allows the shortest bend on the positive side only.
+    // Its second leg is safe with a fresh clock but intersects the disk once
+    // the first leg's time is included. Freezing growth early makes it safe.
+    const auto oneSide = [&](int x, int y) { return y < 200 || wall(x,y); };
+    options.detourSeconds = 0.04;
+    options.horizon = 2;
+    disk = {108.5,202,0.2,0};
+    result = FindPassage(options, oneSide);
+    assert(result.status == Status::Via && result.via == (Point{105,201}));
+    disk.pace = 0.6;
+    assert(FindPassage(options, oneSide).status == Status::Blocked);
+    options.horizon = 1.1;
+    assert(FindPassage(options, oneSide).status == Status::Via);
+
+    // A crossing from outside the local window, after radial growth ends.
+    options = straight;
+    options.horizon = .5;
+    options.disks = &disk;
+    options.diskCount = 1;
+    disk = {105.5,230.5,.5,.5,0,-30};
+    assert(FindPassage(options, open).status == Status::Blocked);
+    disk.vy = 30;
+    assert(FindPassage(options, open).status == Status::Direct);
+    // Same velocity and a tangent after expansion. No relative movement.
+    disk = {100.5,202,1,1,5,0};
+    assert(FindPassage(options, open).status == Status::Blocked);
+    disk.radius = .99;
+    assert(FindPassage(options, open).status == Status::Direct);
+    // The goal is hit at direct arrival but open at a later arrival.
+    disk = {110.5,220.5,.4,0,0,-10};
+    assert(FindPassage(options, open).status == Status::Blocked);
+    options.detourSeconds = .8;
+    assert(FindPassage(options, open).status == Status::Via);
+    disk.vx = std::numeric_limits<double>::quiet_NaN();
+    assert(FindPassage(options, open).status == Status::Invalid);
+    disk.vx = 0;
+    disk.vy = 1001;
+    assert(FindPassage(options, open).status == Status::Invalid);
+    disk = {};
+
+    options = straight;
+    options.pace = std::numeric_limits<double>::quiet_NaN();
+    assert(FindPassage(options, open).status == Status::Invalid);
+    options = straight;
+    options.goal.x = std::numeric_limits<int>::max();
+    assert(FindPassage(options, open).status == Status::Invalid);
+    options = straight;
+    options.startY = std::numeric_limits<double>::infinity();
+    assert(FindPassage(options, open).status == Status::Invalid);
+    options = straight;
+    options.diskCount = 1;
+    assert(FindPassage(options, open).status == Status::Invalid);
+    options.disks = &disk;
+    disk.pace = -1;
+    assert(FindPassage(options, open).status == Status::Invalid);
+    options.diskCount = MaxPassageDisks + 1;
+    assert(FindPassage(options, open).status == Status::Invalid);
+
+    options = straight;
+    size_t callbacks = 0;
+    result = FindPassage(options, [&](int, int) { ++callbacks; return false; }, [&] { return callbacks == 4; });
+    assert(result.status == Status::Budget && result.reads == 4 && result.seconds == 0 && result.via == Point{});
+    assert(FindPassage(options, open, [] { return true; }).work == 0);
+    std::array<PassageDisk, MaxPassageDisks> disks;
+    disks.fill({120.75,220.75,0,0});
+    options.disks = disks.data();
+    options.diskCount = disks.size();
+    size_t polls = 0;
+    result = FindPassage(options, open, [&] { return ++polls == 2; });
+    assert(result.status == Status::Budget && result.work == 32 && result.reads == 0);
+    options.goal = {116,216};
+    options.detourSeconds = 60;
+    result = FindPassage(options, [](int x, int y) { return std::max(std::abs(x - 116), std::abs(y - 216)) == 1; });
+    assert(result.status == Status::Budget && result.work == MaxPassageWork && result.reads <= 41 * 41);
+    assert(result.seconds == 0 && result.extraSeconds == 0 && result.via == Point{});
+}
+
+void CheckPassageBruteForce() {
+    uint32_t random = 959901;
+    const auto draw = [&](int limit) {
+        random = random * 1664525u + 1013904223u;
+        return int((random >> 16) % limit);
+    };
+    size_t routes = 0, bends = 0, blocked = 0;
+    // Compare the analytic moving-disk integral with an independent
+    // midpoint quadrature. Sample in absolute time, clipping only to
+    // when the zone is active, on routes with and without a turn.
+    for (int sample = 0; sample < 80; ++sample) {
+        PassageOptions route{100.25, 200.75, {111,202}, 12, 0.42, .6};
+        PassageExposure z{102. + draw(80)/10., 198. + draw(60)/10., .5 + draw(40)/10.,
+            1. + draw(40)/10., draw(90)/10. - 4, draw(90)/10. - 4, draw(35)/100., .6 + draw(90)/100.};
+        route.exposures = &z;
+        route.exposureCount = 1;
+        const auto r = FindPassage(route, [](int, int) { return false; });
+        assert(r.directExposureSeconds);
+        const auto integrate = [&](double ax, double ay, Point b, double t) {
+            const double dx = b.x + .5 - ax, dy = b.y + .5 - ay;
+            const double travel = std::hypot(dx, dy) / route.pace;
+            const double start = std::max(t, z.begin), end = std::min(t + travel, z.end);
+            if (start >= end) return 0.;
+            const double dt = (end - start) / 4096;
+            double sum = 0;
+            for (int k = 0; k < 4096; ++k) {
+                const double s = start + (k + .5) * dt;
+                const double x = ax + dx * (s - t) / travel - (z.x + s * z.vx);
+                const double y = ay + dy * (s - t) / travel - (z.y + s * z.vy);
+                sum += z.cost * std::max(0., 1 - (x*x + y*y) / (z.radius * z.radius));
+            }
+            return sum * dt;
+        };
+        const double direct = integrate(route.startX, route.startY, route.goal, 0);
+        assert(std::abs(direct - *r.directExposureSeconds) < 1e-5);
+        if (r.status == PassageStatus::Via) {
+            const double x = r.via.x + .5, y = r.via.y + .5;
+            const double t = std::hypot(x - route.startX, y - route.startY) / route.pace;
+            const double cost = integrate(route.startX, route.startY, r.via, 0) + integrate(x, y, route.goal, t);
+            assert(std::abs(cost - r.exposureSeconds) < 1e-5);
+            assert(r.extraSeconds + cost < direct + 1e-5);
+        } else {
+            assert(r.status == PassageStatus::Direct && r.exposureSeconds == *r.directExposureSeconds);
+        }
+    }
+    random = 959901; // retain the original collision fixtures
+    for (int sample = 0; sample < 300; ++sample) {
+        auto options = PassageOptions{100.25 + draw(3) * 0.25, 200.25 + draw(3) * 0.25,
+            {100 + draw(27) - 13, 200 + draw(27) - 13}, 4.5 + draw(10), draw(8) * 0.15, draw(6) * 0.3};
+        std::vector<Point> walls;
+        for (int i = 0; i < 15; ++i) walls.push_back({100 + draw(23) - 11, 200 + draw(23) - 11});
+        std::array<PassageDisk, 4> disks;
+        for (auto& disk : disks) {
+            disk = {100.125 + draw(17) - 8, 200.125 + draw(17) - 8,
+                0.625 + draw(6) * 0.25, draw(6) * 0.3};
+            if (sample >= 100) {
+                disk.vx = (draw(81) - 40) * 0.25;
+                disk.vy = (draw(81) - 40) * 0.25;
+            }
+        }
+        options.disks = disks.data();
+        options.diskCount = disks.size();
+        const auto expected = BrutePassage(options, walls);
+        const auto actual = FindPassage(options, [&](int x, int y) {
+            return std::find(walls.begin(), walls.end(), Point{x,y}) != walls.end();
+        });
+        assert(actual.status == expected.status && actual.via == expected.via);
+        assert(std::abs(actual.seconds - expected.seconds) < 1e-12);
+        assert(std::abs(actual.extraSeconds - expected.extraSeconds) < 1e-12);
+        routes += actual.status == PassageStatus::Direct;
+        bends += actual.status == PassageStatus::Via;
+        blocked += actual.status == PassageStatus::Blocked;
+    }
+    assert(routes > 10 && bends > 10 && blocked > 10);
 }
 
 template<class Search>
@@ -659,6 +1008,113 @@ void CheckSafeSpotContinuation() {
     assert(rejected);
 }
 
+void CheckSafeSpotProgressGoal() {
+    auto grid = std::make_shared<Grid>();
+    grid->Reset(-4,-4,9,9);
+    for (int x = -4; x <= 4; ++x) grid->blocked[grid->Index(x,0)] = 0;
+    const Point start{0,0};
+    SafeSpotOptions options;
+    options.radius = 4;
+    options.clearance = 1;
+    options.headingWeight = 0.5;
+    const auto original = FindSafeSpot(*grid,start,{},options);
+    assert(!original.found);
+    auto heading = options;
+    heading.headingX = 1;
+    assert(FindSafeSpot(*grid,start,{},heading).spot == (Point{4,0}));
+
+    options.hasProgressGoal = true;
+    options.progressGoalX = 1.5;
+    options.progressGoalY = 0.5;
+    const auto goal = FindSafeSpot(*grid,start,{},options);
+    assert(goal.found && (goal.path == std::vector<Point>{{0,0},{1,0}}));
+    SafeSpotSearch search(grid,start,{},options);
+    options.progressGoalX = -3.5;
+    while (!search.Done()) assert(search.Step(1) == 1);
+    assert(SafeSpotFields(search.Result()) == SafeSpotFields(goal));
+
+    options.progressGoalX = 1.0; // Equidistant from the start and next cell centers.
+    assert(SafeSpotFields(FindSafeSpot(*grid,start,{},options)) == SafeSpotFields(original));
+    options.progressGoalX = 1.1;
+    options.progressGoalY = 3.5; // Euclidean progress is too small to pay for the walk.
+    assert(!FindSafeSpot(*grid,start,{},options).found);
+
+    options.progressGoalX = 1.5;
+    options.progressGoalY = 0.5;
+    options.hasTarget = true;
+    options.targetX = -2.5;
+    options.targetY = 0.5;
+    options.range = 0;
+    options.rangeWeight = 4;
+    const auto pair = FindSafeSpotPair(*grid,start,{},options);
+    assert(SafeSpotFields(pair.targetless) == SafeSpotFields(goal));
+    assert(pair.aimed.found && pair.aimed.spot == (Point{-3,0}));
+    assert(SafeSpotFields(pair.aimed) == SafeSpotFields(FindSafeSpot(*grid,start,{},options)));
+
+    options.hasTarget = false;
+    options.headingWeight = 0;
+    options.missiles = {{0.5,4.5,0.5,-4.5}};
+    const auto east = FindSafeSpot(*grid,start,{},options);
+    options.progressGoalX = -1.5;
+    const auto west = FindSafeSpot(*grid,start,{},options);
+    assert(east.found && west.found && east.spot.x > 0 && east.spot.x == -west.spot.x);
+    assert(east.dangerThere == west.dangerThere && east.path.size() == west.path.size());
+
+    const auto rejects = [&](const SafeSpotOptions& invalid) {
+        try { FindSafeSpot(*grid,start,{},invalid); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    options.headingX = 1;
+    assert(rejects(options));
+    options.headingX = 0;
+    for (double invalid : {65536.0,-65536.0,std::numeric_limits<double>::infinity(),std::numeric_limits<double>::quiet_NaN()}) {
+        options.progressGoalX = invalid;
+        assert(rejects(options));
+    }
+    options.progressGoalX = 1.5;
+    options.risk = true;
+    options.volley.damage = 1;
+    options.targets = {{0.5,0.5,1}};
+    assert(rejects(options));
+}
+
+void CheckSafeSpotProgressWork(bool benchmark) {
+    using Clock = std::chrono::steady_clock;
+    for (int radius : {12,24}) {
+        auto grid = std::make_shared<Grid>();
+        grid->Reset(-radius,-radius,2*radius+1,2*radius+1);
+        std::fill(grid->blocked.begin(),grid->blocked.end(),uint8_t(0));
+        SafeSpotOptions options;
+        options.radius = radius;
+        options.clearance = 1;
+        options.risk = true;
+        options.headingWeight = 0.5;
+        options.progressGoalX = options.progressGoalY = 0.5;
+        std::vector<double> timings[2];
+        size_t workExpected = 0;
+        const int trials = benchmark ? 65 : 1;
+        for (int i = 0; i < trials; ++i) {
+            for (int goal : {i%2,1-i%2}) {
+                options.hasProgressGoal = goal != 0;
+                const auto began = Clock::now();
+                SafeSpotSearch search(grid,{0,0},{},options);
+                size_t work = 0;
+                while (!search.Done()) work += search.Step(256);
+                const double ms = std::chrono::duration<double,std::milli>(Clock::now()-began).count();
+                assert(!search.Result().found);
+                if (workExpected) assert(work == workExpected);
+                else workExpected = work;
+                if (i) timings[goal].push_back(ms);
+            }
+        }
+        if (benchmark) {
+            for (auto& series : timings) std::sort(series.begin(),series.end());
+            std::printf("safe spot progress radius %d, %zu units both ways: default %.3f ms, goal %.3f ms (64 trials, medians)\n",
+                radius,workExpected,timings[0][32],timings[1][32]);
+        }
+    }
+}
+
 void CheckSafeSpotPair(bool benchmark = false) {
     Grid grid;
     grid.Reset(-24,-24,49,49);
@@ -859,6 +1315,82 @@ void CheckSafeLeg() {
     assert(EvaluateSafeLeg(grid,player,{},options,diagonal,1,leg)==SafeLegStatus::Hazard); // corner only
     options.hazards = {{0.5,0.5,1,0.1}};
     assert(EvaluateSafeLeg(grid,player,{},options,diagonal,1,leg)==SafeLegStatus::Hazard);
+}
+
+void CheckShortenLocalLine() {
+    const Point start{0,0};
+    const auto clearPrefix = [&](Point goal, Point firstBlock, Point secondBlock) {
+        return ShortenLocalLine(start,goal,[&](int x, int y) {
+            return !(Point{x,y} == firstBlock) && !(Point{x,y} == secondBlock);
+        });
+    };
+    assert(clearPrefix({0,5},{0,2},{0,5}) == (Point{0,1})); // two obstructions, with clear cells in between
+    assert(clearPrefix({4,4},{0,1},{4,4}) == std::nullopt); // corner blocks the first diagonal
+    assert(clearPrefix({4,4},{1,2},{4,4}) == (Point{1,1})); // later corner blocks the second diagonal
+    assert(clearPrefix({3,2},{2,0},{3,2}) == (Point{1,1})); // aiming at (2,1) crosses a different corner
+    assert(clearPrefix({1,0},{1,0},{1,0}) == std::nullopt);
+    assert(clearPrefix({13,0},{13,0},{13,0}) == std::nullopt);
+
+    const ScriptMap::ActorFootprint own{0,0,1,0x80};
+    const auto blocked = [&](int x, int y) {
+        return ScriptMap::KnownCoordinateFootprintBlocked(x,y,own,0,
+            [&](int cx, int cy) -> std::optional<uint16_t> {
+                if (cx == 1 && cy == 2) return {}; // one missing flank of a center along the line
+                return uint16_t(ScriptMap::ActorCollisionAt(own,cx,cy) | (cy == 4 ? 1 : 0));
+            });
+    };
+    assert(blocked(0,2) == std::nullopt && blocked(0,3) == true);
+    assert(ShortenLocalLine(start,{0,4},[&](int x, int y) { return blocked(x,y) == false; }) == (Point{0,1}));
+}
+
+void CheckCoordinateFootprint() {
+    using ScriptMap::ActorCollisionAt;
+    using ScriptMap::CoordinateFootprintBlocked;
+    const Point player{7646,8159}, refused{7646,8160}, west{7645,8159};
+    const ScriptMap::ActorFootprint own{player.x,player.y,1,0x80};
+    const ScriptMap::ActorFootprint monster{7646,8162,2,0x100};
+    Grid grid;
+    grid.Reset(7640,8153,13,13);
+    std::fill(grid.blocked.begin(),grid.blocked.end(),uint8_t(0));
+    bool overlap = false, terrain = false, occupied = true;
+    const auto raw = [&](int x, int y) {
+        return uint16_t(ActorCollisionAt(own,x,y) | (occupied ? ActorCollisionAt(monster,x,y) : 0) |
+            (terrain && Point{x,y} == player ? 1 : 0));
+    };
+    SafeSpotOptions options;
+    options.risk = true;
+    options.clearance = 1;
+    options.lead = 0.5;
+    options.occupied = 1;
+    options.radius = 5;
+    options.hasTarget = true;
+    options.targetX = refused.x + 0.5;
+    options.targetY = refused.y + 0.5;
+    options.range = 0;
+    options.rangeWeight = 1;
+    const std::vector<Threat> threats{{7646.5,8162.5},{7646.5,8157.5,1,0.2,0,3.1}};
+    options.liveBlocked = [&](int x, int y) { return (raw(x,y) & (ScriptMap::BlockMask | 0x100)) != 0; };
+    SafeLeg leg;
+    assert(EvaluateSafeLeg(grid,player,threats,options,&refused,1,leg) == SafeLegStatus::Legal);
+    const auto ordinary = FindSafeSpot(grid,player,threats,options);
+    assert(ordinary.found && ordinary.path[1] == refused);
+
+    options.liveBlocked = [&](int x, int y) {
+        return CoordinateFootprintBlocked(x,y,own,overlap ? 0x1000 : 0,raw);
+    };
+    assert(EvaluateSafeLeg(grid,player,threats,options,&refused,1,leg) == SafeLegStatus::Blocked);
+    assert(EvaluateSafeLeg(grid,player,threats,options,&west,1,leg) == SafeLegStatus::Legal);
+    const auto alternate = FindSafeSpot(grid,player,threats,options);
+    assert(alternate.found && alternate.path.size() > 1 && !(alternate.path[1] == refused));
+    assert(EvaluateSafeLeg(grid,player,threats,options,&alternate.path[1],1,leg) == SafeLegStatus::Legal);
+
+    occupied = false; // The same cell can be offered again as soon as the footprint moves.
+    assert(EvaluateSafeLeg(grid,player,threats,options,&refused,1,leg) == SafeLegStatus::Legal);
+    overlap = true; // Preserve another actor's presence sharing the current cell's bit.
+    assert(EvaluateSafeLeg(grid,player,threats,options,&west,1,leg) == SafeLegStatus::Blocked);
+    overlap = false;
+    terrain = true;
+    assert(EvaluateSafeLeg(grid,player,threats,options,&west,1,leg) == SafeLegStatus::Blocked);
 }
 
 void CheckMovementStart() {
@@ -1165,6 +1697,10 @@ void CheckExploreContinuation() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1],"--safe-spot-progress-bench") == 0) {
+        CheckSafeSpotProgressWork(true);
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1],"--safe-spot-pair-bench") == 0) {
         CheckSafeSpotPair(true);
         return 0;
@@ -1172,6 +1708,8 @@ int main(int argc, char** argv) {
     CheckResumablePath();
     CheckReversePathSearch();
     CheckPathLength();
+    CheckPassage();
+    CheckPassageBruteForce();
     const char* maze[] = {
         "..........",
         ".########.",
@@ -1546,6 +2084,49 @@ int main(int argc, char** argv) {
     dodge.missiles = { { 28.5, 20.5, 12.5, 20.5 } };
     assert(MissileDanger(dodge.missiles, 20.5, 20.5) == 2);
     assert(MissileDanger(dodge.missiles, 20.5, 22.5) == 0);
+    const Missile* arrow = dodge.missiles.data();
+    // Both endpoints miss, but the two trajectories meet halfway.
+    assert(MissileDangerOnLeg(arrow,1,20.5,16.5,20.5,24.5,8) == 2);
+    assert(MissileDangerOnLeg(arrow,1,20.5,16.5,20.5,24.5,16) == 0);
+    // An expensive parallel shot must not change the price of crossing
+    // the lighter shot. Both become relevant when standing on their lane.
+    const std::vector<Missile> pair = {{28.5,20.5,12.5,20.5,.125}, {28.5,20.5,26.5,20.5,.75}};
+    const auto weighted = MissileWeight::LifeShare;
+    // Compare each delayed shot with starting the same straight leg at
+    // the player's actual release pose with only the remaining time.
+    for (int step = 0; step < 16; ++step) {
+        const double release = step / 16.;
+        for (double travel : {0., 2., 5., 8., 11., 16., 22.}) {
+            const double pose = 16.5 + std::min(travel * release,8.);
+            const double actual = MissileDangerOnLeg(arrow,1,20.5,16.5,20.5,24.5,travel,weighted,&release);
+            const double expected = MissileDangerOnLeg(arrow,1,20.5,pose,20.5,24.5,travel*(1-release),weighted);
+            assert(std::abs(actual - expected) < 1.e-12);
+            // Check a launch at the player's then-current cell against
+            // the equivalent fixed ray from that moment onward.
+            const bool track = true;
+            const double direction = std::floor(pose) + .5 - 20.5;
+            const double factor = 16. / std::hypot(8., direction);
+            const Missile aimed{28.5,20.5,28.5-8.*factor,20.5+direction*factor,.125};
+            const double tracked = MissileDangerOnLeg(pair.data(),1,20.5,16.5,20.5,24.5,travel,
+                                                       weighted,&release,&track);
+            const double equivalent = MissileDangerOnLeg(&aimed,1,20.5,pose,20.5,24.5,travel*(1-release),weighted);
+            assert(std::abs(tracked - equivalent) < 1.e-12);
+        }
+    }
+    assert(MissileDangerOnLeg(pair.data(),2,20.5,16.5,20.5,24.5,8,weighted) == .125);
+    const bool aimHere = true;
+    assert(MissileDangerOnLeg(pair.data(),1,28.5,20.5,28.5,20.5,0,weighted,nullptr,&aimHere)==.125);
+    assert(MissileDangerOnLeg(pair.data(),2,20.5,16.5,20.5,24.5,16,weighted) == 0);
+    assert(MissileDangerOnLeg(pair.data(),2,20.5,16.5,20.5,20.5,16,weighted) == .125);
+    assert(MissileDangerOnLeg(pair.data(),2,27.5,20.5,27.5,20.5,0,weighted) == .875);
+    assert(MissileDangerOnLeg(pair.data(),2,27.5,20.75,27.5,20.75,8,weighted) == MissileShare(pair,27.5,20.75));
+    // Stop on the arrow's path before it arrives, or stop too late.
+    assert(MissileDangerOnLeg(arrow,1,20.5,16.5,20.5,20.5,16) == 2);
+    assert(MissileDangerOnLeg(arrow,1,20.5,16.5,20.5,20.5,2) == 0);
+    // Matched velocity, outgoing arrow, and zero-length leg.
+    assert(MissileDangerOnLeg(arrow,1,28.5,20.5,12.5,20.5,16) == 2);
+    assert(MissileDangerOnLeg(arrow,1,29,20.5,34,20.5,4) == 0);
+    assert(MissileDangerOnLeg(arrow,1,20.5,20.5,20.5,20.5,8) == 2);
     spot = FindSafeSpot(field, {20, 20}, {}, dodge);
     assert(spot.found && spot.missileHere == 2 && spot.missileThere == 0);
     assert(std::abs(spot.spot.y - 20) >= 2 && spot.path.size() <= 4);
@@ -1712,8 +2293,12 @@ int main(int argc, char** argv) {
     CheckSafeSpotRaster();
     CheckMissileSightCache();
     CheckSafeSpotContinuation();
+    CheckSafeSpotProgressGoal();
+    CheckSafeSpotProgressWork(false);
     CheckSafeSpotPair();
     CheckSafeLeg();
+    CheckShortenLocalLine();
+    CheckCoordinateFootprint();
     {
         // Ground to keep off: the way goes around a zone, and a zone that
         // holds the start or the goal is not marked at all.
@@ -1740,6 +2325,44 @@ int main(int argc, char** argv) {
         Grid closed = open;
         assert(BlockZones(closed, { { 30.0, 15.0, 20.0 } }, from, &to) == 1);
         assert(FindPath(closed, from, to, 150000).empty());
+
+        // The only passage crosses the entire profile. At unit pace the three
+        // exposed centers add 1.5 + 2 + 1.5 steps to the 50 straight steps.
+        Grid priceLane = open;
+        for (int y = 0; y < priceLane.height; ++y) if (y != 15)
+            for (int x = 0; x < priceLane.width; ++x) priceLane.blocked[priceLane.Index(x,y)] = 1;
+        const Zone hot{30.5,15.5,2,2}, flat{30.5,15.5,0.5}, high{30.5,15.5,2,25.5};
+        auto goal = [to](int x, int y) { return x == to.x && y == to.y; };
+        for (size_t chunk : {size_t(1),size_t(7),size_t(4096)}) {
+            Grid mask = priceLane;
+            std::vector<uint8_t> price;
+            BlockZones(mask,{hot},from,&to,false,&price);
+            assert(mask.Passable(28,15) && price[mask.Index(29,15)] == 15 && price[mask.Index(30,15)] == 20);
+            PathSearch priced(priceLane,mask,from,goal,to,8,2000000,std::move(price));
+            while (priced.Step(chunk) == PathSearchStatus::Running) {}
+            assert(priced.CostTenths() == 550 && priced.Result() == direct);
+        }
+        for (bool reverse : {false,true}) {
+            auto zones = std::vector<Zone>{hot,flat,hot};
+            if (reverse) std::swap(zones[0],zones[1]);
+            Grid mask = priceLane;
+            std::vector<uint8_t> price;
+            BlockZones(mask,zones,from,&to,false,&price);
+            assert(price[mask.Index(30,15)] == 0 && price[mask.Index(29,15)] == 30);
+            PathSearch priced(priceLane,mask,from,goal,to,8,2000000,std::move(price));
+            while (priced.Step(127) == PathSearchStatus::Running) {}
+            assert(priced.CostTenths() == 630); // two doubled shoulders and one flat 8x cell
+        }
+        std::vector<uint8_t> price;
+        Grid mask = open;
+        BlockZones(mask,{high,high},from,&to,false,&price);
+        assert(price[mask.Index(29,15)] == 255);
+        BlockZones(mask,{flat},from,&to,false,&price);
+        assert(price.empty()); // legacy binary mask needs no extra grid
+        bool invalid = false;
+        try { PathSearch bad(open,mask,from,goal,to,3,100,{1}); }
+        catch (const std::invalid_argument&) { invalid = true; }
+        assert(invalid);
     }
 
     {

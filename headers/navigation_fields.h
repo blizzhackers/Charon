@@ -7,6 +7,8 @@
 #pragma once
 
 #include "pathfinding.h"
+#include "work_deadline.h"
+#include <array>
 #include <memory>
 #include <optional>
 
@@ -20,6 +22,7 @@ struct NavigationFields {
 struct ArrivalSource {
     int x = 0, y = 0;
     double speed = 0;
+    double delay = 0; // seconds from capture until this source can start
 };
 
 // Build once per unchanged collision grid; neither input nor prior results mutate.
@@ -139,6 +142,7 @@ struct ContactArrivalSource {
     int x = 0, y = 0;
     double speed = 0;
     int sizeX = 0, resolvedRange = 0;
+    double delay = 0;
 };
 struct ContactArrivalWork {
     uint64_t total = 0, kernelTests = 0, queuePops = 0, groupInitializations = 0;
@@ -149,7 +153,7 @@ struct ContactArrivalWork {
 // Immutable conditional ordinary-melee CONTACT geometry on at most 81x81 cells,
 // <=128 sources, sizeX 0..127 and resolvedRange 0..254. Validates every source
 // up front, including blocked ones. For every player cell p (even blocked p):
-// min_s min_reachable_q arrival_s[q] where BasicGeometryInRange(q,s.sizeX,
+// min_s min_reachable_q (delay_s + travel_s[q]) where BasicGeometryInRange(q,s.sizeX,
 // p,playerSizeX,s.resolvedRange,3). Center paths use static collision/no corner
 // cutting. No LOS/body obstruction of enemies, attack schedule, hit/damage,
 // special melee overrides, unseen threats, or future speed changes are modeled.
@@ -175,6 +179,52 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl;
 };
+
+enum class ContactRetreatStatus { Complete, Budget, NoRefuge, DifferentLeg };
+
+struct ContactRetreatLegPoint {
+    Point cell;
+    double arrivalSeconds, contactSeconds;
+};
+
+struct ContactRetreatLegResult {
+    double latestDeparture;
+    size_t pointCount;
+    std::array<ContactRetreatLegPoint,MaxSafeLegCells+1> contactProfile;
+};
+
+// The leg excludes the anchor and ends at the sole proposed refuge. The
+// result is written only on success. Its profile starts at the anchor and
+// caps the captured geometric contact times at the horizon.
+ContactRetreatStatus EvaluateContactRetreatLeg(const Grid& grid, const std::vector<uint8_t>& occupied,
+    const std::vector<ContactArrivalSource>& sources, int playerSizeX, Point anchor, double speed,
+    const Point* leg, size_t count, double horizon, size_t maxWork, WorkDeadline::Token deadline,
+    ContactRetreatLegResult& result);
+
+constexpr size_t MaxContactLegs = 32;
+struct ContactLegQuery {
+    std::array<Point,MaxContactLegs> endpoints;
+    size_t count;
+    double startX, startY, lockSeconds, horizonSeconds;
+};
+
+struct ContactLeg {
+    bool legal;
+    double arrivalSeconds, exposedSeconds, contactSeconds;
+};
+
+struct ContactLegBatch {
+    double heldContactSeconds;
+    size_t workUsed;
+    std::array<ContactLeg,MaxContactLegs> legs;
+};
+
+enum class ContactLegStatus { Complete, Budget, Unsupported, NoSources };
+
+// One frozen field for all rays. Only a complete batch writes result.
+ContactLegStatus EvaluateContactLegs(const Grid& grid, const std::vector<uint8_t>& occupied,
+    const std::vector<ContactArrivalSource>& sources, int playerSizeX, Point anchor, double speed,
+    const ContactLegQuery& query, size_t maxWork, WorkDeadline::Token deadline, ContactLegBatch& result);
 // Local kernels enumerate the exact bounded displacement domain once per
 // distinct (sizeX,range) profile, retaining exact contiguous x-spans per dy row
 // (holes split spans). Each span uses horizontal monotonic-deque minima over

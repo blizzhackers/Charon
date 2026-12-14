@@ -8,6 +8,9 @@
 #include <limits>
 
 namespace ScriptMap {
+// Client monster mode 3 in both 0x725220/0x7252E0 tables (stride 12).
+constexpr uint32_t MonsterGetHitMode = 3;
+
 inline int ArrivalSourceCount(lua_State* L, int table, const char* name = "monsters") {
     if (lua_isnil(L,table)) return 0;
     if (lua_type(L,table) != LUA_TTABLE) throw Script::Error(std::string(name)+" must be a dense array");
@@ -38,21 +41,25 @@ struct ArrivalSourceDetails {
     double nominalSpeed = 0;
     bool geometryAvailable = false;
     int sizeX = -1, resolvedRange = -1;
+    int recoveryPhase = 0, recoveryCycle = 0, recoverySpeed = 0, recoveryPasses = 0;
 };
 
-inline const char* ArrivalScope(bool contact, bool assumedPace) {
+inline const char* ArrivalScope(bool contact, bool assumedPace, bool recovery = false) {
     if (!contact) return "conditional_center_arrival";
-    return assumedPace ? "hypothetical_melee_contact" : "conditional_melee_contact";
+    if (assumedPace) return "hypothetical_melee_contact";
+    return recovery ? "conditional_melee_contact_with_recovery" : "conditional_melee_contact";
 }
 
-inline bool ReadArrivalContact(lua_State* L, int table) {
-    Script::RawField(L,table,"contact");
+inline bool ReadArrivalFlag(lua_State* L, int table, const char* key) {
+    Script::RawField(L,table,key);
     if (!lua_isnil(L,-1) && lua_type(L,-1) != LUA_TBOOLEAN)
-        throw Script::Error("arrival contact must be a boolean");
-    const bool contact = lua_toboolean(L,-1) != 0;
+        throw Script::Error(std::string("arrival ")+key+" must be a boolean");
+    const bool value = lua_toboolean(L,-1) != 0;
     lua_pop(L,1);
-    return contact;
+    return value;
 }
+
+inline bool ReadArrivalContact(lua_State* L, int table) { return ReadArrivalFlag(L,table,"contact"); }
 
 inline ArrivalSourceDetails ReadArrivalSource(lua_State* L, int table, bool contact = false) {
     if (lua_type(L,table) != LUA_TTABLE) throw Script::Error("monster source must be a table");
@@ -123,7 +130,7 @@ inline const char* CaptureOrdinaryGeometry(const Game::MonStats2Geometry* geomet
 // Transform resolves only output locals. Validation precedes it; no Lua/native lookup here.
 template<class Transform>
 const char* CaptureOrdinaryIdentity(const Game::Unit* unit, uint8_t act, int area, int sourceArea,
-    ArrivalSourceDetails& out, Transform transform) {
+    ArrivalSourceDetails& out, Transform transform, bool recovery = false) {
     if (!unit || unit->type != Game::UnitType::Monster || unit->guid != out.id)
         return "monster_identity_unavailable";
     out.identityAvailable = true;
@@ -131,9 +138,11 @@ const char* CaptureOrdinaryIdentity(const Game::Unit* unit, uint8_t act, int are
     out.mode = unit->mode;
     if (unit->classId < 0 || unit->act != act || !area || sourceArea != area)
         return "monster_area_or_class_unavailable";
-    const bool allowedMode = unit->mode == 2 || unit->mode == 15 ||
+    const bool recovering = recovery && unit->mode == MonsterGetHitMode && !out.assumedPace;
+    const bool allowedMode = unit->mode == 2 || unit->mode == 15 || recovering ||
         (out.assumedPace && (unit->mode == 1 || unit->mode == 4 || unit->mode == 5));
-    const char* unsupported = out.assumedPace ? "ordinary_pursuit_unavailable" : "ordinary_locomotion_unavailable";
+    const char* unsupported = recovering ? "ordinary_recovery_unavailable" :
+        out.assumedPace ? "ordinary_pursuit_unavailable" : "ordinary_locomotion_unavailable";
     if ((unit->flags & 0x10000) || !allowedMode || unit->animationSequence || (unit->flagsEx & 8)) return unsupported;
     if (!unit->stats || !unit->path) return "monster_path_or_stats_unavailable";
     const auto* path = static_cast<const Game::DynamicPath*>(unit->path);
@@ -148,6 +157,26 @@ const char* CaptureOrdinaryIdentity(const Game::Unit* unit, uint8_t act, int are
     out.positionAvailable = true;
     if (!out.assumedPace) out.storedVelocity = path->velocity;
     return nullptr;
+}
+
+inline bool CaptureRecoveryTiming(const Game::Unit& unit, const Game::AnimDataRecord* record,
+    int baseClass, bool frozen, ArrivalSourceDetails& out) {
+    // Mode 3 entries in both client tables are {0,1,2}: no path step, pre-advance
+    // completion (0x4B1327/0x6217FC), then dispatch the completion result (0x4B1516..156E).
+    // A skill can step the path first (0x4AF4C0); freeze can skip this tick (0x4B13BC).
+    // Exclude special get-hit endings and the flag branch that retains the mode (0x4AF7D6..846).
+    if (unit.type != Game::UnitType::Monster || unit.mode != MonsterGetHitMode || frozen ||
+        unit.animationSequence || (unit.skills && unit.skills->current) ||
+        baseClass < 0 || baseClass == 0x193 || baseClass == 0x194 || baseClass == 0x1F1 ||
+        (!(unit.flags & 0x200000) && (unit.flagsEx & 0x2000)) ||
+        !record || unit.animationData != record || record->frames <= 0 || record->frames > 144) return false;
+    const int phase = unit.animationPhase, cycle = unit.animationCycle, speed = unit.animationSpeed;
+    if (cycle != record->frames * 256 || phase < 0 || phase >= cycle || speed <= 0) return false;
+    out.recoveryPhase = phase;
+    out.recoveryCycle = cycle;
+    out.recoverySpeed = speed;
+    out.recoveryPasses = (cycle - phase + speed - 1) / speed;
+    return true;
 }
 
 inline bool PaceInt32(int64_t value) { return value >= INT32_MIN && value <= INT32_MAX; }
@@ -206,6 +235,13 @@ inline void PushArrivalSource(lua_State* L, const ArrivalSourceDetails& source) 
     Script::SetField(L,"scaled_velocity",source.scaledVelocity);
     Script::SetField(L,"nominal_speed",source.nominalSpeed);
     Script::SetField(L,"used_speed",source.source.speed);
+    if (source.recoveryPasses) {
+        Script::SetField(L,"recovery_phase256",source.recoveryPhase);
+        Script::SetField(L,"recovery_cycle256",source.recoveryCycle);
+        Script::SetField(L,"recovery_speed256",source.recoverySpeed);
+        Script::SetField(L,"recovery_passes",source.recoveryPasses);
+        Script::SetField(L,"pursuit_pace_basis","held_stats_walk_estimate");
+    }
 }
 
 inline void PushContactWork(lua_State* L, const Pathing::ContactArrivalWork& work) {

@@ -170,7 +170,48 @@ PROGRESSION = dict(
     # A whole number of levels later (positive) or sooner (negative).
     residual=[('levels', 'shift', dict(ready=-1, ready_cap=-1), 6, True)])
 
-NETWORKS = (COMBAT, STRATEGY, STANCE, PROGRESSION)
+# The value of retaining a way out is limited by both how much of a cast
+# falls beyond the departure window and how much exposure that way out buys
+# off. min(pressure, commitment) = pressure - ReLU(pressure - commitment).
+FLOW_COMBAT = dict(COMBAT, name='flow_combat', version='combat-flow-v2',
+                   features=COMBAT['features'] + ['departure_used', 'avoidable_pressure'],
+                   base=dict(COMBAT['base'], avoidable_pressure=COMBAT['base']['tempo']),
+                   gates=COMBAT['gates'] + [
+                       ('limit_retreat_credit', dict(avoidable_pressure=1, departure_used=-1),
+                        0, -COMBAT['base']['tempo']),
+                   ])
+
+# An active potion is already included in the measured net life slope. Charge
+# only the part projected beyond the supervisor's remaining usable life.
+DELIVERY_COMBAT = dict(FLOW_COMBAT, name='delivery_combat', version='combat-delivery-v2',
+    features=FLOW_COMBAT['features'] + ['net_loss', 'life_margin'],
+    gates=FLOW_COMBAT['gates'] + [
+        ('uncovered_life', dict(net_loss=1, life_margin=-1), 0,
+         next(weight for name, _, _, weight in COMBAT['gates'] if name == 'heavy_exposure'))])
+
+# Primary-target share for the measured Charged Bolt fallback in neural_combat.lua.
+# Ordinary input u is inverse distance normalised at the .47 plateau. Beyond the
+# plateau d >= 2.5*.78/.47, so its fan factor is always 2.5/d. In the roll-off
+# region (2.5/d)*(.78-.22*(d-5.5)) is affine in u, as are both adjacent regions.
+# The point-blank regime has its own observation and uses u=0.
+FAN_PLATEAU = .47 / .78
+BOLT_KNEE = 2.5 / FAN_PLATEAU
+TAIL_SLOPE = .15 * FAN_PLATEAU
+ROLL_SLOPE = (.78 + .22 * 5.5) * FAN_PLATEAU
+BOLT_YIELD = dict(name='bolt_yield', version='bolt-yield-v1', bias=0,
+    constants=dict(plateau_distance=BOLT_KNEE, point_blank_distance=1.6),
+    features=['inverse_range', 'point_blank'],
+    base=dict(inverse_range=TAIL_SLOPE, point_blank=.85),
+    gates=[
+        ('roll_off', dict(inverse_range=1), -BOLT_KNEE/(5.5+(.78-.15)/.22), ROLL_SLOPE-TAIL_SLOPE),
+        ('near_fan', dict(inverse_range=1), -BOLT_KNEE/5.5, .47-ROLL_SLOPE),
+    ],
+    # The first bound preserves nonnegative slope even on the shallowest tail.
+    # The second preserves a physical share in the separate point-blank regime.
+    residual=[('range_gain', dict(inverse_range=1), 0, TAIL_SLOPE),
+              ('point_blank_gain', dict(point_blank=1), 0, 1-.85)])
+
+NETWORKS = (COMBAT, FLOW_COMBAT, DELIVERY_COMBAT, STRATEGY, STANCE, PROGRESSION, BOLT_YIELD)
 
 
 def artifact(net):
@@ -218,6 +259,8 @@ def artifact(net):
                 lines += [f"    {{ name = '{name}', kind = 'unit', bias = {number(bias)}, bound = {number(bound)},",
                           '      w1 = {' + ', '.join(number(coefficients.get(f, 0)) for f in features) + '} },']
         lines += ['  },']
+    for name, value in net.get('constants', {}).items():
+        lines.append(f'  {name} = {number(value)},')
     lines += ['}', '']
     summary = (f"{net['version']}: {len(features)} inputs, {len(units)} ReLU units, 1 score, "
                f'{parameters} authored parameters')

@@ -77,6 +77,8 @@ function bot.advance_route_jobs(neural,deadline)
     trip:release_plan()
     local route = MOVEMENT.route(bot, bot.state)
     if route then route:release_route_job() end
+    local mover = explorer and explorer.mover
+    if mover and mover.async_doors then mover:release_route_job() end
     neural:advance_detour(me or game.me(),game.unit('monster',detour.id),deadline)
   elseif escape and (neural.escape_job or escape.frame == frame) then
     neural:advance_escape(me,deadline)

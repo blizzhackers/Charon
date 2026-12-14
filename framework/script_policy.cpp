@@ -1,5 +1,6 @@
 #include "headers/neural_policy.h"
 #include "headers/melee_distribution.h"
+#include "headers/melee_geometry.h"
 #include "headers/charged_bolt.h"
 #include "headers/combat_rollout.h"
 #include "headers/script_host.h"
@@ -94,23 +95,137 @@ int32_t FieldInteger(lua_State* L, int table, const char* key, bool optional = f
     return result;
 }
 
-int BoltContacts(lua_State* L) {
-    if (!lua_checkstack(L, 8)) throw Script::Error("policy: insufficient Lua stack");
-    auto position = [&](int index) {
-        if (lua_type(L, index) != LUA_TTABLE) throw Script::Error("policy.bolt_contacts: expected position");
-        const double limit = std::numeric_limits<double>::max();
-        return ChargedBolt::Position{FieldNumber(L,index,"x",-limit,limit), FieldNumber(L,index,"y",-limit,limit)};
-    };
-    const auto caster = position(1);
-    const int count = DenseLength(L, 2, int(ChargedBolt::MaxTargets));
-    if (!count) throw Script::Error("policy.bolt_contacts: aimed target required");
-    const int bolts = Integer(L, 3, 0, int(ChargedBolt::MaxBolts));
-    ChargedBolt::Position targets[ChargedBolt::MaxTargets];
-    ChargedBolt::Hit hits[ChargedBolt::MaxBolts];
+template<bool FixedLeg>
+int MeleeSteps(lua_State* L) {
+    if (lua_gettop(L) != (FixedLeg ? 5 : 3) || !lua_istable(L, 1))
+        throw Script::Error(FixedLeg ? "policy.melee_leg: expected player, strikes, speed, x and y"
+            : "policy.melee_steps: expected player, strikes and speed");
+    const int n = DenseLength(L, 2, MeleeGeometry::MaxStrikes);
+    const double x = FieldNumber(L, 1, "x", 0, 65536);
+    const double y = FieldNumber(L, 1, "y", 0, 65536);
+    const int size = FieldInteger(L, 1, "size_x");
+    const double speed = Number(L, 3, 0, 100);
+    MeleeGeometry::Strike strikes[MeleeGeometry::MaxStrikes];
+    for (int i = 0; i < n; ++i) {
+        lua_rawgeti(L, 2, i+1);
+        const int row = lua_gettop(L);
+        if (!lua_istable(L, row)) throw Script::Error("policy: expected a melee strike");
+        strikes[i] = {{FieldInteger(L, row, "x"), FieldInteger(L, row, "y"), FieldInteger(L, row, "size_x")},
+            FieldInteger(L, row, "range"), FieldInteger(L, row, "frames"), FieldNumber(L, row, "seconds", 0, 3600)};
+        lua_pop(L, 1);
+    }
+    if constexpr (FixedLeg) {
+        const int tx = Integer(L, 4, 0, 65535);
+        const int ty = Integer(L, 5, 0, 65535);
+        const auto result = MeleeGeometry::CompareLeg(x, y, size, speed, strikes, n, tx, ty);
+        lua_pushnumber(L, result.holding);
+        lua_pushnumber(L, result.moving);
+        lua_pushboolean(L, result.introduced);
+        return 3;
+    } else {
+        const auto result = MeleeGeometry::Evade(x, y, size, speed, strikes, n);
+        lua_createtable(L, result.count, 0);
+        for (int i = 0; i < result.count; ++i) {
+            const auto& s = result.steps[i];
+            lua_createtable(L, 0, 5);
+            lua_pushinteger(L, s.x); lua_setfield(L, -2, "x");
+            lua_pushinteger(L, s.y); lua_setfield(L, -2, "y");
+            lua_pushinteger(L, s.frames); lua_setfield(L, -2, "frames");
+            lua_pushnumber(L, s.exposure); lua_setfield(L, -2, "exposure");
+            lua_pushnumber(L, s.gain); lua_setfield(L, -2, "gain");
+            lua_rawseti(L, -2, i+1);
+        }
+        lua_pushnumber(L, result.holding);
+        return 2;
+    }
+}
+
+ChargedBolt::Position BoltPosition(lua_State* L, int index) {
+    if (lua_type(L, index) != LUA_TTABLE) throw Script::Error("policy: expected bolt position");
+    const double limit = std::numeric_limits<double>::max();
+    return {FieldNumber(L,index,"x",-limit,limit), FieldNumber(L,index,"y",-limit,limit)};
+}
+
+template<bool Cells>
+void ReadBoltTargets(lua_State* L, int count, ChargedBolt::Position* targets, int* sizes) {
     for (int i = 0; i < count; ++i) {
         lua_rawgeti(L, 2, i + 1);
-        targets[i] = position(lua_gettop(L));
+        targets[i] = BoltPosition(L, lua_gettop(L));
+        if constexpr (Cells) {
+            Script::RawField(L, lua_gettop(L), "size_x");
+            sizes[i] = Integer(L, -1, 2, 3);
+            lua_pop(L, 1);
+        }
         lua_pop(L, 1);
+    }
+}
+
+ChargedBolt::Course ReadBoltCourse(lua_State* L, const char* error, WorkDeadline::WallBudget<>& budget) {
+    if (lua_gettop(L) != 4 || !lua_istable(L, 4)) throw Script::Error(error);
+    ChargedBolt::Course course;
+    course.release = FieldInteger(L, 4, "release");
+    course.step = {FieldNumber(L, 4, "dx", -2, 2), FieldNumber(L, 4, "dy", -2, 2)};
+    Script::RawField(L, 4, "click_radius");
+    if (!lua_isnil(L, -1)) course.clickRadius = Integer(L, -1, 1, ChargedBolt::MaxClickRadius);
+    lua_pop(L, 1);
+    Script::RawField(L, 4, "max_ms");
+    if (!lua_isnil(L, -1)) budget.maxMs = Number(L, -1, 0, 16);
+    lua_pop(L, 1);
+    Script::RawField(L, 4, "points");
+    if (!lua_isnil(L, -1)) {
+        course.count = DenseLength(L, -1, ChargedBolt::MaxCoursePoints);
+        for (int i = 0; i < course.count; ++i) {
+            lua_rawgeti(L, -1, i + 1);
+            course.points[i] = BoltPosition(L, lua_gettop(L));
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);
+    return course;
+}
+
+template<bool Aim, bool Cells = false, bool Intercept = false>
+int BoltVolley(lua_State* L) {
+    WorkDeadline::WallBudget<> budget{{}, -1};
+    if constexpr (Intercept) budget.began = std::chrono::steady_clock::now();
+    if (!lua_checkstack(L, 8)) throw Script::Error("policy: insufficient Lua stack");
+    const auto caster = BoltPosition(L, 1);
+    const int count = DenseLength(L, 2, int(Aim ? ChargedBolt::MaxAimTargets : ChargedBolt::MaxTargets));
+    if (!count) throw Script::Error("policy: aimed target required");
+    const int bolts = Integer(L, 3, Aim ? 1 : 0, int(Aim ? ChargedBolt::MaxAimBolts : ChargedBolt::MaxBolts));
+    ChargedBolt::Position targets[ChargedBolt::MaxTargets];
+    int sizes[ChargedBolt::MaxAimTargets];
+    ChargedBolt::Hit hits[ChargedBolt::MaxBolts];
+    ReadBoltTargets<Cells>(L, count, targets, sizes);
+    if (Aim) {
+        ChargedBolt::Aim best;
+        if constexpr (Intercept) {
+            const auto course = ReadBoltCourse(L, "policy.bolt_intercept: course required", budget);
+            bool expired = false;
+            try {
+                best = ChargedBolt::AimIntercept(caster, {targets, targets + count},
+                    {sizes, sizes + count}, size_t(bolts), course, budget.Native());
+            } catch (const WorkDeadline::Exhausted&) {
+                expired = true;
+            }
+            if (expired) { lua_pushnil(L); lua_pushliteral(L, "budget"); return 2; }
+        } else if constexpr (Cells) {
+            const bool closing = Script::OptBool(L, 4, false);
+            best = ChargedBolt::AimCellVolley(caster, {targets, targets + count},
+                {sizes, sizes + count}, size_t(bolts), closing);
+        } else {
+            const bool closing = Script::OptBool(L, 4, false);
+            best = ChargedBolt::AimVolley(caster, {targets, targets + count}, size_t(bolts), closing);
+        }
+        if (!best.improved) { lua_pushnil(L); return 1; }
+        lua_createtable(L, 0, 6);
+        lua_pushnumber(L, best.point.x); lua_setfield(L, -2, "x");
+        lua_pushnumber(L, best.point.y); lua_setfield(L, -2, "y");
+        lua_pushnumber(L, best.primary); lua_setfield(L, -2, "primary");
+        lua_pushnumber(L, best.others); lua_setfield(L, -2, "others");
+        lua_pushnumber(L, best.directPrimary); lua_setfield(L, -2, "direct_primary");
+        lua_pushnumber(L, best.directOthers); lua_setfield(L, -2, "direct_others");
+        return 1;
     }
     { // Native containers must be gone before Lua allocation can longjmp.
         const auto traced = ChargedBolt::TraceVolley(caster, {targets, targets + count}, size_t(bolts));
@@ -124,6 +239,63 @@ int BoltContacts(lua_State* L) {
             lua_pushnumber(L, hits[i].distance); lua_setfield(L, -2, "distance");
         }
         lua_rawseti(L, -2, i + 1);
+    }
+    return 1;
+}
+
+int BoltPositions(lua_State* L) {
+    WorkDeadline::WallBudget<> budget{std::chrono::steady_clock::now(), -1};
+    if (!lua_checkstack(L, 8)) throw Script::Error("policy: insufficient Lua stack");
+    const int count = DenseLength(L, 1, int(ChargedBolt::MaxCastOrigins));
+    if (!count) throw Script::Error("policy.bolt_positions: origin required");
+    ChargedBolt::CastOrigin origins[ChargedBolt::MaxCastOrigins];
+    for (int i = 0; i < count; ++i) {
+        lua_rawgeti(L, 1, i + 1);
+        const int row = lua_gettop(L);
+        origins[i].point = BoltPosition(L, row);
+        Script::RawField(L, row, "delay");
+        origins[i].delay = Integer(L, -1, 0, ChargedBolt::MaxCastDelay);
+        lua_pop(L, 2);
+    }
+    const int targetCount = DenseLength(L, 2, int(ChargedBolt::MaxAimTargets));
+    if (!targetCount) throw Script::Error("policy: aimed target required");
+    const int bolts = Integer(L, 3, 1, int(ChargedBolt::MaxAimBolts));
+    ChargedBolt::Position targets[ChargedBolt::MaxAimTargets];
+    int sizes[ChargedBolt::MaxAimTargets];
+    ReadBoltTargets<true>(L, targetCount, targets, sizes);
+    const auto course = ReadBoltCourse(L, "policy.bolt_positions: course required", budget);
+    const auto deadline = budget.Native();
+    static_assert(std::is_trivial_v<ChargedBolt::PositionAims> &&
+        std::is_standard_layout_v<ChargedBolt::PositionAims>);
+    ChargedBolt::PositionAims result{};
+    bool expired = false;
+    try {
+        result = ChargedBolt::AimPositions(origins, size_t(count), {targets, targets + targetCount},
+            {sizes, sizes + targetCount}, size_t(bolts), course, deadline);
+    } catch (const WorkDeadline::Exhausted&) {
+        expired = true;
+    }
+    if (expired || deadline.Expired()) { lua_pushnil(L); lua_pushliteral(L, "budget"); return 2; }
+    if (!result.supported) { lua_pushnil(L); lua_pushliteral(L, "unsupported"); return 2; }
+    lua_createtable(L, count, 0);
+    for (int i = 0; i < count; ++i) {
+        const auto& aim = result.rows[i];
+        lua_createtable(L, 0, aim.improved ? 6 : 4);
+        if (aim.improved) {
+            lua_pushnumber(L, aim.x); lua_setfield(L, -2, "x");
+            lua_pushnumber(L, aim.y); lua_setfield(L, -2, "y");
+        }
+        lua_pushnumber(L, aim.primary); lua_setfield(L, -2, "primary");
+        lua_pushnumber(L, aim.others); lua_setfield(L, -2, "others");
+        lua_pushnumber(L, aim.directPrimary); lua_setfield(L, -2, "direct_primary");
+        lua_pushnumber(L, aim.directOthers); lua_setfield(L, -2, "direct_others");
+        lua_rawseti(L, -2, i + 1);
+    }
+    if (deadline.Expired()) {
+        lua_pop(L, 1);
+        lua_pushnil(L);
+        lua_pushliteral(L, "budget");
+        return 2;
     }
     return 1;
 }
@@ -660,7 +832,13 @@ const bool registered = (Script::RegisterModule(Script::InGame, [](lua_State* L)
         { "compile_melee", Script::Bind<CompileMelee> },
         { "melee_risk", Script::Bind<MeleeRisk<false>> },
         { "melee_risk_exact", Script::Bind<MeleeRisk<true>> },
-        { "bolt_contacts", Script::Bind<BoltContacts> },
+        { "melee_steps", Script::Bind<MeleeSteps<false>> },
+        { "melee_leg", Script::Bind<MeleeSteps<true>> },
+        { "bolt_contacts", Script::Bind<BoltVolley<false>> },
+        { "bolt_aim", Script::Bind<BoltVolley<true>> },
+        { "bolt_aim_cells", Script::Bind<BoltVolley<true, true>> },
+        { "bolt_intercept", Script::Bind<BoltVolley<true, true, true>> },
+        { "bolt_positions", Script::Bind<BoltPositions> },
         { "rollout", Script::Bind<Rollout> },
         { nullptr, nullptr },
     };

@@ -11,6 +11,7 @@
 -- (map.path's avoid option); mover.detour tells whether the route in hand
 -- does, and mover.through whether zones were given that it could not avoid.
 -- async_routes = true advances point and level routes in tick.
+-- active_attempt_watch restarts an attempt after another active client move takes over.
 -- purpose = 'kind:detail' labels every request the mover sends (lib/intent);
 -- an owner may change mover.purpose between legs. Nothing reads it to decide.
 --
@@ -39,6 +40,7 @@ local MIN_STEP = 3     -- short native requests can recover where a long waypoin
 local NEAR_STEP = 1.5  -- a refused waypoint this near is skipped, not planned around
 local DOOR_SEARCH = 40   -- subtiles: closed doors considered when no path exists
 local DOOR_REACH = 5     -- open a door from this close
+local DOOR_BYPASS_RADIUS = 2 -- prefer nearby routes outside the failed door's center
 local DOOR_TIMEOUT = 20000
 -- What breaks and stands in her way is broken (the maintainer's rule): a
 -- barrel, an urn or a casket on the next leg of the route, before the step
@@ -103,8 +105,8 @@ function move.beside(x, y, reach)
 end
 
 -- A closed door within reach that lies toward `point`, or nil.
-function move.closed_door_ahead(me, point, tried)
-  for _, object in ipairs(game.units('object')) do
+function move.closed_door_ahead(me, point, tried, objects)
+  for _, object in ipairs(objects or game.units('object')) do
     if object.door and object.mode == 0 and object.x and not (tried or {})[object.id] then
       local d = distance(me.x, me.y, object.x, object.y)
       local dx, dy = point.x - me.x, point.y - me.y
@@ -121,6 +123,22 @@ function move.closed_door_ahead(me, point, tried)
   end
 end
 
+local function object_now(id)
+  for _, object in ipairs(game.units('object')) do if object.id == id then return object end end
+end
+
+local function unopened_door_zone(self, me)
+  local door = self.unopened_door
+  if door.area == me.area then
+    local current
+    if game.unit then current = game.unit('object', door.id) else current = object_now(door.id) end
+    if current and current.door and current.mode == 0 and current.x == door.x and current.y == door.y then
+      return {door}
+    end
+  end
+  self.unopened_door = nil
+end
+
 function move.new(options)
   -- Named for where it was made, so that a route search it holds can be traced
   -- (map.route_job_holder: one search is open at a time for every mover).
@@ -130,7 +148,10 @@ function move.new(options)
     status = 'idle',
     shared_doors = options and options.tried_doors, -- doors a parent mover already tried
     avoid = options and options.avoid,
+    avoid_cost = options and options.avoid_cost,
     async_routes = options and options.async_routes,
+    async_doors = options and options.async_doors,
+    active_attempt_watch = options and options.active_attempt_watch,
     owner = options and options.owner
       or (made and (tostring(made.short_src):match('[^/\\]+$') or '?') .. ':' .. tostring(made.currentline)) or 'move',
     purpose = options and options.purpose, -- the record's label only (lib/intent)
@@ -159,17 +180,17 @@ function move:plan(keep_progress)
   end
   local me = game.me()
   local path, why
-  local zones = self.avoid and self.avoid() or nil
+  local zones, cost
+  if self.avoid then zones, cost = self.avoid() end
   if zones and #zones == 0 then zones = nil end
-  if self.level then
-    path, why = map.path_to_level(self.level, { step = self.route_step or self.step, avoid = zones })
-  else
-    path, why = map.path(self.x, self.y, { step = self.route_step or self.step, avoid = zones })
-  end
+  local options = { step = self.route_step or self.step, avoid = zones, avoid_cost = cost or self.avoid_cost }
+  if self.level then path, why = map.path_to_level(self.level, options)
+  else path, why = map.path(self.x, self.y, options) end
   return self:finish_plan(me, path, why, zones ~= nil, keep_progress)
 end
 
 function move:release_route_job()
+  if self.async_doors and self.door_mover then self.door_mover:release_route_job() end
   local plan = self.route_plan
   if plan and plan.job then
     plan.job:close()
@@ -183,14 +204,19 @@ function move:tick_route_plan(me, frame)
   local plan, deadline = self.route_plan, self.route_deadline
   if not plan.job then
     if deadline and charon.wall() >= deadline then return self.status end
-    local zones = self.avoid and self.avoid() or nil
+    local zones, cost
+    if self.avoid then zones, cost = self.avoid() end
     if zones and #zones > 64 then
       local first = {}
       for i = 1, 64 do first[i] = zones[i] end
       zones = first
     end
     if zones and #zones == 0 then zones = nil end
+    local avoiding_threats = zones ~= nil
+    -- A combined avoid search could fall back through an otherwise avoidable threat.
+    if not zones and self.unopened_door then zones = unopened_door_zone(self, me) end
     local options = { step = self.route_step or self.step, avoid = zones, owner = self.owner:sub(1, 31) }
+    if avoiding_threats then options.avoid_cost = cost or self.avoid_cost end
     local job, why
     if deadline and charon.wall() >= deadline then return self.status end
     if self.level then job, why = map.begin_level_path(self.level, options)
@@ -208,7 +234,7 @@ function move:tick_route_plan(me, frame)
       return self.status
     end
     self.busy_key = nil
-    plan.job, plan.area, plan.avoid = job, me.area, zones ~= nil
+    plan.job, plan.area, plan.avoid = job, me.area, avoiding_threats
     self.route_begins = (self.route_begins or 0) + 1
     return self.status
   end
@@ -334,10 +360,6 @@ function move.breakable_ahead(me, point, tried)
   return best
 end
 
-local function object_now(id)
-  for _, object in ipairs(game.units('object')) do if object.id == id then return object end end
-end
-
 function move:interact(object, kind)
   local me = game.me()
   local id, mode, area, x, y = object.id, object.mode, me.area, object.x, object.y
@@ -382,16 +404,30 @@ function move:interact(object, kind)
       return 'id=' .. id .. ' mode=' .. tostring(current and current.mode) .. ' area=' .. tostring(game.me().area)
     end,
   }
+  if object.door then
+    self.object_action.door = {id=id, x=x, y=y, radius=DOOR_BYPASS_RADIUS, area=area,
+      start_x=math.floor(me.x), start_y=math.floor(me.y)}
+  end
   self.issued = nil
   self.object_action:tick()
   return self.status
 end
 
-function move:poll_object()
-  local status, why = self.object_action:tick()
+function move:poll_object(defer_route)
+  local request = self.object_action
+  local status, why = request:tick()
   if status == 'pending' then return self.status end
   self.object_action = nil
   if status == 'failed' then
+    local door = request.door
+    if self.async_routes and door and request.busy_from then
+      local me = game.me()
+      if me.area == door.area and math.floor(me.x) == door.start_x and math.floor(me.y) == door.start_y then
+        -- This approach ended in its starting cell. The cached grid treats
+        -- the doorway as open, so ask the same route planner for a way around it.
+        self.unopened_door = door
+      end
+    end
     self.replans = self.replans + 1
     self.reason = why
     if self.replans > REPLANS then self.status, self.admitted_index = 'failed', nil; return self.status end
@@ -399,17 +435,23 @@ function move:poll_object()
     self.progress_at = charon.now() -- observed object change, never a sent request
   end
   map.invalidate(status == 'done' and 'collision' or nil)
+  if defer_route then
+    if not self.replan_pending then self.replan_pending, self.replan_keep_progress = true, true end
+    return self.status
+  end
   if self.replan_pending then return self:plan(self.replan_keep_progress) end
   return self:plan(true)
 end
 
 function move:owns_object()
-  return self.object_action ~= nil or (self.door_mover and move.owns_object(self.door_mover))
+  if self.object_action then return true, self end
+  if self.door_mover then return move.owns_object(self.door_mover) end
 end
 
 function move:interrupt_object(why)
   self.replan_pending = nil
   if self.door_mover then
+    if self.async_doors then self.door_mover:release_route_job() end
     self.door_mover:interrupt_object(why)
     self.door_mover.status, self.door_mover.path, self.door_mover.admitted_index = 'idle', nil, nil
     self.door_mover = nil
@@ -429,6 +471,7 @@ function move:to(x, y)
   self.x, self.y, self.level = x, y, nil
   self.breaks, self.tried_objects = 0, {}
   self.replans, self.tried_doors = 0, self.shared_doors
+  self.unopened_door = nil
   self.route_step, self.retry_at = self.step, nil
   return self:plan()
 end
@@ -444,6 +487,7 @@ function move:to_level(level)
   self.x, self.y, self.level = nil, nil, level
   self.breaks, self.tried_objects = 0, {}
   self.replans, self.tried_doors = 0, self.shared_doors
+  self.unopened_door = nil
   self.route_step, self.retry_at = self.step, nil
   return self:plan()
 end
@@ -452,7 +496,7 @@ function move:stop()
   self:interrupt_object('route stopped')
   self:release_route_job()
   self.status, self.path, self.route_plan, self.admitted_index = 'idle', nil, nil, nil
-  self.detour, self.through = nil, nil
+  self.detour, self.through, self.unopened_door = nil, nil, nil
 end
 
 local function issued_motion(self, me, point, frame)
@@ -461,11 +505,34 @@ local function issued_motion(self, me, point, frame)
     or self.issued_player_id ~= me.id or self.issued_area ~= me.area or self.issued_game_id ~= game_id
     or not self.issued_frame or self.issued_frame > frame or not game.motion then return end
   local motion = game.motion()
-  if not motion or motion.frame ~= frame or motion.player_id ~= me.id or not motion.active
-    or motion.pending_action ~= 0 or motion.queued_action == 0x13 or motion.path_target ~= nil or motion.mode ~= me.mode
+  local native_frame = frame
+  if charon.client_frame then
+    native_frame = charon.client_frame()
+    if not motion or motion.game_id ~= game_id or motion.area ~= me.area
+      or motion.target_token_present ~= false then return end
+  end
+  if not native_frame or not motion or motion.frame ~= native_frame or motion.player_id ~= me.id or not motion.active
+    or motion.pending_action ~= 0 or motion.queued_action == 0x13 or motion.target_token_present
+    or motion.path_target ~= nil or motion.mode ~= me.mode
     or (motion.mode ~= 2 and motion.mode ~= 3 and motion.mode ~= 6)
     or motion.goal_x ~= point.x or motion.goal_y ~= point.y then return end
   return motion
+end
+
+local function displaced_intent(self, me)
+  if self.issued ~= self.index or self.admitted_index ~= self.index or not self.issued_game_id
+    or self.issued_player_id ~= me.id or self.issued_area ~= me.area
+    or not game.motion or not charon.client_frame or not charon.game_id
+    or charon.game_id() ~= self.issued_game_id then return false end
+  local motion = game.motion()
+  if not motion or motion.frame ~= charon.client_frame() or motion.game_id ~= self.issued_game_id
+    or motion.player_id ~= me.id or motion.area ~= me.area or motion.mode ~= me.mode or not motion.active
+    or (motion.mode ~= 2 and motion.mode ~= 3 and motion.mode ~= 6)
+    or motion.pending_action ~= 0 or motion.queued_action == 0x13
+    or motion.target_token_present ~= false or motion.path_target ~= nil then return false end
+  local point = self.path[self.index]
+  return type(motion.goal_x) == 'number' and type(motion.goal_y) == 'number'
+    and (motion.goal_x ~= point.x or motion.goal_y ~= point.y)
 end
 
 -- Optional bias from the live coordinate leg only; never plan or renew a route.
@@ -491,6 +558,7 @@ function move:tick()
   local resumed = frame and self.tick_frame and frame > self.tick_frame + 1
   local displaced = resumed and distance(me.x, me.y, self.tick_x, self.tick_y) > ARRIVE_DISTANCE
   self.tick_frame, self.tick_x, self.tick_y = frame, me.x, me.y
+  if self.async_doors and self.door_mover then self.door_mover.route_deadline = self.route_deadline end
   if self.object_action then return self:poll_object() end
   if self.door_mover and move.owns_object(self.door_mover) then
     self.door_mover:tick()
@@ -517,7 +585,9 @@ function move:tick()
       -- short-range path finding.
       if not self.door_mover then
         -- Shares our tried doors: no door hunting in circles.
-        self.door_mover = move.new({ step = self.step, tried_doors = self.tried_doors, purpose = self.purpose, via = 'door' })
+        self.door_mover = move.new({ step = self.step, tried_doors = self.tried_doors, purpose = self.purpose,
+          via = 'door', async_routes = self.async_doors, async_doors = self.async_doors })
+        if self.async_doors then self.door_mover.route_deadline = self.route_deadline end
         self.door_mover:to(door.x, door.y)
       end
       if self.door_mover:tick() ~= 'failed' then return self.status end
@@ -537,6 +607,9 @@ function move:tick()
   if self.route_plan then return self:tick_route_plan(me, frame) end
   if resumed then
     -- Combat/loot owns skipped frames; its movement can leave our old waypoints behind.
+    if self.active_attempt_watch and not displaced and displaced_intent(self, me) then
+      self.admitted_index = nil -- Arm a fresh deadline on the accepted resend, preserving route retries.
+    end
     self.issued = nil -- replace another owner's command even when displacement was small
     if displaced then
       print(string.format('move: resuming route from %.0f,%.0f after interruption', me.x, me.y))

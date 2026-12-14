@@ -6,6 +6,7 @@
  */
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -84,6 +85,24 @@ struct Event {
 using LogSink = std::function<void(const std::string& line)>;
 using ModuleInstaller = std::function<void(lua_State* L)>;
 
+// Fixed-size wall-time histogram. Bin n has an inclusive upper bound of n/10 ms.
+struct TickTiming {
+    static constexpr int BinsPerMs = 10;
+    static constexpr int LastBin = 64 * BinsPerMs;
+    std::array<uint64_t, LastBin + 1> histogram{};
+    uint64_t count = 0;
+    uint64_t failed = 0;
+    uint64_t over8Ms = 0;
+    uint64_t over16Ms = 0;
+    double maxMs = 0.0;
+    uint32_t maxFrame = 0;
+
+    // Returns true if this sample set the maximum. Ties keep the first frame.
+    bool Record(uint32_t frame, double elapsedMs);
+    // Nearest-rank p99. -1 means empty, LastBin + 1 means above the histogram range.
+    int P99UpperBin() const;
+};
+
 class ScriptHost {
 public:
     ScriptHost(std::string name, std::wstring path, LogSink log);
@@ -97,6 +116,9 @@ public:
 
     bool Load();
     void Unload();
+    // A game spans any Lua loads and unloads between these two lifecycle calls.
+    void BeginGameTickTiming(uint64_t gameId);
+    void FinishGameTickTiming();
     bool Running() const { return L != nullptr && !failed; }
     bool Failed() const { return failed; }
     const std::string& Name() const { return name; }
@@ -124,6 +146,9 @@ private:
     std::vector<ModuleInstaller> modules;
     std::vector<Event> events;
     std::map<std::wstring, uint64_t> sources;
+    TickTiming tickTiming;
+    uint64_t tickTimingGameId = 0;
+    uint64_t maxTickCycles = 0;
     lua_State* L = nullptr;
     bool failed = false;
     bool allowFFI = false;

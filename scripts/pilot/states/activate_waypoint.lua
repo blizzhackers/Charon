@@ -6,9 +6,51 @@
 -- of act1 is a field of that table, shared by every pilot module.
 return function(P)
 setfenv(1, P)
+local CATACOMBS_2 = 35
+local APPROACH_CANDIDATES = 9 -- the preset and eight ring endpoints
+
+local function reset_approach(proof, me)
+  proof.x, proof.y = me.x, me.y
+  proof.failed, proof.count, proof.active = {}, 0, nil
+end
+
+local function same_topology(previous, current)
+  if not previous then return false end
+  for id, mode in pairs(current) do if previous[id] ~= mode then return false end end
+  for id in pairs(previous) do if current[id] == nil then return false end end
+  return true
+end
+
+local function note_approach_result(proof, me, objects, status)
+  -- Refused paths themselves invalidate the collision cache. Compare observed objects.
+  local topology = {}
+  for _, object in ipairs(objects) do
+    if object.id and (object.door or object.waypoint or object.operate) then topology[object.id] = object.mode or false end
+  end
+  if not same_topology(proof.topology, topology) then reset_approach(proof, me) end
+  proof.topology = topology
+  local candidate = proof.active
+  proof.active = nil
+  if status ~= 'failed' or candidate == nil or proof.failed[candidate] then return end
+  proof.failed[candidate], proof.count = true, proof.count + 1
+end
+
   -- Detour for restart anchors; other waypoints are touched only on the route.
 return {
-    exit = function(m, to) MOVEMENT.retire(m, 'activate_waypoint', to) end,
+    exit = function(m, to)
+      local entry = m.data.cat_waypoint_entry
+      if entry and entry.layout and (to == 'portal_heal' or to == 'save_exit')
+        and m.data.wp_resume == 'farm' and m.data.wp_spawn and not m.data.boss_supply_stage
+        and game.me().area == CATACOMBS_2 then
+        -- A portal can return through 'decide' with this floor's original
+        -- entry quote still live. Update both the quote and the next game.
+        entry.interrupted = true
+        set_flag('interrupted_catacombs', entry.layout)
+        print('waypoint: interrupted Catacombs detour ' .. entry.layout .. ' by ' .. to)
+      end
+      MOVEMENT.retire(m, 'activate_waypoint', to)
+      m.data.wp_approach = nil
+    end,
     enter = function(m)
       players(m, 1)
       m.data.wp_since = now()
@@ -19,6 +61,9 @@ return {
         purpose = 'waypoint:walk'}), 0
       m.data.wp_click, m.data.wp_near_at, m.data.wp_seen_at, m.data.wp_report_at = nil, nil, nil, nil
       m.data.wp_fill, m.data.wp_filled, m.data.wp_absent_since = nil, nil, nil
+      local proof = build.prove_waypoint_approach and {} or nil
+      if proof then reset_approach(proof, me) end
+      m.data.wp_approach = proof
     end,
     tick = function(m)
       if m.data.panel_close and not MOVEMENT.pending(m) then return RAVEN.close(m) end
@@ -29,7 +74,19 @@ return {
       if m.data.wp_click then clicked, click_why = m.data.wp_click:tick() end
       if game.ui('waypoint') then
         local history = game.waypoints()
-        if history and history[me.area] then set_flag('wp.' .. me.area, true) end
+        if history and history[me.area] then
+          set_flag('wp.' .. me.area, true)
+          if build.boss_waypoint_shop and me.area == CATACOMBS_2 and history[TOWN] and not wp_refused[TOWN]
+            and m.data.wp_resume == 'farm' and not m.data.boss_supply_stage and progressing(me) then
+            local deficit = PROGRESS.supply_deficit()
+            if deficit > 0 and stock.gold(me) >= deficit then
+              m.data.wp_resume, m.data.waypoint_to, m.data.town_done = nil, TOWN, nil
+              m.data.wp_open_ride = true
+              visit = new_visit()
+              return 'take_waypoint', 'restock before Andariel using the open Catacombs waypoint'
+            end
+          end
+        end
         local to, why = finish_waypoint(m, 'waypoint activated in ' .. game.level_name(me.area))
         return RAVEN.close(m, to, why, 'waypoint')
       end
@@ -41,17 +98,27 @@ return {
         end
         return -- an issued click owns its reply/execution budget across the approach deadline
       end
+      local mover_, proof = m.data.wp_mover, m.data.wp_approach
       local spawn = m.data.wp_spawn
       local timeout = m.data.wp_timeout or OPTIONAL_WAYPOINT_MS
-      if not spawn or now() - m.data.wp_since > timeout then
+      local expired = not spawn or now() - m.data.wp_since > timeout
+      local owns_object = proof and mover_:owns_object()
+      if expired and not owns_object then
         m.data.no_wp = me.area
         return finish_waypoint(m, 'waypoint not reached in ' .. timeout / 1000 .. ' s')
       end
-      if reflexes(me, opening_sight(me), true, OPENING.only(m, me)) then return end
+      if proof and world.distance(me, proof) >= WAYPOINT.stand then reset_approach(proof, me) end
+      if not expired and reflexes(me, opening_sight(me), true, OPENING.only(m, me)) then return end
+      if owns_object then
+        mover_.route_deadline = m.travel_deadline
+        mover_:tick()
+        return -- settle the door or break action before retiring its path
+      end
       -- When the client is sent the waypoint's object, against when she came
       -- to where the map puts it: measured into the log each time, because
       -- the verdict below ("not seen") has been wrong (see the known issues).
-      local wp = world.nearest(game.units('object'), me, function(o) return o.waypoint end)
+      local objects = game.units('object')
+      local wp = world.nearest(objects, me, function(o) return o.waypoint end)
       if not m.data.wp_near_at and world.distance(me, spawn) <= WAYPOINT.near then m.data.wp_near_at = now() end
       if wp and not m.data.wp_seen_at then
         m.data.wp_seen_at = now()
@@ -83,8 +150,11 @@ return {
       end
       -- The click, proved (WAYPOINT.click): the panel opens, above, or it failed.
       local click = m.data.wp_click
-      if not click and wp and world.distance(me, wp) <= WAYPOINT.beside and map.line_of_sight(me.x, me.y, wp.x, wp.y)
-        and act.ready() then
+      local beside = wp and world.distance(me, wp) <= WAYPOINT.beside and map.line_of_sight(me.x, me.y, wp.x, wp.y)
+      -- A missile ray can pass a closed door in the Jail. The click's native
+      -- approach stops there. Keep the mover and its door receipt until clear.
+      if proof and beside and move.closed_door_ahead(me, wp, nil, objects) then beside = false end
+      if not click and beside and act.ready() then
         local route = MOVEMENT.route(m, 'activate_waypoint')
         if route then route:stop() end
         click = WAYPOINT.click(wp)
@@ -173,9 +243,18 @@ return {
       else
         m.data.wp_absent_since = nil
       end
-      local mover_ = m.data.wp_mover
       mover_.route_deadline = m.travel_deadline
       if mover_.status ~= 'moving' then
+        if proof then
+          note_approach_result(proof, me, objects, mover_.status)
+          if proof.count == APPROACH_CANDIDATES then
+            if beside or m.data.wp_absent_since then return end -- wait for the click or the existing absence proof
+            m.data.no_wp = me.area
+            m.data.wp_approach_blocked = m.data.wp_approach_blocked or {}
+            m.data.wp_approach_blocked[me.area] = true
+            return finish_waypoint(m, 'all waypoint approaches failed without progress or an observed object change')
+          end
+        end
         if mover_.status == 'failed' and not m.data.wp_logged then
           m.data.wp_logged = true
           print(string.format('activate_waypoint: no way to the waypoint at (%d,%d) from (%.0f,%.0f): %s',
@@ -185,7 +264,8 @@ return {
         local try = m.data.wp_try
         local angle = try * math.pi / 4
         local radius = try == 0 and 0 or 8
-        m.data.wp_try = (try + 1) % 9
+        m.data.wp_try = (try + 1) % APPROACH_CANDIDATES
+        if proof then proof.active = try end
         mover_:to(spawn.x + math.cos(angle) * radius, spawn.y + math.sin(angle) * radius)
       end
       mover_:tick()

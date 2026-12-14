@@ -8,12 +8,19 @@ return function(P)
 setfenv(1, P)
   -- The opening's portal: walk to the Den's entrance and read the scroll there.
 return {
-    exit = function(m, to) MOVEMENT.retire(m, 'den_marker', to) end,
+    exit = function(m, to)
+      MOVEMENT.retire(m, 'den_marker', to)
+      m.data.den_advance_approach = nil
+    end,
     enter = function(m)
       players(m, 1)
-      local route = travel.route(2, DEN)
-      local hop = route and route[1]
-      m.data.marker_spot = hop and hop.to == DEN and { x = hop.x, y = hop.y } or nil
+      if m.data.den_advance_approach then
+        m.data.marker_spot = m.data.den_marker
+      else
+        local route = travel.route(2, DEN)
+        local hop = route and route[1]
+        m.data.marker_spot = hop and hop.to == DEN and { x = hop.x, y = hop.y } or nil
+      end
       m.data.marker_mover = move.new({async_routes = m.travel_deadline and map.begin_path ~= nil,
         purpose = 'travel:den marker'})
       m.data.marker_read, m.data.marker_fails = nil, 0
@@ -21,8 +28,9 @@ return {
     tick = function(m)
       local me = game.me()
       local spot = m.data.marker_spot
+      local advance = m.data.den_advance_approach
       local function drop(why)
-        m.data.opening_off = true
+        if advance then m.data.den_advance_approach = nil else m.data.opening_off = true end
         return 'decide', why
       end
       if me.area ~= 2 or not spot then return drop('no way to the Den entrance from here') end
@@ -43,7 +51,19 @@ return {
         return
       end
       if reflexes(me, CLEAR_SIGHT, true, OPENING.only(m, me)) then return end
-      if world.distance(me, spot) > OPENING.reach then
+      if advance then
+        local portal = PORTAL.own(me)
+        if portal and world.distance(me, portal) <= 6 and map.line_of_sight(me.x, me.y, portal.x, portal.y) then
+          if #combat:hostiles(me, TRAVEL_SIGHT) > 0 or not combat:ground_clear(portal) then
+            return drop('the Den marker approach is unsafe; taking the Cold Plains route')
+          end
+          if not act.ready() then return end
+          m.data.den_advance_approach = nil
+          return 'portal_heal', 'restock and return through the Den marker'
+        end
+        if world.distance(me, spot) <= 3 then return drop('the Den marker is gone; taking the Cold Plains route') end
+      end
+      if advance or world.distance(me, spot) > OPENING.reach then
         local walk = m.data.marker_mover
         walk.route_deadline = m.travel_deadline
         if walk.status ~= 'moving' then

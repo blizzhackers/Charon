@@ -11,10 +11,17 @@ Game.exe -loaddll Charon.dll -oogscript scripts\oog\create_character.lua -gamesc
 |---|---|
 | `-oogscript <file>` | Runs while out of game, for the whole session. |
 | `-gamescript <file>` | Loads fresh when a game starts and unloads when it ends. |
+| `-watch 1` | For a visible `-oogscript` session, allow clicking the window to focus it for keyboard shortcuts. The game still ignores mouse actions and never warps the cursor. Unattended and headless windows keep their usual focus protection. Visible scripted runs enable background sound (`DSBCAPS_GLOBALFOCUS`) automatically unless `-ns` is passed. Also available as `CHARON_WATCH=1`. |
 | `-luaffi` | Lets scripts `require 'ffi'`. Off by default: FFI gives scripts unchecked memory access. |
 
 Relative paths resolve from `Game.exe`'s folder. `require` searches the script's
 folder and its parent, so `scripts/game/x.lua` can `require 'lib.fsm'`.
+
+With `-watch 1 -deterministic 1`, the single-player FPS setting paces
+playback after each playable frame. The simulation and script clocks still
+advance in fixed steps. Use 25 FPS to watch at normal speed. A replay can
+still diverge if its starting state, settings, inputs or scripts differ.
+Use a normal paced run to measure real frame deadlines.
 
 The API reads only client data and sends only the requests the client itself
 sends, so scripts work the same in single player and in TCP/IP games.
@@ -81,15 +88,40 @@ Lua's `os.exit` ends the whole game process.
 | call | returns |
 |---|---|
 | `charon.context()` | `'oog'` or `'game'` |
-| `charon.frame()` | current tick count |
+| `charon.frame()` | Current tick count for this script context. Use this counter to schedule script work. |
+| `charon.client_frame()` | Native client frame in the active, ready game, or `nil` while loading, leaving or outside a game. Compare it with the frame on motion snapshots and action receipts from the same game. The script tick and native frame can have different starting values and can advance by different amounts. |
 | `charon.game_id()` | exact numeric process-local game-instance token, monotonically increasing from 1, or `nil` outside an active ready game (including loading/leaving). Assigned before the first game-script load; stable across area changes and script stop/reload, different next game even for the same character/GUID. Available in both script contexts and independent of whether a game-script host exists; before Scripting observes game entry it is `nil`, and `on_game_end` sees `nil`. Resets with process-local `store` on process restart, so it is not a persistent save identity. At exact-number exhaustion (2^53−1) subsequent instances return `nil`, log once per entry and refuse game-script loading rather than reuse a token |
-| `charon.now()` | the script clock in milliseconds. In a game it is game time: 40 ms per game frame, however fast the game runs (single player steps its server in lockstep with the frame rate, so a higher target rate plays the same game faster). Outside a game it follows the wall clock. Time every game mechanic with it |
-| `charon.wall()` | wall-clock milliseconds since Charon started, for measuring how long something really took. Nothing in a game is timed with it: the client's sender drops a request identical to the one before it within 200 ms (50 ms for skill and attack requests), and Charon runs that window at the game's pace in single player, so identical repeats, such as buying the same potion twice, are spaced on `charon.now()`. In a deterministic run (`-deterministic 1` or `CHARON_DETERMINISTIC`) it returns `charon.now()`, so planning windows measured on it count work, not time, and a seed replays exactly |
+| `charon.now()` | Script clock in milliseconds. Game time advances by 40 ms per client frame at any playback speed. The origin rounds forward to the next 1/1024 ms boundary on game entry so differences such as four frames are exactly 160 ms. Menu time follows the wall clock with a minimum allowance in deterministic runs. Use this clock for game mechanics, including identical request spacing (200 ms for ordinary requests and 50 ms for skills and attacks). |
+| `charon.wall()` | Milliseconds since Charon started. Use it for planning deadlines in ordinary runs. In deterministic runs (`-deterministic 1` or `CHARON_DETERMINISTIC`) this returns `charon.now()` and stays fixed within a frame. Use native tick timings to measure actual elapsed time in either mode. |
 | `charon.log(text)` | same as `print` |
+| `charon.log_pipe_active()` | reports whether the local test harness's non-wait log pipe opened and has no recorded write error. Available in both script contexts. A true result can still drop records when the pipe is full. |
+| `charon.log_pipe_stop()` | Reads the local launcher's stop request from shared memory. A requested stop stays true. False means the launcher polled recently and saw no stop. A missing pipe, unsupported launcher or poll older than two wall seconds returns nil so the harness can check its file. When running with a launcher that monitors the debug flag, a second boolean reports the presence of `dumpgrid`. Available in both script contexts. |
 | `charon.overlay(lines)` | a table of up to 12 strings shown in the upper right corner of the game screen while the automap is off; `nil` or `{}` clears it. The lines stay until replaced, across games |
 | `charon.cpu()` | milliseconds of processor time the calling thread (the game's main thread, where every script runs) has used since it started, user and kernel mode, from the cycles Windows charges to the thread (`QueryThreadCycleTime`, converted at the time-stamp counter's rate; a reading costs about 0.35 µs and resolves well under a microsecond). The difference across a span is the time the thread ran in it; wall time (`charon.wall()`) above that is time it waited for its processor. Interrupt time is not charged to the thread, so a busy span reads about 1% under its wall time. It is real time under every clock setting, deterministic runs included, so it is for measuring only: a decision made on it would not replay. Charon's own `warning: frame took` line gives it beside the wall time |
 | `charon.memory()` | bytes in use: `oog` and `game` (each script's Lua heap, live objects plus uncollected garbage; absent when that script is not loaded), `map` (the `map` module's layout and coverage caches) and `process` (Game.exe's private bytes, game included) |
 | `charon.version` | Charon version string |
+
+Use `-fixedseedsequence 1` or `CHARON_FIXED_SEED_SEQUENCE=1` with `-seed` to
+share a single-player map sequence between ordinary and deterministic
+benchmarks. Ordinary benchmarks retain live clocks and wall-time planning
+budgets. The YARB harness exposes this as `-FixedSeedSequence`.
+Deterministic runs default to a new reproducible map for each game.
+With a supplied `-seed`, use `-fixedseedsequence 0` or
+`CHARON_FIXED_SEED_SEQUENCE=0` to keep that seed across save-and-exits
+while retaining deterministic clocks. This leaves Charon's map regeneration
+setting untouched.
+
+The game host logs one `tick_timing` summary at normal game teardown. It counts
+attempted script ticks, including queued event delivery, the Lua callback and
+its GC step. Callback errors count toward elapsed time and increment `failed`
+even if the script later reloads. It excludes script loading, the rest of the
+game loop and the timing report itself.
+`over_8ms` and `over_16ms` count every threshold crossing even when repeated
+warnings are suppressed. `max_frame` and `max_cpu_ms` describe the tick with
+the greatest wall time. `p99_upper_ms` rounds that game's nearest-rank 99th
+percentile up to 0.1 ms. An empty game reports `na`. Above 64 ms the percentile
+is `na` with `p99_saturated=1`. A process killed before teardown can lack its
+last summary.
 
 ### `store`
 
@@ -110,7 +142,7 @@ The out-of-game script can hand facts to the game script and back.
 | `oog.key(vk)` | sends a virtual key to the menus (Enter `13`, Escape `27`) |
 | `oog.type(text)` | types characters into the focused edit box, validated as if typed |
 | `oog.characters()` | saved characters: `name, class, class_id, level, hardcore, dead, expansion` |
-| `oog.create_state()` | new-character settings: `class_id, hardcore, expansion, selected_class` |
+| `oog.create_state()` | new-character settings `class_id, hardcore, expansion, selected_class` and the current `selected_character` list index |
 
 Each control is a table with `id, index, type, x, y, width, height, enabled,
 active, modal, focused, text` and, for controls the game uses for character
@@ -120,7 +152,8 @@ creation and selection, a `role`: `single_player`, `create_new`,
 `hardcore_confirm`, `normal`, `nightmare`, `hell`. Pass the table (or its
 `id`) back to `click`; a control that left the screen raises an error. Act once
 per tick and read the screen again on the next tick: menus change after each
-action.
+action. Character slots expose `character_name` and a zero-based
+`character_index` in the save list.
 
 Valid character names have 2 to 15 letters with at most one `-` or `_`, not
 first or last; `lib/names.lua` checks and generates them.
@@ -170,12 +203,13 @@ unavailable); carried items have no world position or area.
 | `game.level_info(id)` | Levels.txt facts for the current difficulty: `name, act, monster_level, density, unique_packs_min/max, waypoint, inside, monsters, unique_monsters` (spawnable class ids) |
 | `game.hit_chance(class [, level])` | legacy character-screen approximation: `percent, block`, using the first nonzero class to-hit column, melee defence and displayed block; ignores attack mode and running penalties. Use `attack_chance` for an explicitly selected basic attack estimate |
 | `game.attack_chance(class, mode, kind [, level])` | `{to_hit, block, provenance="class", includes_avoidance=false}` percentages conditional on an eligible attack reaching the player. Mode is 4 (A1), 5 (A2), or 7/8 (S1); kind exactly `"melee"` or `"ar_missile"`. Uses that class column even if zero, current player defence/level, melee Run auto-hit and actual moving block reduction. Omits unreplicated attacker bonuses and missile additional AR. Block is conditional on a blockable attack; not for auto-hit spells or pure elemental missiles. Level must be positive and within MonLvl.txt; nil for unavailable class/table/player level. |
-| `game.monster_info(class [, level])` | MonStats/MonStats2 facts including `melee_range` (ordinary unsigned MonStats2 MeleeRng 0–254; absent with `melee_range_reason="weapon_fallback"` for 0xFF or `"table_unavailable"` for a missing secondary row). This is class geometry metadata, not skill range, collision/LOS, targetability, or a legal-attack guarantee; native size-adjusted distance and context extension are still required. Static attack facts are `mode_chart` (raw special-mode-chart byte), `attack_missile` / `attack2_missile` (signed IDs: negative absent, zero valid), `attack_has_additions` / `attack2_has_additions` (any raw slot matching A1/A2 with nonzero chance at this difficulty, regardless of element type), and `attack_moves` / `attack2_moves` (MonStats2 movement bits; omitted if the secondary row is unavailable). These describe the class, not its current skill, affixes, AI choice or attack eligibility; a class-based damage model must still check the observed ordinary no-skill attack, unaffixed actor and target, and retain class-estimate provenance. Other facts include `critical_chance` (raw Crit percentage; doubles physical, fire, lightning, magic, cold and poison damage together), `name, level, own_level, min_life, max_life, experience` and physical damage per hit `attack_min/max, attack2_min/max, skill_min/max` (all scaled with MonLvl.txt as the game does), `melee`, `ranged`, `threat` (MonStats.txt's own target ranking), `resist` (`physical, magic, fire, lightning, cold, poison`), `level_damage` (MonLvl.txt's damage figure at that level, which an elite's elemental additions are a percentage of), `regen` (MonStats.txt's DamageRegen: the monster heals that many 4096ths of its life every frame, 25 frames a second; a unique or a champion itself does not heal, its minions do), `ai_delay` (frames it stands idle after an animation before it next thinks: MonStats.txt's aidel, 15 where the column is empty), `swings` (how long its attacks take, from AnimData.d2: a list of `mode` (as for `missiles`), `frames`, `speed` in 256ths of a frame each game frame, and `hit`, the frame the blow falls on; one swing takes `frames * 256 / speed` game frames at its normal pace), `missiles` (what each animation lets fly: a list of `mode` (4 the first attack, 5 the second, 7 cast, 8 to 11 the skills, 14 sequence) and `id`, for `game.missile_info`), `additions` (what its blows carry besides, from MonStats.txt's three elemental slots: a list of `mode` (the attack mode the slot goes with), `type` (1 fire, 2 lightning, 3 magic, 4 cold, 5 poison, 6 life drain, 7 mana drain, 8 stamina drain, 9 stun, 10 random, 11 burning, 12 freeze), `chance` in percent, `min` and `max` scaled like the blow, `duration`), `boss, npc, undead, demon, killable, speed, run, cold_effect` (`speed` and `run` are MonStats.txt's Velocity and Run, in the units of a character's six walking and nine running). `cold_effect` is the signed slowing percentage for this difficulty; negative values slow, zero means no chill slowing, separately from cold resistance |
+| `game.monster_info(class [, level])` | MonStats/MonStats2 facts including `target_scan` (initial distance bound for the ordinary target scan, AiDist at current difficulty or 35 when zero, in integer subtiles using max axis difference plus half the smaller one rounded down. This cannot establish a target lock), `melee_range` (ordinary unsigned MonStats2 MeleeRng 0–254; absent with `melee_range_reason="weapon_fallback"` for 0xFF or `"table_unavailable"` for a missing secondary row). This is class geometry metadata, not skill range, collision/LOS, targetability, or a legal-attack guarantee; native size-adjusted distance and context extension are still required. Static attack facts are `mode_chart` (raw special-mode-chart byte), `attack_missile` / `attack2_missile` (signed IDs: negative absent, zero valid), `attack_has_additions` / `attack2_has_additions` (any raw slot matching A1/A2 with nonzero chance at this difficulty, regardless of element type), and `attack_moves` / `attack2_moves` (MonStats2 movement bits; omitted if the secondary row is unavailable). These describe the class, not its current skill, affixes, AI choice or attack eligibility; a class-based damage model must still check the observed ordinary no-skill attack, unaffixed actor and target, and retain class-estimate provenance. Other facts include `critical_chance` (raw Crit percentage; doubles physical, fire, lightning, magic, cold and poison damage together), `name, level, own_level, min_life, max_life, experience` and physical damage per hit `attack_min/max, attack2_min/max, skill_min/max` (all scaled with MonLvl.txt as the game does), `melee`, `ranged`, `threat` (MonStats.txt's own target ranking), `resist` (`physical, magic, fire, lightning, cold, poison`), `level_damage` (MonLvl.txt's damage figure at that level, which an elite's elemental additions are a percentage of), `regen` (MonStats.txt's DamageRegen: the monster heals that many 4096ths of its life every frame, 25 frames a second; a unique or a champion itself does not heal, its minions do), `ai_delay` (frames it stands idle after an animation before it next thinks: MonStats.txt's aidel, 15 where the column is empty), `swings` (how long its attacks take, from AnimData.d2: a list of `mode` (as for `missiles`), `frames`, `speed` in 256ths of a frame each game frame, and `hit`, the frame the blow falls on; one swing takes `frames * 256 / speed` game frames at its normal pace), `missiles` (what each animation lets fly: a list of `mode` (4 the first attack, 5 the second, 7 cast, 8 to 11 the skills, 14 sequence) and `id`, for `game.missile_info`), `additions` (what its blows carry besides, from MonStats.txt's three elemental slots: a list of `mode` (the attack mode the slot goes with), `type` (1 fire, 2 lightning, 3 magic, 4 cold, 5 poison, 6 life drain, 7 mana drain, 8 stamina drain, 9 stun, 10 random, 11 burning, 12 freeze), `chance` in percent, `min` and `max` scaled like the blow, `duration`), `boss, npc, undead, demon, killable, speed, run, cold_effect` (`speed` and `run` are MonStats.txt's Velocity and Run, in the units of a character's six walking and nine running). `cold_effect` is the signed slowing percentage for this difficulty; negative values slow, zero means no chill slowing, separately from cold resistance |
 | `game.monster_value(class)` | Compact class record for area priors. Returns `level`, `min_life`, `max_life`, `experience`, `resist` (`physical`, `magic`, `fire`, `lightning`, `cold`, `poison`), and `ranged`, or `nil` for an unavailable class. Uses the same current-difficulty class level, life and experience scaling, base resistances, and ranged flag as the default `game.monster_info(class)` call. These are class values before actor modifiers. |
 | `game.object_info(class)` | Objects.txt facts for a class id: `code, door, shrine, waypoint, subclass, operate, open_warp` |
 | `game.difficulty_info()` | DifficultyLevels.txt facts: `difficulty, static_field_min, elite_damage_scale` (the percentage the game scales a champion's and an Extra Strong elite's damage bonus by) |
 | `game.missile_info(id [, level])` | Missiles.txt facts for a missile that is not a skill's, in points: `min`, `max` (its own physical damage), `element` (as `additions`' `type`), `element_min`, `element_max`, `element_length`, `source_damage` (the 128ths of its owner's blow it carries), `of_skill` and `skill` (its damage is that skill's, not these columns'), `multishot` (false when an elite's Multiple Shots does not multiply it), `formula` (a formula on top, not worked out), `checks_to_hit` (ToHit column: this missile requests an AR roll; false does not prove collision or damage), `range` in frames, `velocity`. `level` defaults to a monster's missile level in this difficulty (1 in Normal) |
 | `game.missile_path(id [, frames])` | offline-calibration snapshot of a loaded class-195 Lightning Enchanted missile's active randomized path (type 10), or `nil, reason`. `id` is the unsigned 32-bit client missile instance ID from `game.units`. Optional integer `frames` 0–77 adds a second result containing a conditional movement prefix from the same capture. Omission or `nil` returns the snapshot alone. |
+| `game.bolt_arrivals(targets, frames)` | Project the player's loaded class-56 Charged Bolts over 1–16 updates against a dense list of 1–16 stationary `{x,y,size_x}` rows (size 2 or 3). Each projected first overlap returns `{id,target,offset}` with the missile ID, one-based row and update. Ties use input order. The list also carries `game_id, frame, player_id, area, seen, unsupported` and the optional `first_reason` for skipped missiles. Missing context or exceeding 512 scanned missiles or 24 owned bolts returns `nil, reason`. |
 | `game.player_path(frames)` | Opt-in calibration snapshot and conditional prefix for an already-active player route, with integer `frames` 0–16. An unavailable capture returns `nil, reason`. |
 | `game.missile_collision(id [, frames])` | Opt-in diagnostic for one modeled class-195 step. Returns the same raw snapshot as `game.missile_path(id)` and a second table with same-frame collision and room evidence, or `nil, reason` using the same capture rules. Optional integer `frames` 0–16 adds a third result with a conditional terrain-limited prefix. Omission or `nil` returns only the first two results. |
 | `game.begin_missile_scan_trace()` | Arms a class-195 client scanner diagnostic and returns a trace handle, or `nil, reason`. One session at a time. Use `trace:read([after [, limit]])` and `trace:close()`. |
@@ -186,7 +220,8 @@ Every unit has `type, type_id, class_id, id, mode, flags, x, y` (no position for
 carried items). Monsters add `name, alive, attackable, life_percent, npc,
 interactable, unique, champion, superunique, minion, boss, undead, demon,
 mercenary, owner, enchants`. Objects add `name, code, door, shrine, subclass,
-operate, open_warp`. Items add `name, code, quality, quantity, max_stack` (the
+operate, open_warp`. Loaded shrines also expose the client instance's `shrine_code`
+when its effect record is available. Items add `name, code, quality, quantity, max_stack` (the
 last two only for what stacks), `location` (`container`,
 `equipped`, `belt`, `ground`, `cursor`, `socketed`), `page, body_location,
 grid_x, grid_y, item_level, identified, ethereal, socketed, runeword, width,
@@ -219,6 +254,16 @@ positive run stamina, accepted terrain/room steps, and no interruptions.
 The native update under counter `f` contributes to the pose observed at `f+1`
 if later callbacks preserve it. The binding queries an existing client route
 and does not generate a route or dispatch movement.
+
+**Charged Bolts in flight.** `game.bolt_arrivals` follows each supported missile's
+remaining client waypoints at its current measured pace of 9/16 subtile per
+update, stopping at countdown or path exhaustion. The initial double-advance
+case is excluded. Each newly entered floor cell tests the target's center and
+orthogonal neighbors, plus diagonal neighbors for size 3. The scenario holds
+the targets still and assumes uninterrupted flight. Terrain, unlisted units,
+future target motion and server effects can change the outcome. An overlap
+predicts geometry only. The caller still needs a fresh observation of life or
+death before confirming a kill.
 
 **Class-195 missile path.** `game.missile_path(id)` returns ordinary Lua copies
 scoped by `game_id,frame,area,id,class_id,mode`. `x,y` are the exact captured
@@ -430,6 +475,69 @@ these rows; `volley` preserves its target/others aggregate results. Older hosts
 and scenes beyond the native size bounds retain the Lua calculation without
 discarding targets.
 
+`policy.bolt_aim(from, targets, count [, closing])` compares unit targeting with
+ground clicks within three subtiles of the first target on each axis. Supply
+1–16 positions and 1–24 bolts. The caster and first target must floor to game
+coordinates in 0–65535. With `closing=true`, the solver also checks the target
+one subtile nearer when the original distance exceeds 1.5. It returns `nil`
+without an improvement. Otherwise the table gives `x,y`, mean modeled hits
+`primary,others`, and the unit-cast estimates `direct_primary,direct_others`.
+Neither total nor primary contacts may decrease in either scenario. Equivalent
+bolt paths share work across clicks, with at most 480 traces per call.
+Terrain, animation and damage are outside this calculation. The pilot's
+`groundbolt` trial checks sight before sending a coordinate cast.
+
+`policy.bolt_aim_cells(from, targets, count [, closing])` takes the same
+arguments and returns the same fields. Also supply each target's `size_x`,
+either 2 or 3. It checks newly crossed floor cells during the first 25
+updates of each bolt. Size 2 covers the center and orthogonal neighbors.
+Size 3 covers the entire 3×3 square. Earlier rows win overlaps. Among
+improvements with equal contact counts the earlier total contact time
+wins, followed by the smaller click offset. The model holds each scenario
+still and assumes uninterrupted class-56 flight at the observed base speed.
+It omits walls, unseen bodies, later motion, damage and interruption.
+The pilot's `cellbolt` trial uses this geometry when all supplied sizes
+are supported and keeps the original `groundbolt` calculation otherwise.
+
+`policy.bolt_intercept(from, targets, count, course)` uses the same sized
+targets and result fields. Supply `release` (1–16 client updates to the
+action marker) and `dx`, `dy` (primary movement per update in subtiles,
+each in [−2, 2]). Optional `points` lists up to three integer path cells in
+order. The path scenario heads toward their centers. Two alternatives
+continue along the observed direction at full and half speed. A stationary
+target has one scenario. Other targets keep their captured positions.
+
+By default, clicks are within six subtiles per axis of the captured
+primary and within twelve subtiles of the caster. Set `course.click_radius`
+to an integer from 1 to 20 to search the whole disk of that radius around
+the caster instead. Clicks with the same horizontal coordinate and heading
+share a volley. Ties prefer the click closest to the captured primary.
+Check the line to the chosen click before dispatch.
+
+Unit aim follows the primary to release. A coordinate cast fixes its aim
+at dispatch. Each bolt counts its first geometric contact in the next 16
+updates. The model omits walls and damage. A proposed click must improve
+mean primary contacts without reducing mean total contacts. No improvement
+returns `nil`. Optional `course.max_ms` (0–16) budgets the calculation from
+binding entry. Expiry returns `nil, "budget"` and discards partial results.
+Clock checks between click columns allow an in-flight column to finish.
+The pilot's `interceptbolt` trial uses the incumbent `groundbolt` model
+when size or motion evidence is unavailable. It keeps the unit cast on
+expiry, a blocked aim line or no improvement.
+
+`policy.bolt_positions(origins, targets, count, course)` compares the same
+shots from a dense array of 1–12 `{x,y,delay}` origins. Coordinates must
+floor to world subtiles in 0–65535. Integer `delay` is 0–12 client updates
+from capture to cast dispatch. The primary advances for `delay + release`
+updates before the volley, with the approach stop measured from that row's
+origin. Other targets stay at capture. The same optional `course.click_radius`
+and default click limits apply independently at each origin.
+The result has one row per origin in the supplied order. When unit aim wins,
+`primary,others` equal `direct_primary,direct_others` and `x,y` are absent.
+One out-of-world forecast discards the batch and returns `nil, "unsupported"`.
+One `course.max_ms` allowance covers the batch from binding entry. Expiry
+discards every row and returns `nil, "budget"`.
+
 **Physical melee risk (shadow model).** `policy.compile_melee(spec)` returns an
 immutable compiled bank. Required fields are `max_life256` (native fixed-point
 maximum life, 256…8388607), `bin_width` (HP; `bin_width*256` must be a positive
@@ -442,6 +550,27 @@ roll before defense, and physical flat reduction before resistance. It models
 normal unarmed physical attacks only; elemental hits, skills, affixes and attacks
 stopping when an enemy dies are absent. Uniform independent rolls are an explicit
 idealization of the game's RNG.
+
+`policy.melee_steps(player, strikes, speed)` compares a stationary player to
+straight steps under immediate and one-frame-delayed motion. Supply the
+player's fractional `x,y` and integer `size_x`, up to 16 stationary monster
+strikes with integer `x,y,size_x,range,frames` (1–16 frames until contact)
+and a cost `seconds` in 0–3600, and speed in subtiles per second (0,100].
+The results are up to 24 improving cells within eight subtiles on each axis
+and the total exposure cost for holding. Each row includes `x,y,frames`,
+`exposure` in seconds, and `gain` after movement time. A contact in either
+scenario counts, and newly introduced contacts disqualify a step. This
+uses the monster hit geometry only. Check hazards, collision, ownership
+and actual client motion separately before relying on a step.
+
+`policy.melee_leg(player, strikes, speed, x, y)` prices one proposed
+straight run to the center of an integer destination cell, using the
+same strike input and timing scenarios as `melee_steps`. It returns the
+seconds of exposure for standing still, the seconds for taking the leg,
+and whether the leg introduces any new contact. A strike counts once
+if either start time puts the player in range. The comparison covers
+the marker window even when the run continues past the last marker.
+It excludes movement time, terrain, other bodies and projectiles.
 
 `policy.melee_risk(model, reportedLife, events)` returns four numbers:
 `death_lower, death_upper, expected_life_lower, expected_life_upper` at the final
@@ -773,6 +902,25 @@ target and its distance, life, mana, exposure (with the measured correction),
 `outlast`, missile danger and every candidate's score, so a bad decision can
 be traced to the candidates, the inputs, the weights or the execution.
 
+The pilot's opt-in `+bossdelivery` arm can defer only its elective
+hurt/no-scroll/no-near-town dead end while fighting an already damaged,
+engaged Andariel. The normal health-potion poll must prove consumption of
+the caller's exact ordinary healing item. A confirmed inactive-to-active
+onset anchors the native aggregate healing episode; an acknowledged top-up
+while it remains active updates the latest dose without claiming that dose's
+individual native contribution. Instant rejuvenation and an already-active
+effect of unknown origin cannot supply this proof.
+
+Admission also requires a current validated healing projection reaching the
+existing retreat reserve, no dry/stuck condition, and ordinary control ready
+to decide or a presently verified checked retreat/cast. Native cast proof is
+retained by normal neural execution, without wrapping the bindings. After a
+deferral is granted, reaching the reserve, a new dose, a missing recovery
+frame, interruption, context/state change or lost evidence consumes it; the
+same aggregate episode cannot re-arm. A fresh witnessed episode may qualify.
+The arm issues no action and leaves higher emergency and quest handling intact.
+It is an experiment pending matched live replay, not a validated safety bound.
+
 ### Tower strategy (`strategy-v2`)
 
 At campaign decision points one network compares optional Forgotten Tower
@@ -815,7 +963,9 @@ exactly as for a mouse click.
 | `act.select_skill(hand, id [, owner])` | put a skill on `'left'` or `'right'` |
 | `act.cast(hand, x, y)` / `act.cast_at(hand, unit [, stand_still])` | Use the hand's skill on a point or unit; returns a synchronous receipt. `started=true` proves a new ordinary client attack/cast animation for the selected skill and requested target; `false` means unconfirmed, including same-mode requests, sequences, transformations and approach actions. Neither value proves release, server acceptance or a hit. Fields: `frame, player_id, area, action, hand, skill_id, skill_owner, skill_mode, current_skill_id, current_skill_owner, before_mode, after_mode, phase256, cycle256, speed256, ordinary_valid`, plus requested `x,y` or `target_type,target_id`. Skill IDs/mode are `-1` when unavailable; owners are signed (`-1` innate). |
 | `act.interact(unit)` | talk, open, or use a waypoint, portal or stairs (stand next to it) |
+| `act.use_shrine(object, expected_code)` | Single-player immediate use of a loaded shrine at native range with a clear interaction line. Admits refill (1), health (2), mana (3), stamina (14), and experience (15). Returns whether the client action was submitted. Observe the shrine's mode for consumption and the player's vitals or state for the effect. |
 | `act.pickup(item [, to_cursor [, nearby_only]])` | request a ground pickup; returns whether a request was sent. `nearby_only` checks live client ground mode, rooms, native range and wall/door collision before sending; it does not confirm receipt or guarantee server range under latency |
+| `act.pickup_in_reach(item)` | read-only check of the same client gate as `act.pickup` with `nearby_only`. Accepts an item snapshot or unsigned 32-bit item ID. Returns false if the item or active game context is unavailable, or the gate fails. Malformed arguments raise an error |
 | `act.use_belt(slot [, mercenary])` | use belt slot 0–15 (0–3 is the bottom row); returns `false` without sending while an item occupies the cursor. Otherwise no return value; consumption still requires client evidence. |
 | `act.add_stat(stat [, count])` | spend stat points: 0 strength, 1 energy, 2 dexterity, 3 vitality; count must be 1..unspent points |
 | `act.add_skill(id)` | spend a skill point |
@@ -877,11 +1027,16 @@ the whole layout is available before it is explored. Path finding runs in C++.
 | `job:result()` | returns `waypoints, prepare_ms, serialize_ms, detour`. Waypoint table and metadata match the corresponding synchronous path call. `detour` is true only for an accepted avoid route. Returns `nil, status` until a current, completed route is available |
 | `job:observation([include_collision=false])` | returns historical route capture metadata. Strict boolean `true` requests a second result with the original padded collision bytes, capped at 4 MiB. See the return shapes below |
 | `job:close()` | releases the job and its process slot. Safe to repeat. Garbage collection also releases the slot |
-| `map.arrival_field{radius=30, speed=6, monsters={{x=100,y=200,speed=4},...} [, contact=false]}` | immutable local arrival snapshot userdata, or `nil, reason` when the current level's layout cache is not warm or current actor footprint ownership/patterns are unsupported. A rejected supplied monster source returns `nil, reason, rejection` (diagnostics below). Radius is an integer 1–40, speeds are finite positive subtiles per second, and there may be up to 128 dense monster entries. Center sources are `{x,y,speed}` with integer coordinates or `{id}` for strict conditional ordinary client locomotion. With `contact=true`, sources use `{id}` or `{id,assumed_speed}` and capture ordinary melee geometry. Combining `id` with `x/y/speed` is an error. |
+| `map.begin_detour(via_x, via_y, goal_x, goal_y [, fixed_origin])` | distance query for the player cell, a via point and a goal in the current area. Takes integer world cells. Returns `job, capture_ms` or `nil, reason` (`busy`, `not_in_game`, `identity_unavailable`, `stale`). Pass boolean `true` to keep measuring from the captured cell while the player moves within this area. The detour slot and frame gate are independent of route jobs. |
+| `detour_job:step(max_work [, max_ms])` | returns `status, work_used, elapsed_ms`. Work is an integer 0–65,536. The optional finite wall allowance is 0–16 ms from binding entry. Zero work or time polls the job. At most one positive-work step per client frame. Status is `running`, `found`, `unreachable`, `limit`, `stale`, `closed` or `failed` after a native error. |
+| `detour_job:result()`, `detour_job:close()` | returns `{to_via, via_to_goal, direct, extra, game, player, area, frame, start_x, start_y}` after a successful search, or `nil, status`. The frame and unsnapped start cell describe the original capture. Both step and result check the game, player, area and collision revision. They also check the current player cell unless `fixed_origin` is true. Close is idempotent. The job holds its slot until close or garbage collection. |
+| `map.arrival_field{radius=30, speed=6, monsters={{x=100,y=200,speed=4},...} [, contact=false [, recovery=false [, allow_hypothetical=false]]]}` | immutable local arrival snapshot userdata, or `nil, reason` when the current level's layout cache is not warm or current actor footprint ownership/patterns are unsupported. A rejected supplied monster source returns `nil, reason, rejection` (diagnostics below). Radius is an integer 1–40, speeds are finite positive subtiles per second, and there may be up to 128 dense monster entries. Center sources are `{x,y,speed}` with integer coordinates or `{id}` for strict conditional ordinary client locomotion. With `contact=true`, sources use `{id}` or `{id,assumed_speed}` and capture ordinary melee geometry. `recovery=true` supports ordinary monster get-hit with `{id}` contact sources. Combining `recovery=true` with assumed rows requires the boolean `allow_hypothetical=true`. Combining `id` with `x/y/speed` is an error. |
 | `field:step()` | initializes each search when its phase starts, then advances components/clearance, player travel, monster center arrivals, and requested contact arrivals in chunks of at most 64 cells/pops/contact-work units. Returns whether all requested phases are complete; no partial field is exposed. Projection alone uses the capture without initializing these searches. Step timing includes setup; a chunk or allocation can exceed the soft 1 ms scheduling budget |
 | `field:sample(x,y)` | only after completion: `player_seconds, monster_seconds, wall_clearance, component, scope, bounded=true, within_snapshot=true`, plus `contact_seconds` only when requested. `monster_seconds` always describes center arrival. Outside-window coordinates or pending/failed fields raise an error |
-| `field:info()` | capture `frame, level, player_id, center_x, center_y, origin_x, origin_y, width, height, monster_count`, `complete, failed, bounded, provided_sources_complete, contact, scope`, and `construction_ms, capture_ms, last_step_ms, total_step_ms`. Contact mode also exposes `player_size_x=2`, source `size_x,resolved_range`, and cumulative frozen `contact_work` counters (below) |
+| `field:info()` | capture `frame, level, player_id, center_x, center_y, origin_x, origin_y, width, height, monster_count`, `complete, failed, bounded, provided_sources_complete, contact, scope`, and `construction_ms, capture_ms, last_step_ms, total_step_ms`. Contact mode also exposes `player_size_x=2`, `assumed_sources`, `recovery_sources`, source `size_x,resolved_range`, and cumulative frozen `contact_work` counters (below) |
 | `field:retreat{refuges={{x,y},...}, horizon=seconds [, start={x,y}]}` | completed, nonfailed, nonclosed snapshot only. Uses its frozen player speed, collision/occupancy and requested monster deadlines: ordinary contact when `contact=true`, otherwise center arrival. No live reads or speed override. Required dense refuges array (0–128 entries), integer in-snapshot coordinates, finite positive horizon; start defaults to the captured center. Returns frozen `frame,player_id,level,start={x,y},horizon,latest_departure,reachable,path={{x,y},...},scope,bounded=true`. The scope records how the deadlines were derived (below). |
+| `field:retreat_leg(path, horizon, max_work, max_ms [, allow_hypothetical=false])` | same-frame, ordinary contact capture only, radius at most 12 and at most 8 supplied sources. Computes the contact-arrival field and propagates deadlines backward along the specified leg. The path uses `map.evaluate_safe_leg`'s format and the final cell is the sole proposed refuge. Returns `latest_departure` in seconds, `contact_profile` (below), `scope`, `assumed_sources`, `recovery_sources` and capture provenance including `map_revision` when the refuge gains contact time after the walk and every supplied step is legal under the captured collision and occupancy, including diagonal corners. Otherwise returns `nil, reason` (`budget`, `stale`, `no_refuge`, `different_leg` or `unsupported`). Assumed rows require the final boolean argument `true`, and repeated IDs in a hypothetical field return `unsupported`. Takes a finite positive horizon, 0–65,536 total work units and a finite 0–16 ms wall allowance, checked every 128 units. Departure slack can be negative. Use `map.evaluate_safe_leg` for live tactical admission. |
+| `field:contact_legs(points, start_x, start_y, lock_s, horizon_s, max_work, max_ms)` | same-frame strict ordinary contact diagnostic for up to 32 supplied endpoints, with one contact solve. Returns `held_contact_s`, ordered `legs`, and capture provenance (below), or `nil, reason` (`budget`, `stale`, `no_sources` or `unsupported`). |
 | `field:begin_retreat{refuges={{x,y},...}, horizon=seconds [, query_cells={{x,y},...}]}` | from a complete, open snapshot. Returns `job, copy_ms, setup_ms`, or `nil, 'busy'` / `nil, 'stale'`. Same refuge and horizon rules as `field:retreat`. Optional `query_cells` limits which cells the job must answer and can sample. |
 | `retreat_job:step(max_work [, max_ms])` | returns `status, work_used, elapsed_ms`. Integer work 0–65,536 and optional finite wall allowance 0–16 ms (nil omits it). Zero work or exhausted time polls without claiming the frame. At most one positive-work step per game/client frame across retreat jobs. Status is `running`, `complete`, `stale`, `closed`, or `failed`. |
 | `retreat_job:sample(x,y)` | for an integer cell in the completed field, returns the local latest-departure witness and capture provenance (below). Returns `nil, status` while unavailable. |
@@ -893,14 +1048,19 @@ the whole layout is available before it is explored. Path finding runs in C++.
 | `map.exits([level])` | neighbouring levels: `level, kind` (`'warp'` with `x, y` for stairs and entrances, `'border'` for open ground) |
 | `map.bounds([level])` | `x, y, width, height` |
 | `map.walkable(x, y)`, `map.line_clear(x1, y1, x2, y2 [, exact])` | collision queries, with the margin paths keep from walls; `exact` asks `line_clear` about the collision as it is (whether anything stands between two points, one of which may be beside a wall) |
-| `map.line_of_sight(x1, y1, x2, y2)` | whether a missile can fly between two points (live collision: walls and closed doors block; end cells not checked) |
+| `map.coordinate_endpoint_clear(x, y [, want_prefix])` | reads the ordinary sorceress coordinate-move footprint at the supplied destination. Returns `true` for a clear footprint, `false` for observed blocking collision, or `nil, 'footprint_unavailable'` for unsupported movement, ambiguous ownership, or incomplete collision without an observed blocker. Coordinates must be finite numbers in 0–65,535 and are truncated as for `act.move`. With `want_prefix=true` and a blocked endpoint, may return `false, prefix_x, prefix_y`, the integer cell of a shorter direct move checked against the same observation. |
+| `map.passage{x, y, pace, detour_s, horizon_s, max_ms, disks}` | Synchronous local check for a direct run or a run via one cell center. Uses the current sorceress position and loaded coordinate footprint. A result supplies `direct`, first cell `x,y`, modeled `seconds,extra_s`, `reads,work`, and capture provenance. Unavailable results are `nil, reason`. |
+| `map.line_of_sight(x1, y1, x2, y2)` | Tests the live missile collision grid between the two endpoints. Walls and closed doors block the ray. The endpoints are excluded. The query leaves route snapshots, their revision and the collision refresh schedule untouched. |
 | `map.safe_spot{threats = {{x, y, weight}, ...}, target = {x, y}, range = 7, range_weight = 0.15}` | where to stand when monsters close in: `found, x, y, danger_here, danger_there, open_sectors, path`. Danger fades from each threat (assumed to keep closing in); cells beside a threat, slim gaps and live collision (monster footprints) are excluded, and routes need a corridor about a tile wide. `range_weight` (finite, 0-4) is the score cost per subtile beyond the target range; higher values favor staying near the target, but range remains a soft preference. `found` is false when nothing reachable is safer (trapped); `open_sectors` (0-8) counts the directions still offering a wide way out. With `risk = true` the window is a map of the life she would lose a second on each subtile instead: each threat gives `rate` (the share of her life its blows take a second) and optionally `full` (2) and `reach` (9), the distances at which that is whole and gone; each missile may give `share` (of her life, 0-1; a quarter when absent), charged along its line; each hazard may give `rate`, charged under it, and fire is then ground that costs, not ground that is closed. A route costs what she loses walking it at `pace` (14 subtiles a second) and a spot that plus standing there for the rest of `horizon` (4 seconds); only a monster's own body (`occupied`) and live collision are closed, and the margin routes keep is from walls. The result then also has `risk_here`, `risk_there` and `loss_there` (the walk alone), as shares of her life, and `danger_here` and `danger_there` are those risks times `life_weight` (8) |
 | `map.safe_spot_pair(options)` | returns two `map.safe_spot` tables, escape first and approach second. Uses the standard options with one required `target` and without volley scoring. Both results share one synchronous capture and route flood. Only the approach scores the target and its range. |
+| `map.missile_exposure(lanes, x, y [, to_x, to_y, travel])` | Returns raw missile danger using up to 64 `map.safe_spot` rows `{x=..., y=..., to_x=..., to_y=... [, share=...]}`. With a destination, evaluates closest approach over the same time interval for each missile and the player. The player can move `travel` subtiles (0–65,535) in that interval and stops at the destination. Assumes constant velocities and a clear straight leg. Each missile counts at most once. Coordinates are fractional world subtiles in −65,535 to 65,535. To match `missile_here` or `missile_there`, omit the leg and pass the cell center `(cell_x + 0.5, cell_y + 0.5)`. Numeric `share` values must be in 0–1 and apply only to risk scoring. Empty lanes return zero. The query uses only the supplied arguments. |
+| `map.missile_loss(lanes, x, y [, to_x, to_y, travel])` | Uses the same motion assumptions and limits as `missile_exposure`. Weights each lane by its own `share` of current life (default 0.25). Each contribution falls linearly to zero at 1.5 subtiles of separation. Returns the sum, which may exceed one. This is a risk estimate based on the supplied paths. |
+| `map.missile_losses(lanes, x, y, travel, endpoints)` | Returns a dense array of loss estimates in the order of the supplied `{x,y}` endpoints. Both inputs are dense arrays of up to 64 rows. A lane can specify `release_fraction` in [0,1), default zero. It travels from its start at release to its endpoint at the end of the common time window. The player starts immediately and travels up to `travel` subtiles during the entire window, stopping at the chosen endpoint. Include the start point to score standing still. For an unfired straight projectile, `aim_at_release=true` preserves the length of the supplied lane and aims it once at the center of the predicted player cell at release, separately for each candidate. This estimates the observed trajectories of Normal Afflicted and Tainted spells. Already airborne lanes keep their observed direction by default. No terrain or actor interception is inferred. |
 | `map.begin_safe_spot(options)` | opt-in non-volley tactical search. Returns `job, setup_ms, prepare_ms`, or `nil, 'busy'` when the tactical slot is held, or `nil, 'grid_cold'` without a current padded single-area grid in the existing cache. The tactical slot is separate from route jobs. |
 | `tactical_job:step(max_work [, max_ms])` | returns `status, work_used, elapsed_ms`. `max_work` is an explicit integer 0–65,536. Optional `max_ms` is a finite number 0–16 in wall-clock milliseconds from binding entry. Omit it or pass `nil` to use only the work limit. Zero work, zero time, or time already spent before search work polls without claiming the frame. At most one positive-work advancement per game client frame across tactical jobs. Status is `'running'`, `'complete'`, `'stale'`, `'closed'`, or `'failed'` after a native step error. |
 | `tactical_job:result()` | returns the ordinary safe-spot table, `prepare_ms, serialize_ms` after completion. The table adds `game_id, capture_frame, player_id, area, anchor_x, anchor_y`. A completed search without a spot reports `found=false`. Otherwise returns `nil, status` while the result is unavailable. |
 | `tactical_job:close()` | releases the slot and owned search. Safe to call again. Completed and stale jobs hold the slot until close or garbage collection. |
-| `map.evaluate_safe_leg(options, path)` | evaluates one fixed leg from the current player cell. Requires `risk=true`, `clearance=1`, and non-volley options. `path` is a dense array of 1–4 adjacent integer `{x,y}` cells excluding the anchor. A legal leg returns a safe-spot-shaped table with `found=true`, `distance`, `travel_seconds`, and the tactical capture provenance. Otherwise returns `nil, reason`. |
+| `map.evaluate_safe_leg(options, path)` | evaluates one fixed leg from the current player cell. Requires `risk=true`, `clearance=1`, and non-volley options. `path` is a dense array of 1–4 adjacent integer `{x,y}` cells excluding the anchor. A legal leg returns a safe-spot-shaped table with `found=true`, `distance`, `travel_seconds`, `map_revision`, and the tactical capture provenance. Otherwise returns `nil, reason`. |
 | `map.current_room()` | the player's room rectangle |
 | `map.room_state(x, y)` | how the client holds the room of the player's level that contains that subtile, or `nil`: its rectangle (`x, y, width, height, tile_x, tile_y, level`), `live` (its data is set up), `near` (it is the player's room or next to it, so the server has shown it), `status` and `refs` (who refers to it: the game's own counts, `refs[2]` the server's showing it), `flags`, and `units` (how many the client has in it: `object, monster, item, player, missile, warp`) |
 | `map.rooms_shown([levelId])` | how many rooms of the level the server has shown the client in this game |
@@ -916,22 +1076,114 @@ the whole layout is available before it is explored. Path finding runs in C++.
 | `map.doors([level])` | door spawns `class_id, x, y`; paths go through doorways, so open the live door object (`act.interact`) when you reach it |
 | `map.invalidate([scope])` | forget cached layouts, or pass `'collision'` after a door or object change to refresh collision on demand and retain complete level exits for this game and act. Both forms stale existing route and exploration jobs. A full invalidation also advances coverage revisions while preserving seen values for the current game and act. |
 
+`map.begin_detour` uses one exact static collision grid with doorways opened
+as in `map.path`. It snaps each endpoint once to the nearest passable cell
+within six subtiles, with ties in row order then column order. The three
+distances are shortest grid costs in subtile units (1 straight, 1.4 diagonal,
+with both neighbouring cardinal cells clear). `extra` is the cost via the
+point minus the direct cost. An unsnappable endpoint or disconnected pair
+returns `unreachable`. A search that hits the native heap-pop cap returns
+`limit`. The search stops each leg at the goal pop and keeps its cost.
+
+Capture may synchronously load the area's raw layout and refresh nearby
+object collision. `capture_ms` measures this setup. A warm exact grid is
+reused, otherwise the job composes its own grid and charges that work to
+step. Step charges grid composition, endpoint snapping, and A* allocation,
+initialization and search. It checks the deadline before each batch of at
+most 32 units. Validation, memory allocation, and the last batch can run
+past the allowance. As with other map jobs, deterministic mode uses the
+work limit and honors a zero wall allowance.
+
+`map.passage` checks the ordinary Sorceress footprint against loaded rooms.
+Its goal is an integer cell. The center must be within 16 subtiles of
+the player's exact position on each axis. Each of up to 32 `disks` has
+fractional `x,y`, a `radius` and optional `vx,vy,pace` (default zero).
+The center moves at constant velocity `vx,vy` (each component from −1,000
+to 1,000 subtiles/s) throughout both legs. The radius grows at `pace`
+up to `horizon_s`, then stays fixed. Both clocks start at capture.
+These are caller-supplied motion scenarios. Recheck actual movement and
+collision before following a second leg.
+Touching a disk rules out that route. Both legs must clear every touched
+cell, including corners. The occupied starting cell is exempt from terrain
+checks. Unloaded collision on other cells blocks them.
+
+The solver compares a straight run and two straight runs
+through one cell center within 20 cells on each axis. The turn must be
+between the endpoints along the direction of travel. Both legs must be
+at least 2.5 subtiles, with total extra time at most `detour_s`.
+Positions are in [0,65536), player pace is 0.01–1,000 subtiles/s, disk
+radius and pace are 0–1,000 and both times are 0–60 seconds.
+`max_ms` is a required cooperative allowance of 0–16 ms from binding
+entry. Zero rejects the query. A work ceiling of 65,536 also applies.
+Expiration discards the entire answer. Parsing, footprint setup and one
+in-flight query can overrun a time check.
+
+An optional dense `exposures` array of up to 32 moving regions prices
+time in danger. Each row has a fractional world position `x,y`, a fixed
+`radius` (0.01–1,000), and a peak extra cost in seconds per second
+`cost` (0–1,000). Optional `vx,vy` use the disk velocity units and limits.
+`begin_s,end_s` specify a positive-length interval within [0,3600],
+defaulting to that entire range. Both motion and time start at capture.
+The solver minimizes travel seconds plus the integral of
+`cost * max(0, 1 - distance²/radius²)` in each active interval. This
+cost adds across regions. Without exposure it selects the shortest path.
+Clearance and the physical detour limit still apply. The direct route wins
+ties. When at least one region is supplied, `exposure_s` is the integrated
+cost of the selected route and `direct_exposure_s` is the corresponding
+cost for a clear direct route, absent if blocked. `seconds` and `extra_s`
+remain unweighted travel times.
+
+Success includes `game_id,player_id,area,map_revision,capture_frame`,
+integer `anchor_x,anchor_y` and fractional `start_x,start_y`.
+Failure reasons include `not_in_game`, `identity_unavailable`,
+`footprint_unavailable`, `outside`, `blocked`, `budget` and `stale`.
+This models straight motion at the supplied pace. It cannot establish the
+actual client path, future enemy actions, missile exposure or damage.
+
 Act I's `bench.async_explore` trial uses the remaining time in its 8 ms
 planning window for exploration. Pending work keeps any valid existing
 movement plan. An exhaustion report requires a fresh completed search.
 Native capture, result publication, and the selected route's movement
 planning still run synchronously.
 
+When farming for Andariel supplies, the pilot shares that deadline with
+point routes and nested door approaches. The `bench.explore_frame` trial
+extends this to other exploration states. The pilot can start an exploration job
+and spend up to 65,536 work units in one step on the same tick. It discards
+stale choices and releases the old planner when control changes state.
+Urgent actions retain priority. Native capture and publication are still
+synchronous, so this deadline alone cannot guarantee a 16 ms tick.
+
 Successful `map.path` and `map.path_to_level` tables also contain `distance`,
 the geometric polyline length in world subtiles over the final simplified route,
 including its starting anchor (omitted from the indexed waypoint array).
+
+`coordinate_footprint=true` opts synchronous safe-spot searches and fixed-leg
+checks into the ordinary sorceress coordinate-move shape. The current path
+must have type 7, pattern 1, and mask `0x1C09`. Each candidate center tests
+its four orthogonal neighbors against live collision, with the player's own
+presence removed and other observed overlapping presence retained. A successful
+fixed-leg check echoes `coordinate_footprint=true`. Synchronous searches with
+this option use a radius of at most 12. Unsupported scope or actor ownership
+returns `nil, 'footprint_unavailable'`. The option is synchronous and observes
+current collision. Actual movement can still require a fresh check.
+
+`map.coordinate_endpoint_clear` uses the same footprint and ownership checks
+directly on loaded client collision. A clear destination reports only its
+footprint. The optional prefix is limited to lines of up to 12 cell steps. It
+stops at the first blocked or unknown footprint or diagonal corner, then
+checks the direct line to the proposed shorter cell. The result describes the
+current collision observation. The experimental flowcombat pilot prices and
+requests the shorter move when it gets closer and has a line to the target.
+An unavailable result leaves the ordinary close candidate rules in effect.
 
 Tactical begin uses the same padded grid as the synchronous safe-spot call,
 including its full extent for target LOS. It reads only an already cached
 snapshot and leaves cold grid construction to other callers. Options use the
 safe-spot defaults. Deferred inputs require finite world coordinates within
 ±65,535 and dense input arrays. An active volley (risk, positive damage, and
-targets) requires the synchronous call.
+targets) requires the synchronous call. The coordinate-footprint option also
+requires a synchronous call.
 
 `setup_ms` includes validation, cache acquisition, and synchronous
 preparation. Its `prepare_ms` subset includes live occupancy capture, raster,
@@ -975,9 +1227,26 @@ requested cell if the initial merged grid does not cover it. On each collision
 representation, snapping picks the nearest passable cell in the first
 nonempty square ring up to radius six. An avoid attempt keeps the direct
 route's snapped endpoint.
+All four point and level path calls accept an optional integer `avoid_cost`
+of at least 2. With this option, a step into any avoid zone costs that many
+ordinary steps. Overlaps count once and zones containing either endpoint
+still count. A route that crosses a zone can therefore skirt the rest of a
+pack. It reports `detour=false` if any of its planned cells remain in a
+zone. This prices a static snapshot of danger and gives no guarantee about
+future monster motion.
+
+With `avoid_cost`, an individual zone can instead specify `exposure`, a
+positive number up to 25.5. It expresses extra seconds per second spent at
+the center. At a cell center a distance `d` away the surcharge is
+`exposure * (1 - d² / radius²)` inside the circle, rounded to tenths.
+Overlapping graded surcharges add up to a maximum of 25.5. A uniform zone
+overrides graded zones where they overlap. A cell rounded to zero carries
+no penalty from that source. For example, two overlapping archers each
+priced at 0.5 at a cell make it twice as expensive to cross.
+
 An avoid route is considered after padded success and accepted only within
-twice the direct cell count plus 60. If
-padding blocks the start, the existing opened-start attempt runs first.
+twice the direct cell count plus 60. If padding blocks the start, the
+existing opened-start attempt runs first.
 Exact squeezing is reached only when neither padded attempt supplies a route.
 The exact grid comes from the same level key and collision revision. If its
 start is blocked, the client collision check must admit departure before the
@@ -995,6 +1264,16 @@ phase uses the usual timed work and frame gate. Equal-cost paths can differ
 from fresh A*. Reverse exhaustion enters the usual exact fallback. A reverse
 lifetime pop limit instead yields to `prepare_direct` and ordinary A* on
 subsequent steps. Later matching jobs skip the capped solver.
+
+Both async path constructors accept `follow_steps` (integer 0–64, default 0).
+By default a change of start cell invalidates a job. With a positive limit,
+the search can continue while the player moves within that many cells on
+each axis. A moved player must be on one of the first `follow_steps` raw
+steps of the finished path. The result simplifies the remaining path again
+from that cell and reports its start, length and distance. A lateral move
+off the route, a failure to find a route from the old start, or needing to
+check the old departure against live collision yields `stale`. The caller
+still owns goal changes and checks for new obstacles before moving.
 
 Step and result recheck game, player, area, start cell and collision revision.
 A mismatch yields `stale` and stays stale. Close or collect any terminal job
@@ -1287,6 +1566,24 @@ fallback) rejects the entire field with `ordinary_melee_geometry_unavailable`.
 Strict `{id}` rows retain the walk/run checks. Frozen `info().sources` adds
 `size_x,resolved_range`; `info().contact` records the request.
 
+`contact=true,recovery=true` also accepts a captured ordinary monster get-hit
+animation (monster mode 3). It uses the client pre-advance completion check:
+`ceil((cycle256-phase256)/speed256)` passes at 25 Hz with the registers held.
+The contact flood starts that actor's pursuit after these passes, at a walk pace
+estimated from the captured stats and scale. This scenario assumes timely
+pursuit after completion and held movement modifiers. New commands, fresh hits,
+speed changes and actual AI resumption can change that timing. Frozen or special
+endings, active skills, invalid registers and a mismatched animation record
+reject the field. Source rows expose `recovery_phase256`, `recovery_cycle256`,
+`recovery_speed256`, `recovery_passes`, and
+`pursuit_pace_basis='held_stats_walk_estimate'`. The scoped contact and retreat
+results report `conditional_melee_contact_with_recovery` when a recovery source
+contributes to a field with no assumed pace. Walking and running sources
+in the same field start immediately. `monster_seconds` remains the undelayed
+center field. With `allow_hypothetical=true`, a field can combine recovery
+and assumed sources on separate rows. Recovery continues to use captured
+stats, and an assumed pace cannot describe a get-hit source.
+
 An explicit `{id,assumed_speed}` row is available only with `contact=true`. Its
 finite positive pace in subtiles per second models immediate ordinary pursuit
 from the captured floor cell, held at that pace through the solve. It admits
@@ -1299,11 +1596,66 @@ rows in the same deliberately supplied scenario. Its frozen source row and
 rejection diagnostics carry `assumed_speed` and `conditional=false`. The row
 omits all client-derived movement stats. If any source uses the hypothesis,
 `field:info`, field samples, synchronous retreat results and retreat job samples
-report `scope='hypothetical_melee_contact'`. Otherwise those APIs report
+report `scope='hypothetical_melee_contact'`. The retreat-leg witness keeps
+that scope in mixed recovery fields and reports both source counts.
+Without a recovery source or a supplied pace those APIs report
 `conditional_melee_contact` or `conditional_center_arrival` as appropriate.
 
+`pilot.evasion.query_scenario(c, me, spot, deadline, pace_for)` uses the same
+checked tactical leg as `pilot.evasion.query`. It calls `pace_for` for each
+admitted neutral, A1 or A2 monster with a copied
+`{id,class_id,mode,x,y,area}` row, where `x,y` are floor cells. The callback
+should be read-only and return an explicit finite positive speed in subtiles
+per second, or the query returns `nil, 'pace_unavailable'`. Walk, run and
+get-hit sources keep their captured pace and recovery rules. If none of the
+sources uses the callback, the result retains its conditional scope. Evidence
+describes geometric contact along the checked leg under these assumptions.
+
+The successful retreat-leg witness's `contact_profile` contains
+`{x,y,arrival_s,contact_s}` rows in route order. The anchor comes first with
+`arrival_s=0`. Each following arrival time sums the native edge traversal
+seconds at the captured player pace. `contact_s` is the earliest possible
+ordinary melee contact at that player center cell under the captured scope.
+It uses the same contact field as departure slack and is capped at the
+supplied horizon. A value equal to the horizon covers contact at or beyond
+that time, including cells unreachable by the captured contact model. The profile
+describes conditional geometry. Actual hit timing and avoidance depend on
+future motion and attacks. Both pilot evasion queries pass the profile through.
+
+`field:contact_legs` takes a dense array of 1–32 distinct `{x,y}` integer
+endpoints in caller order. Each is 1–4 cardinal or diagonal cells from the
+captured anchor. The supplied fractional start must floor to that anchor.
+Coordinates are within ±65,535. Timing requires finite
+`0 <= lock_s <= horizon_s` and a positive horizon. The capture must be
+strict ordinary melee contact with radius at most 12 and at most eight
+sources. Captured get-hit recovery remains eligible. Empty captures return
+`no_sources`. Malformed query arguments raise an error.
+
+`held_contact_s` is the duration in possible contact during the lock when
+holding the starting floor cell. A legal `legs[i]` has
+`{x,y,legal=true,arrival_s,exposed_s,contact_s}`. The ray travels at captured
+player pace from the supplied start to the endpoint center, then holds there.
+`arrival_s` uses the full fractional ray length. `exposed_s` counts possible
+contact while occupying each floor cell during the lock, including any hold
+at the endpoint. Intersected corner side cells constrain collision and
+occupancy. Zero-duration side contacts add zero exposure.
+`contact_s` is the endpoint's contact deadline clipped to the horizon.
+An arrival at or past the horizon carries no evidence of a contact-free
+interval at the endpoint. Blocked or unknown rays retain their `x,y` rows
+with `legal=false` and omit timing values.
+
+The batch includes `frame` (also `capture_frame`), `game_id,player_id,area,
+anchor_x,anchor_y,map_revision,scope,monster_count,assumed_sources,
+recovery_sources,start_x,start_y,lock_s,horizon_s,work_used`. Work is bounded
+by a shared 0–65,536 units for the contact solve and the rays. The wall
+allowance is 0–16 ms, checked every 128 flood units and between rays, with
+publication checks for wall time and capture identity. A zero allowance
+returns `budget`. Only a completed, current batch is returned. These values
+describe frozen center-cell contact geometry. Dynamic risk, actual dispatch,
+movement and attack timing require separate observations.
+
 For every player floor-cell p, the contact deadline is the minimum center-arrival
-time at any reachable monster cell q where native ordinary `BasicGeometryInRange`
+time plus any captured recovery delay at any reachable monster cell q where native ordinary `BasicGeometryInRange`
 accepts q against p, using captured sizes/range and extension 3. Static collision
 constrains the center path to q; bodies do not obstruct enemy paths. No LOS filter
 is applied to contact geometry. Equal exact size/range/speed sources share a
@@ -1369,6 +1721,20 @@ With `heading_weight` (0 to 1, default 0) each subtile of progress along the
 heading adds that much to a spot's score, so a dodge made on the way somewhere
 steps onward out of a missile's lane; the travel weight it is set against is
 0.04 a subtile walked.
+
+Optional `progress_goal = {x, y}` uses finite numeric world coordinates
+within ±65,535. To reference a particular cell's center, use
+`{x=cell_x+0.5, y=cell_y+0.5}`. Progress is the Euclidean distance from
+the starting cell center to the goal minus the distance from the candidate
+cell center to the goal. `heading_weight` applies to this signed progress.
+At weight zero, progress only breaks ties between better-than-staying
+candidates. Moving farther from the goal lowers the weighted score.
+Supplying both `heading` and `progress_goal` is an error, including a zero
+heading. Both escape and ordinary aimed searches use the goal, including
+both results of `map.safe_spot_pair`. Aiming retains its range and sight
+penalties. Active volley scoring rejects `progress_goal`. Deferred searches
+copy the goal when they begin. Fixed-leg checks evaluate the supplied leg
+independently of the progress preference.
 
 `lib/move.lua` follows these waypoints one tick at a time and plans again when
 the character gets stuck. `lib/explore.lua` pursues loaded same-level hostiles
@@ -1442,7 +1808,8 @@ results back from `game.items()` and `game.me().gold`.
 | `town.sell_value(item [, npc_class=148])` | read-only client sale quote for a loaded ground or carried item; no shop required. Vendor classes: Akara 148, Charsi 154, Gheed 147. Returns `nil` if the item or client quest record is unavailable. Uses currently known item properties; identification can change the quote |
 | `town.buy(npc, item [, fill])` | buy from the vendor's stock (`game.items(npc)`); `fill` is shift-buy |
 | `town.sell(npc, item)` | sell an item from the inventory |
-| `town.repair_all(npc)` | repair everything |
+| `town.repair_quote()` | Read Charsi's current repair-all price without opening a shop, including charges and replenishment. The second return is a table of damaged, repairable equipped items keyed by numeric item ID with maximum durability as the value. It omits items that only need charges or quantity. Returns `nil, "inventory_unavailable"` or `nil, "quests_unavailable"` if those client records are missing. Requires a player in game and takes no arguments. |
+| `town.repair_all(npc)` | Submit repair-all to the open shop and return the quoted price. Confirm the effect from item and gold updates. |
 | `town.hire_offers()` | hirelings on offer after talking to a hireling NPC: `index, name, cost, level, life, hireling, skills` (`hireling` is her row's id in Hireling.txt and `skills` that row's Skills.txt ids: a Rogue with Cold Arrow among them is a Cold Arrow Rogue) |
 | `town.hire(npc, index)` | hire an offer |
 | `town.mercenary_wears(item)` | whether our hireling may wear the item, by her inventory screen's own check: identified, not broken, armour or a helm (a bow as well for a Rogue), requirements met by her. What she wears now is `game.items({type_id=1, id=<her id>})` |
@@ -1454,8 +1821,54 @@ results back from `game.items()` and `game.me().gold`.
 
 `game.items(npc)` lists a unit's inventory, such as a vendor's stock once trade is open.
 
+## Experimental Act I choices
+
+The pilot accepts these opt-in suffixes on a build such as `level12`.
+
+- `+wayrecover` requires `+routeadapt`. If a rescue portal or save and exit interrupts the Catacombs Level 2 waypoint detour, continue toward Andariel on the next approach when Inner Cloister is available. The pilot matches difficulty, waypoint preset and onward stairs before reusing that experience. It still takes a live waypoint within reach on a clear line, honors pending interactions and lets emergency recovery run first.
+- `+lanefire` scores each observed missile by its own impact estimate and its closest approach during a cast or the first straight movement leg. The motion estimate stops at the requested cell center. An older host without `map.missile_loss` uses the endpoint exposure check.
+- `+gatewait` requires `+gatepull`. Once the lure reaches the cleared side, wait there while consecutive observations show Andariel approaching from beyond the door. Give control back immediately for a close guard, an enemy on the cleared side, a missile or hazardous ground. Losing sight of pursuit, moving away or needing an object interaction also ends the hold.
+- `+gatepull` requires `+lurehold`. When Andariel starts closing, look back along the visited path for a meeting point at least nine subtiles behind her chamber door. Keep the ordinary pull distance if there is no such point. The approach still clears enemies and the combat policy still checks nearby threats.
+- `+duel` requires `+andyfinish`. In Normal Catacombs 4 the pilot can step clear of a targeted melee windup or a projected nine-ray spray. It tests the landing and the straight run, rechecks motion each frame, and yields on interruption. The spray estimate requires the observed start of the sequence. A late cast can wait through the end of Andariel's recovery when she is isolated. Her companions retain target priority. These are predictions from the client animation, and the emergency controller runs first.
+- `+waycost` requires `+routeadapt`. At a funded Catacombs 2 entry with an Inner Cloister fallback, measure the walk to the next stairs directly and via the waypoint. Compare the extra distance at running pace with one return from town. That return saves the observed rewalk from Inner Cloister and starts at the waypoint instead of the entry stairs. The pilot keeps the waypoint on a tie, a failed search or missing rewalk evidence. A quote runs only after reflexes yield, with at most 16,384 work units inside the remaining planning time per tick. It supplies distances only. Travel checks its own path from the current position. The estimate leaves out future fights, doors, stamina loss and the number of returns actually needed.
+- `+denlight` sets the Den spawn count to three players. `+denrefill` also lets a level-up refill fund the trip to the Cold Plains waypoint after learning a second Charged Bolt rank, with two healing doses and the usual life and mana checks. It can leave the Moor with less XP and gold.
+- `+plainsxp` requires `+denrush`. After the Den, request two players below level six in the Blood Moor, Cold Plains, Stony Field and Underground Passage level 1. Leave the boss route and a depleted reserve at one player. As with other count changes, wait for a quiet moment.
+- `+denrush` replaces `+denrefill`. It keeps the same opening refill rule, spawns the Den at seven players, and requests one player after Den credit. This trades a harder mandatory clear for faster travel at higher levels. It can exhaust a poor opening's mana.
+- `+roadstock` raises the stamina purchase and retention target to five between Den credit and the deep dungeon route. The normal healing and portal reserves still apply.
+- `+supplyreturn` requires `+andyfinish`. Before leaving town for Andariel, an autonomous pilot with no healing or no mana doses and an unaffordable reserve starts supply recovery. It uses the usual travel sight once it can afford the refill and prefers another reachable farm after a failed recovery. An existing portal return keeps its own safety checks.
+- `+readfinds` buys identification scrolls for gear still awaiting identification after ordinary sales and restocking. Loose scrolls and charges in an existing tome count toward the order. With this option the pilot skips speculative purchases of tomes and extra scrolls.
+- `+sellspares` requires `+andyfinish`. An autonomous Sorceress created by this campaign can sell equipped, identified magic rings and amulets that provide no modeled spell, defensive or resource benefits when short of one restock on her Andariel route. The permission survives game resets and excludes characters supplied by name. Ordinary pack sales come first. Each vendor receipt updates the remaining shortfall. Rare, set and unique jewelry is excluded.
+- `+fundreturn` requires `+sellspares`. In Normal, a ring or amulet whose only modeled benefit is extra mana can also fund a restock. The extra minor mana potions must restore more mana than that capacity over 54 full refills. The bot compares what it could buy by spending all current gold on mana with what it could buy after the sale and the full healing and portal order. It limits the comparison to missing doses and checks room for the whole order. Sale quotes can differ from the actual payout.
+- `+firstpass` requires `+routeadapt`. With Inner Cloister secured, take the direct route on the first approach through Catacombs 2. Still activate a reachable waypoint beside the route. Later entries use the usual detour decision.
+- `+returnprogress` requires `+andyfinish`. Count a gain in experience between urgent portals at the same Catacombs 4 landing as progress against the pack. Restart the local retry count at one. Rapid life loss still triggers a portal and immediate danger can still force an exit.
+- `+retryroute` remembers emergency escapes in the Normal monastery when the crossing was confirmed and an unsafe landing sent her back by waypoint. If two departures in the same area are within the emergency repeat distance, the next route through that area tries to avoid both sites. Visible threats get the first route slots. A new game clears the history.
+- `+roadprogress` applies the same experience check while crossing an area on the way to a farm or progression goal. It excludes the destination and trips to recover supplies. Three emergencies near the same spot without a confirmed gain still end the game.
+- `+impactstep` requires `+andyfinish`. In Catacombs 4, compare a proposed cast with the first movement command of each ranked retreat. Check stationary swings aimed at the player and incoming missile lanes. A step must avoid more recovery time than its round trip costs, introduce no new modeled melee contact and retain at least the same projected survival. This is a client forecast. Later turns, new attacks and future movement interruptions remain uncertain.
+- `+roadorder` ranks targets from Monastery Gate through Catacombs 3 by the harm they cause per second divided by the estimated seconds to reach and kill them. It uses the best learned bolt at close range, the ordinary 13-frame cast and one cast as the minimum cost. It keeps the preference for nearby resurrectors. The Den and Andariel's room use the ordinary target order.
+- `+salvage` lets the pilot take a short, checked step toward a valuable drop that cannot be picked up by a direct walk. It caps the quoted value at the gap to two restocks and the staff fund, prices travel and exposure, and checks each remaining leg against current collision, hazards and movement. Ordinary loot rules still decide what fits and what to pick up.
+- `+fundden` includes `+salvage` and widens the range of affordable vendor loot in the Blood Moor and Cold Plains. Before the Den reward, an autonomous Normal Sorceress through level three can trade an identified magic ring or amulet she just found for extra mana potions. The pilot reserves gold for a scroll and healing, counts only additional doses the shop can sell, and compares the gain to the mana capacity lost over repeated refills. Skill and defensive bonuses remain protected.
+- `+plainsfund` lets the pilot earn supplies beside the activated Cold Plains waypoint while the portal at the Den still stands. With no spare scroll, less than the opening mana reserve and too little to buy one mana potion, she searches once before riding to town. She stops when she can replace the scroll, has enough mana potions, exhausts the search or needs to recover. When even a full mana dose is missing before the crossing, the trip uses the build's regular player count. The Den retains its own setting.
+- `+denrecall` keeps last seen enemy positions and time spent searching for each missing monster when the Den sweep resumes. A fresh search checks the current monsters and plans its own route. Combat pauses suspend the timer. Failed routes retire the hint until a new sighting. A coverage reset, game change or player change discards the hints.
+- `+stockorder` keeps the build’s potion order during a funded `+leancarry` restock. It waits out the duplicate purchase window between identical requests. A short wallet still prioritizes the more depleted stock. This reproduces the order used in earlier route experiments.
+- `+returnpoint` counts the first setback after unlocking a deeper waypoint on the boss route as the first attempt from that waypoint. Both activations need evidence from waypoint history. A temporary ride refusal does not erase an unlock. Repeated losses on the same route retain the usual per-level retry limit. When that limit costs her a level of preparation, she prices the trip from usable waypoints and stops at the next level. Without an available waypoint she still plans how to acquire one.
+- `+passage` checks whether a running Sorceress can keep her current trip waypoint or get around a blocker with one extra move before paying for a stationary cast. It uses the melee model for one cast interval, includes nearby hostiles across open borders, skips active ground and missile hazards, and spends up to 1.5 ms of remaining planning time. The native path must have one remaining waypoint matching the checked goal. A clear run owns that tick. Continuation requires fresh progress and a new direct check. A diversion also requires an exact movement receipt. Losing proof releases control to the ordinary controller without canceling native movement. The trip reassesses the onward route from the actual position.
+- `+marshp1` requests one player after the Den on the Black Marsh, Tamoe Highland and Monastery Gate through Catacombs 4 route. Dark Wood and side areas such as the Tower keep the ordinary policy. A switch waits for a quiet, ready frame and affects new spawns. Earlier switches can reduce the XP available before the boss.
+- `+waypointproof` retires a stable set of nine failed waypoint approaches. A clear missile ray through a nearby closed door leaves the mover in charge of opening it. An exhausted approach can resume at click range once the door clears.
+- `+transitowner` lets an accepted retreat continue during travel, waypoint approach and an outbound farm trip while consecutive motion observations prove progress and the leg stays clear of ground hazards. Combat and urgent actions retain priority. A pending interaction keeps its own owner.
+- `+recoveryclock` excludes consecutive observations of uninterruptible player hit recovery from the tactical no-progress clock. It requires the same accepted movement request, game, player and area. Request expiry, plan age, action pacing and refusal handling keep their original deadlines.
+- `+andyfinish+guardcast` clears enemies around the current casting position while Andariel can reach it within one modeled cast. An enemy still takes priority over the boss if it is in spell range or could close within two casts. Distant enemies remain in the usual threat and missile checks. Once Andariel falls behind, the ordinary room clearance rules resume.
+- `+andyfinish+clearfire` lets the combat scorer consider Fire Bolt against Andariel beyond seven subtiles and inside the existing 30-subtile engagement radius. It requires a clear line of sight, no other visible hostile within 16 subtiles of the player, and the usual mana and movement checks. A winning long shot rechecks the positions, encounter, and firing line before dispatch. The `clearfire: started` log records a client cast start. Another long shot from the same cell at the same boss cell requires a drop in displayed life since the previous long shot. Ordinary close-range casts remain available. A moving target or an intervening actor can still spoil the shot.
+- `+andyfinish+bosscontactreturn` considers an immediate escape from melee contact after a confirmed portal return to Andariel. It requires the temporary return state, no other nearby hostile, a checked improvement in risk and a fresh movement receipt. Either arm can run independently.
+- Town services use Charsi's repair-all quote before walking to her and again at the counter. They compare it with the latest confirmed funds and check the quoted durability targets and debit after a repair. Ordinary visits keep their old behavior when the quote is unavailable. `+repairvalue` also waits longer to repair plain armor, reserves the cost of a replacement portal scroll when needed, and estimates prices at a visible smith on older DLLs.
+
+The combat scorer assigns one HP of useful direct damage to an alive, attackable target reporting both zero life and zero percent against a positive maximum. This keeps a finishing shot available after a portal return. Static Field still uses the reported fraction. Only observed death and refreshed quest records establish completion.
+
 ## Examples
 
+- `oog/autopilot.lua` + `game/pilot.lua` run the standalone Normal Act I sorceress campaign. The pilot creates a character, re-enters it after routine resets, and saves and stops after confirmed Andariel quest credit. Launch from the game folder with `Game.exe -w -oogscript scripts\oog\autopilot.lua -gamescript scripts\game\pilot.lua` (add `-headless 1 -ns` for headless runs). A menu wrapper can set `store.set('character', name)` in the same process before loading `oog/autopilot.lua` to select a visible existing save. Terminal status and detail go to `campaign.result`, `campaign.detail`, and `lua.log`. After a supply failure on the boss route, the pilot can rebuild its reserve from a known waypoint before retrying.
+- `oog/speedrun.lua` + `game/pilot.lua` select the experimental Normal Act I speed profile. Launch with `Game.exe -w -oogscript scripts\oog\speedrun.lua -gamescript scripts\game\pilot.lua` (add `-headless 1 -ns` for headless runs). The target is 99% verified clears under 30 minutes of game time from a fresh character's first playable frame through saved Andariel credit, with the Den reward proved along the way. Success still varies with the seed.
+  The `sprint` build commits to Charged Bolt through respec: five points in Charged Bolt (levels 2 to 5 plus the Den reward), Frost Nova at level 6, Charged Bolt 6 at level 7, Static Field at level 8, then Charged Bolt onward. The profile starts the Blood Moor at eight players and spawns the Den at seven. After Den credit, `+plainsxp` requests two players on the early route through Underground Passage level 1 while below level six. It requests one player once the character reaches level six or leaves those areas, and during supply shortages and boss progression. It uses `+readfinds` to buy identification scrolls only as needed, `+plainsfund` for underfunded crossings to the Cold Plains and `+roadprogress` to recognize kills between emergency returns on the way to the next area. It levels forward toward Catacombs 2 with sufficient supplies and opens boss progression at level eight once Static Field is learned. It carries extra stamina potions on the road, can pass waypoints that require a detour, and checks recovery supplies before leaving town. In the final room it can lure through the gate, clear companions and time attacks against Andariel. The ordinary campaign launcher is unchanged. An explicit `act1.build` supplied before loading takes precedence. To replay the previous level-ten speed profile, set that key to `level12+earlyandy+andyfinish+flowcombat+bossroute+shortreturn+bossretreat`.
+  Before the Den it can sell a verified new find to fund mana. From Monastery Gate through Catacombs 3 it weighs how much incoming damage each second of attacking a target could prevent. With Inner Cloister available, it can pass a distant Catacombs 2 waypoint on the first approach. In the final room it compares the next cast with a dodge, remembers progress at repeated emergency portals and weighs the risk of returning through the portal. For comparable runs leave **Tweak Drops for Solo** and map regeneration off. The launcher leaves both Charon settings alone.
 - `oog/create_character.lua` creates a single player character with a random
   name and enters the game. It publishes the name as store `character`.
 - `game/clear_blood_moor.lua` walks from the Rogue Encampment into the Blood
@@ -1717,8 +2130,18 @@ discarded without claiming receipt so it does not block fresh supplies.
 A short, straight loot approach may
 precede combat only while the player, item and corridor remain unthreatened;
 new melee pressure or ranged fire returns control to combat on the next tick.
-A fresh safe drop already in reach keeps loot ownership during the shared
-500 ms pickup pacing; missing, unsafe, pending or refused drops still yield.
+A fresh safe drop already in reach keeps loot ownership while a previous pickup
+settles. Confirmation in the player's inventory lets another pickup proceed on
+the next frame. Without confirmation the shared guard lasts 500 ms. Missing,
+unsafe, pending or refused drops still yield.
+
+The pilot's opt-in `+reachloot` arm also considers already-wanted drops at
+more than three and at most four subtiles for a routine grab. The closer
+radius has priority. Outside it, the nearest drop that passes the live
+`act.pickup_in_reach` gate can be requested without an approach. The optional
+scan gives way to reactive control when its frame deadline expires or more
+than eight outer drops qualify for consideration. Hosts without the binding
+keep the three-subtile grab radius.
 Recovery's six-potion target counts carried mana/rejuvenations. Cash reaching
 the target triggers shopping, and a recovery destination is reconsidered if
 the carried reserve falls below two while travelling.
@@ -1783,11 +2206,26 @@ with a fresh scroll when available, preserving the fight without a long exposed
 run. Pending casts wait for the portal before retrying or using the old one.
 Portal approach requests and entry retries have separate cooldowns, so arriving
 within interaction range permits the first click without waiting on movement.
+For 75 frames after crossing, the client rejects town portal clicks. If
+repeating the observed two-second burst would kill the character, the pilot
+applies its normal burst exit during this lockout even in a boss fight.
+It rechecks the risk while waiting for an already-open portal.
 Before entering a portal to town, the campaign records reachable enemies within
 five subtiles of its field endpoint. Two ordinary enemies, any elite, or ground fire mark the
 return unsafe. After restocking, a known progression waypoint replaces that
 return in the same game, preserving cleared areas. Safe returns and returns
 without a suitable waypoint keep using the portal.
+
+The pilot's optional `returnrisk` arm requires `shortreturn`. When Andariel
+has company, it estimates the damage from enemies loaded around the portal
+during the next crossing lockout. It considers a direct return only after a
+one-frame departure, with confirmed ownership and destination, healing
+and a spare crossing available. Nearby elite companions, resurrectors and
+ground fire rule out the shortcut. Another attempt requires observed
+experience gain or lower life on the same boss. A failed crossing preserves
+the previous record. The estimate assumes uninterrupted pursuit from the
+departure positions. The returned player may encounter different threats.
+
 Boss approach keeps an immediate blocker until it dies or leaves the personal
 space radius, then resumes boss focus. Target changes preserve an active escape
 from pressure; a boss already in close range keeps focus while escape decisions

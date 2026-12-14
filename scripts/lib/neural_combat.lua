@@ -55,7 +55,8 @@ local STRIKE_CLEAR = 0.2 -- ...or until the exposure has dropped below this
 -- before, and the survival rules decide when to leave.
 local DUEL_FLOOR = 0.6
 local FAR_LETHAL = 0.2 -- an approach whose end would cost this much is traded for one that ends at casting range
-local CAST_S, SWING_S = 0.55, 0.7 -- one spell or weapon animation, for comparing damage rates
+local CAST_S, SWING_S = 0.55, 0.7 -- fallback spell duration and weapon duration, in seconds
+local ORDINARY_CAST = {[36]=true,[38]=true,[42]=true,[44]=true,[48]=true} -- supported combat skills in game.cast_animation
 local MELEE_FULL, MELEE_REACH = 2, 9 -- a melee monster threatens fully this close, not at all this far
 local RANGED_SHARE = 0.5 -- a shooter in sight threatens wherever we stand (value.far_share has each kind's)
 local NOVA_REACH, CLOSE = 7, 4.5 -- Frost Nova's reach; monsters this near are in our face
@@ -195,7 +196,7 @@ local BOLTS = {
 --          its fan is not cast, unless what arrives would kill: past six and
 --          a half subtiles it is a third of a Fire Bolt for more mana
 local LANDING = { point = 1.6, flush = 0.85, mid = 0.47, near = 0.78, from = 5.5, fall = 0.22, least = 0.15, worth = 0.2 }
-local function landed(entry,d)
+function neural.volley_landing(entry,d)
   if not entry.spread then return 1 end
   if d<=LANDING.point then return LANDING.flush end
   return math.min(LANDING.mid,math.min(1,entry.spread/math.max(d,0.1))
@@ -249,11 +250,22 @@ function neural.beside(known, target)
   for _, entry in ipairs(BOLTS) do
     local s = known and known[entry.name]
     if s and (s.level or 0) > 0 then
-      local total = (entry.count and entry.count(s.level) or 1) * value.cast_damage(s, target) * (entry.spread and 0.85 or 1)
+      local total = (entry.count and entry.count(s.level) or 1) * value.cast_damage(s, target) * (entry.spread and LANDING.flush or 1)
       if total > best then best, mana = total, s.mana or 0 end
     end
   end
   return best, mana
+end
+
+-- A common estimate for comparing targets, independent of which one has
+-- the current route. The controller still plans the actual move and cast.
+local BASE_CAST = 13 / 25 -- ordinary Sorceress cast with no faster cast rate
+function neural.clear_seconds(known, me, unit)
+  local damage = neural.beside(known, unit)
+  if damage <= 0 then return end
+  local life = value.life(unit) * (unit.life_percent or 100) / 100
+  local approach = math.max(0, world.distance(me, unit) - LANDING.point) / KITE.run
+  return BASE_CAST * math.max(1, life / damage) + approach
 end
 
 -- The same for one bolt at a level she may not have yet: what lib/gear asks
@@ -285,15 +297,216 @@ local function can_chill(unit)
 end
 -- The programmed network, with the residual a training run names in the
 -- store (`train.residual`, lib/residual.lua) and nothing otherwise.
-function neural.new()
+function neural.new(alternate, additional)
   local spec=store and store.get and store.get('train.residual') or nil
-  local played,_,label=residual.apply(weights,spec)
+  local source=alternate or weights
+  local played,_,label=residual.apply(source,spec)
   if played~=weights then print('neural: playing '..label) end
-  local s=scorer.new(played,FEATURES)
+  local features=FEATURES
+  if additional then
+    features={unpack(FEATURES)}
+    for _,name in ipairs(additional) do features[#features+1]=name end
+  end
+  local s=scorer.new(played,features)
   return setmetatable({scorer=s,model=s.model,version=label,nova_at=-NOVA_MS,stance=stance_lib.new(RATION)},neural)
 end
 
 -- Only the straight prefix that follow_plan can dispatch is evidence for the next action.
+local function coordinate_frame(frame)
+  if charon.client_frame then return charon.client_frame() end
+  return frame
+end
+
+-- This pose comes from the loaded actor's ordinary walk/run path. Use its
+-- held step for a contact scenario through one cast, with no inferred pace.
+local function pursuit_step(me,id,class_id,frame)
+  if not id or not game.monster_motion or not charon.game_id then return end
+  local native=coordinate_frame(frame)
+  local motion=game.monster_motion(id,1)
+  if not motion or motion.frame~=native or motion.game_id~=charon.game_id() or motion.id~=id
+    or motion.class_id~=class_id or motion.area~=me.area or not motion.active
+    or (motion.mode~=2 and motion.mode~=15) or motion.velocity<=0
+    or not map.line_of_sight(me.x,me.y,motion.x,motion.y) then return end
+  -- Fixed-point step components before the path can snap, turn, or collide.
+  local q=math.floor(motion.velocity*(motion.step_scale>0 and motion.step_scale or 1024)/64)
+  local dx=math.floor(motion.direction_x4096*q/4096)/65536
+  local dy=math.floor(motion.direction_y4096*q/4096)/65536
+  if (me.x-motion.x)*dx+(me.y-motion.y)*dy>0 then
+    motion.step_x,motion.step_y=dx,dy
+    return motion
+  end
+end
+
+local function boss_pursuit(c,me,frame)
+  if c.boss_spacing_frame==frame and me.area==37 then return pursuit_step(me,c.boss_spacing_id,156,frame) end
+end
+
+local function spacing_escape(me,boss,cast,spot)
+  if not boss or not ORDINARY_CAST[cast.skill.id] then return false end
+  local distance=world.distance(me,boss)
+  if distance<=KITE.contact or world.distance({x=spot.x+0.5,y=spot.y+0.5},boss)<=distance then return false end
+  local x,y=me.x-boss.x,me.y-boss.y
+  local dx,dy=boss.step_x,boss.step_y
+  local passes=math.min(cast.seconds*25,(x*dx+y*dy)/(dx*dx+dy*dy))
+  return (x-dx*passes)^2+(y-dy*passes)^2<=KITE.contact^2
+end
+
+local function near_boss_company(c,me,boss_id,units)
+  for _,unit in ipairs(units or c:monsters()) do
+    if unit.id~=boss_id and world.hostile(unit) and unit.x and world.distance(me,unit)<=16 then return true end
+  end
+end
+
+-- Fire Bolt travels straight. In a duel the seven-subtile approach can
+-- cost a whole cast and bring the sorceress into melee. Use the same
+-- encounter envelope as the boss state. A clear ray does not prove a hit.
+local function clear_fire(c,me,target,distance,prior)
+  if me.area==37 and target.area==me.area and target.class_id==156 and c.boss_last~=target.id
+    and distance<30 and world.hostile(target) and not near_boss_company(c,me,target.id) then
+    -- A started cast proves neither a hit nor a kill, even at a displayed 0%.
+    -- Reopen that long shot on a changed ray or observed life progress.
+    local game_id=charon.game_id()
+    if prior and prior.game==game_id and prior.player==me.id and prior.id==target.id
+      and math.floor(me.x)==math.floor(prior.x) and math.floor(me.y)==math.floor(prior.y)
+      and math.floor(target.x)==math.floor(prior.tx) and math.floor(target.y)==math.floor(prior.ty)
+      and not (target.life_percent and prior.hp and target.life_percent<prior.hp) then return end
+    return {game=game_id,player=me.id,id=target.id,x=me.x,y=me.y,tx=target.x,ty=target.y,
+      hp=target.life_percent,distance=distance}
+  end
+end
+
+local function clear_fire_current(c,shot,me,target,frame)
+  if charon.game_id()~=shot.game or not act.ready() or c.boss_last==target.id then return false end
+  local player,boss=game.me(),game.unit('monster',target.id)
+  if not player or player.id~=me.id or not player.alive or player.area~=37 or player.x~=shot.x or player.y~=shot.y
+    or not boss or boss.id~=target.id or boss.class_id~=156 or boss.area~=37 or not world.hostile(boss)
+    or boss.x~=shot.tx or boss.y~=shot.ty then return false end
+  return not near_boss_company(c,player,boss.id,game.units('monster'))
+    and map.line_of_sight(player.x,player.y,boss.x,boss.y) and charon.frame()==frame and charon.game_id()==shot.game
+end
+
+-- Only a sent, reconciled Andariel return grants the state-102 window.
+local function boss_reentry_contact(c,me,target,frame)
+  local returned=c.boss_contact_return
+  if not returned or not target or target.id~=returned.boss or c.boss_last==returned.boss or me.area~=37 or me.size_x~=2
+    or returned.player~=me.id or returned.game~=charon.game_id()
+    or frame<returned.frame or frame-returned.frame>=75 or not game.state('player',me.id,102) then return end
+  local boss=game.unit('monster',returned.boss)
+  if not boss or boss.id~=returned.boss or boss.class_id~=156 or boss.area~=me.area or boss.size_x~=3
+    or not boss.x or not world.hostile(boss) or near_boss_company(c,me,boss.id)
+    or not map.line_of_sight(me.x,me.y,boss.x,boss.y) then return end
+  -- Native short-distance table for size 3 vs size 2 and Andariel's
+  -- MeleeRng 0 with the ordinary monster hit extension of 3.
+  local dx=math.abs(math.floor(me.x)-math.floor(boss.x))
+  local dy=math.abs(math.floor(me.y)-math.floor(boss.y))
+  local major,minor=math.max(dx,dy),math.min(dx,dy)
+  if major<=4 or (major==5 and minor<=3) then return boss end
+end
+
+local function farther_from(me,spot,boss)
+  return world.distance({x=spot.x+0.5,y=spot.y+0.5},boss)>world.distance(me,boss)
+end
+
+local function action_marker(id)
+  local timing=game.cast_animation(id)
+  local lock=timing and timing.client_passes
+  if not lock or lock<1 or not timing.markers or not timing.speed256 or timing.speed256<=0 then return end
+  local release
+  for _,marker in ipairs(timing.markers) do
+    if marker.kind==1 then
+      if release then return end -- one ordinary action marker
+      release=math.ceil(marker.frame*256/timing.speed256)
+    end
+  end
+  if release and release>=1 and release<=lock then return release,lock end
+end
+
+-- Offer an early request only if Andariel will already be in the ordinary
+-- firing envelope at the animation marker, on one held row or column.
+local function early_fire(c,me,target,frame,range)
+  if not target or target.id~=c.boss_spacing_id or target.class_id~=156 or target.area~=me.area
+    or not world.hostile(target) or target.size_x~=3 or me.size_x~=2
+    or me.mode~=1 or not game.motion or not game.cast_animation or not map.line_clear
+    or not c:ground_clear(me) or #(c.missile_lanes or {})>0 then return end
+  if near_boss_company(c,me,target.id) then return end
+  local boss=boss_pursuit(c,me,frame)
+  local point=boss and boss.points and boss.points[1]
+  if not point then return end
+  local motion=game.motion()
+  if not motion or motion.frame~=boss.frame or motion.game_id~=boss.game_id or motion.player_id~=me.id
+    or motion.area~=me.area or motion.mode~=me.mode or motion.active~=false
+    or motion.pending_action~=0 or motion.queued_action~=0 then return end
+  local step,along,goal
+  if boss.step_y==0 and math.floor(boss.y)==math.floor(me.y) and point.y==math.floor(me.y) then
+    step,along,goal=boss.step_x,boss.x,point.x
+  elseif boss.step_x==0 and math.floor(boss.x)==math.floor(me.x) and point.x==math.floor(me.x) then
+    step,along,goal=boss.step_y,boss.y,point.y
+  else return end
+  local release,lock=action_marker(36)
+  if not release then return end
+  -- Stop before entering the waypoint cell; path snapping can change the step.
+  local entry=step>0 and goal or goal+1
+  if (entry-along)/step<=lock then return end
+  local x,y=me.x-boss.x,me.y-boss.y
+  local dx,dy=boss.step_x,boss.step_y
+  local closest=(x*dx+y*dy)/(dx*dx+dy*dy)
+  local distance,at_marker=world.distance(me,boss),math.sqrt((x-dx*release)^2+(y-dy*release)^2)
+  if distance<=range or at_marker>range or closest<=lock then return end
+  local end_x,end_y=boss.x+dx*lock,boss.y+dy*lock
+  -- MonStats2 Andariel (SizeX 3, MeleeRng 0), Sorceress SizeX 2. On one
+  -- axis the native short-range distance is 3 at five cells and 5 at
+  -- six. The ordinary monster hit comparison includes extension 3 (<=4).
+  local cells=math.abs(math.floor(end_x)-math.floor(me.x))+math.abs(math.floor(end_y)-math.floor(me.y))
+  if cells<=5 then return end
+  if not map.line_clear(boss.x,boss.y,end_x,end_y,true)
+    or not map.line_of_sight(me.x,me.y,boss.x+dx*release,boss.y+dy*release) then return end
+  return {boss=boss,point=point,x=me.x,y=me.y,range=range,distance=distance,at_marker=at_marker,release=release,lock=lock}
+end
+
+-- Hold only through the current straight segment, before the client can
+-- turn or snap at the next waypoint. Recheck the segment on the next frame.
+local function pursuit_crossing(c,me,target,frame,shot)
+  if not map.line_clear or not c:ground_clear(me) or #(c.missile_lanes or {})>0 then return end
+  local boss=boss_pursuit(c,me,frame)
+  local point=boss and boss.points and boss.points[1]
+  if not point or boss.id~=target.id then return end
+  local x,y=me.x,me.y
+  if me.mode~=1 then
+    if me.mode~=2 and me.mode~=3 and me.mode~=6 then return end
+    local motion=game.motion and game.motion()
+    local cell_x,cell_y=math.floor(x),math.floor(y)
+    if not motion or motion.frame~=boss.frame or motion.game_id~=boss.game_id or motion.player_id~=me.id
+      or motion.area~=me.area or motion.mode~=me.mode or not motion.active or motion.target_token_present~=false
+      or motion.path_target or motion.pending_action~=0 or motion.queued_action~=0
+      or motion.target_x~=cell_x or motion.target_y~=cell_y or motion.end_x~=cell_x or motion.end_y~=cell_y
+      or motion.goal_x~=cell_x or motion.goal_y~=cell_y
+      or motion.waypoint_x~=cell_x or motion.waypoint_y~=cell_y then return end
+    -- Check the firing geometry at the endpoint of the almost-finished step.
+    x,y=cell_x+0.5,cell_y+0.5
+  end
+  if not map.line_clear(x,y,boss.x,boss.y,true) then return end
+  local vx,vy=boss.step_x,boss.step_y
+  local speed2=vx*vx+vy*vy
+  local wx,wy=point.x+0.5-boss.x,point.y+0.5-boss.y
+  local extent=(wx*vx+wy*vy)/speed2
+  local frames=math.min(math.ceil(extent)-1,math.floor(shot.seconds*25+1e-6))
+  local present=(boss.x-x)^2+(boss.y-y)^2
+  if present<=shot.range^2 then return end
+  for pass=1,frames do
+    local px,py=boss.x+pass*vx,boss.y+pass*vy
+    local d2=(px-x)^2+(py-y)^2
+    if d2<=shot.range^2 then
+      if d2>KITE.contact^2 and map.line_clear(boss.x,boss.y,px,py,true)
+        and map.line_of_sight(x,y,px,py) and c:ground_clear(me,{x=x,y=y}) then
+        return pass,boss.game_id
+      end
+      return
+    end
+    if d2>=present then return end
+    present=d2
+  end
+end
+
 local function assess_escape(c,me,options,spot,anchor_x,anchor_y)
   if not spot or not spot.found then return nil end
   local x,y=math.floor(me.x),math.floor(me.y)
@@ -303,17 +516,58 @@ local function assess_escape(c,me,options,spot,anchor_x,anchor_y)
     for i,p in ipairs(spot.path) do
       if p.x==x and p.y==y then start=i+1; break end
     end
-    if not start then return nil end
+    if not start then
+      if not options.coordinate_footprint then return nil end
+      -- A step sideways can still leave the first waypoint adjacent. Test
+      -- that exact leg from her current cell before discarding the route.
+      start=1
+    end
   end
   local _, last, first=c.tactical_leg(me,spot.path,start)
-  if not last then return nil end
+  if not last then return nil,'no_step' end
+  if options.coordinate_footprint and last-first+1>4 then return nil,'not_adjacent' end
   local path={}
   for i=first,math.min(first+3,last) do
     path[#path+1]=spot.path[i]
   end
-  local checked=map.evaluate_safe_leg(options,path)
+  local checked,reason=map.evaluate_safe_leg(options,path)
+  if checked and options.coordinate_footprint and not checked.coordinate_footprint then return nil,'footprint_unavailable' end
   if checked then checked.options=options end
-  return checked
+  return checked,reason,first
+end
+
+-- Flowcombat checks the actual dispatched prefix of the incumbent escape.
+-- If it is obstructed, one local search can find a different first direction.
+local function coordinate_escape(self,c,me,options,escape,prefix_only)
+  if not escape or not escape.found or not map.evaluate_safe_leg or not charon.game_id or #options.threats>256 then return escape end
+  local x,y=math.floor(me.x),math.floor(me.y)
+  -- There is no coordinate request to validate once she occupies the destination.
+  if escape.x==x and escape.y==y then return escape end
+  local deadline=self.forecast_deadline
+  if deadline and charon.wall()>=deadline then return escape end
+  local search={}
+  for key,value in pairs(options) do search[key]=value end
+  search.coordinate_footprint=true
+  search.radius=12 -- the pilot's local contact window
+  local anchor_x=escape.anchor_x or math.floor(self.route_from.x)
+  local anchor_y=escape.anchor_y or math.floor(self.route_from.y)
+  local checked,reason=assess_escape(c,me,search,escape,anchor_x,anchor_y)
+  if checked then return escape,{options=search,anchor_x=anchor_x,anchor_y=anchor_y,
+    capture_frame=checked.capture_frame,map_revision=checked.map_revision,game_id=checked.game_id},checked end
+  if prefix_only then return escape end
+  if reason=='stale' or reason=='not_in_game' then return {found=false,missile_here=escape.missile_here} end
+  -- Missing intermediate cells leave the native coordinate route unresolved.
+  -- Only observed collision or fire warrants replacing the incumbent here.
+  if reason~='blocked' and reason~='hazard' then
+    return escape
+  end
+  if not deadline or charon.wall()<deadline then
+    local alternate=map.safe_spot(search)
+    checked=assess_escape(c,me,search,alternate,x,y)
+    if checked then return alternate,{options=search,anchor_x=x,anchor_y=y,
+      capture_frame=checked.capture_frame,map_revision=checked.map_revision,game_id=checked.game_id},checked end
+  end
+  return {found=false,missile_here=escape.missile_here}
 end
 
 function neural:cancel_escape()
@@ -345,13 +599,14 @@ end
 
 -- Two short native routes give the scorer an escape and a useful firing position.
 -- Cache only their geometry/metrics; legal actions and fire checks are rebuilt every tick.
-function neural:routes(c,me,target,range,heading)
+function neural:routes(c,me,target,range,heading,for_dispatch,reentry)
   local key = tostring(me.area)..':'..tostring(target and target.id)..':'..tostring(range)
   -- (Rated by the life she would lose, the walk included: see
   -- Pathing::FindSafeSpot. A monster's own body is all that is closed.)
   local options={threats=c:threats(me),missiles=c.missile_lanes,hazards=c.ground_hazards,
     radius=self.deferred_escape and KITE.near or KITE.window,occupied=1,clearance=1,lead=0.5,risk=true,pace=KITE.pace,
-    heading=heading,heading_weight=heading and ONWARD or nil}
+    heading=heading,progress_goal=not heading and c.route_goal or nil,
+    heading_weight=(heading or c.route_goal) and ONWARD or nil}
   local aimed
   if self.route_area~=me.area or not self.route_from or now()-(self.route_at or 0)>=SEARCH_MS
     or world.distance(me,self.route_from)>=1 then
@@ -383,6 +638,14 @@ function neural:routes(c,me,target,range,heading)
       escape={found=false,missile_here=escape.missile_here}
     end
   end
+  local coordinate,reentry_leg
+  if self.coordinate_footprint and for_dispatch then
+    escape,coordinate,reentry_leg=coordinate_escape(self,c,me,options,escape)
+  elseif reentry then
+    local _,_,leg=coordinate_escape(self,c,me,options,escape,true)
+    reentry_leg=leg
+  end
+  if not reentry then reentry_leg=nil end
   -- Global missile checks and the fight in the same tick share the escape
   -- query; a target-less check must not discard the cached approach.
   if target and self.route_key~=key then
@@ -422,10 +685,10 @@ function neural:routes(c,me,target,range,heading)
     end
   end
   if self.deferred_detours and target and self.detour_route_key==key then
-    return escape,self:request_detour(me,target,range) or self.approach
+    return escape,self:request_detour(me,target,range) or self.approach,coordinate,reentry_leg
   end
   if self.deferred_detours and target then self:cancel_detour() end
-  return escape,target and self.approach or nil
+  return escape,target and self.approach or nil,coordinate,reentry_leg
 end
 
 -- (How far the searches around her look: `KITE.window` for a way out, sixty
@@ -584,6 +847,24 @@ function KITE.pace_of(unit)
   return pace_of(unit.class_id)*value.quickened(unit)
 end
 
+-- Compare the live heading to a melee pursuer's expanding contact disk.
+-- Squared clearance at time t is (v²-w²)t² - 2bt + d²-r².
+function neural.outruns(me,unit,heading)
+  if unit.ranged or (me.mode~=2 and me.mode~=3) then return false end
+  local info=unit.class_id and value.monster(unit.class_id)
+  if not info or math.max(info.speed or 0,info.run or 0)<=0 then return false end
+  local v,w=me.mode==3 and KITE.run or KITE.walk,KITE.pace_of(unit)
+  local length=math.sqrt(heading.x^2+heading.y^2)
+  if w>=v or length==0 then return false end
+  local dx,dy=unit.x-me.x,unit.y-me.y
+  local along=(dx*heading.x+dy*heading.y)/length
+  local d2,r=dx*dx+dy*dy,KITE.contact
+  -- Already inside the disk, walk on only if the gap is opening faster than pursuit.
+  if d2<=r*r then return -v*along>w*math.sqrt(d2) end
+  local b=v*along+w*r
+  return b<=0 or b*b<(d2-r*r)*(v*v-w*w)
+end
+
 -- Where a monster's blows count on the map of what each subtile costs her
 -- (combat:threats): whole within contact, gone where it cannot get to her
 -- while she makes one cast. For a Tainted, at 7 subtiles a second, that is
@@ -596,15 +877,62 @@ function neural.blows(unit)
   return KITE.contact,KITE.contact+KITE.pace_of(unit)*KITE.strike
 end
 
+-- For the pilot's short running diversion. Use the same pace, reach and
+-- commitment interval as the comparison against pursuing a melee target.
+function neural.passage_motion()
+  return KITE.run,KITE.strike
+end
+
+function neural.passage_obstacle(unit)
+  return KITE.contact,KITE.pace_of(unit)
+end
+
 -- How far a monster moving at `speed` keeps up with her: 0 when a step away
 -- sheds it, 1 when no step does (see KITE.slow and KITE.fast).
 function KITE.keeps(speed)
   return clip((speed/KITE.pace-KITE.slow)/(KITE.fast-KITE.slow))
 end
 
--- Her own pace this tick: running, or walking for want of stamina.
-function KITE.tick()
-  KITE.pace=stamina.walking() and KITE.walk or KITE.run
+-- Price the gait that the next coordinate request would use. Ranking does
+-- not commit it, since a spell or another action may win instead.
+function KITE.tick(self,me)
+  local pace=stamina.walk(me,true) and KITE.walk or KITE.run
+  if self.movement_pace and self.movement_pace~=pace then
+    -- These results used the old travel time to choose their destination.
+    self.route_from,self.far_from,self.trade_from,self.kite_from,self.aim_from=nil,nil,nil,nil,nil
+    self.aim_goal=nil
+    self:cancel_escape()
+  end
+  self.movement_pace,KITE.pace=pace,pace
+end
+
+-- The Static Field radius test (1.14d, 0x56B94F) uses integer subtile
+-- positions. These poses are a forecast until the spell takes effect.
+local function static_in_range(at, unit, radius)
+  local dx=math.floor(at.x)-math.floor(unit.x)
+  local dy=math.floor(at.y)-math.floor(unit.y)
+  return dx*dx+dy*dy<=radius*radius
+end
+
+-- 1.14d runs player timers (0x541517/26) before monster timers
+-- (0x541535/47). At Static Field's marker the approaching monster has
+-- made one fewer advance. Only use a clear leg up to its first turn.
+local function field_entry(me,target,reach,frame)
+  if not game.cast_animation or not map.line_clear or not target or not world.hostile(target)
+    or target.area~=me.area or static_in_range(me,target,reach) then return end
+  local motion=pursuit_step(me,target.id,target.class_id,frame)
+  local end_cell=motion and motion.points and motion.points[1]
+  if not end_cell or motion.x~=target.x or motion.y~=target.y then return end
+  local release=action_marker(42)
+  if not release or release<=1 then return end
+  local advances=release-1
+  local dx,dy=motion.step_x*advances,motion.step_y*advances
+  local predicted={x=motion.x+dx,y=motion.y+dy}
+  if (end_cell.x+0.5-predicted.x)*dx+(end_cell.y+0.5-predicted.y)*dy<=0
+    or math.floor(predicted.x)==end_cell.x and math.floor(predicted.y)==end_cell.y
+    or not static_in_range(me,predicted,reach)
+    or not map.line_clear(motion.x,motion.y,predicted.x,predicted.y,true) then return end
+  return {x=predicted.x,y=predicted.y,frame=motion.frame,game=motion.game_id,release=release}
 end
 
 -- What each visible hostile would take from us per second, whether Nova would
@@ -772,10 +1100,13 @@ end
 --           a burst that ends under four tenths is a chicken.
 local TRADE = { radius = 16, stride = 2, safety = 1.5, floor = 0.3 }
 function neural:trade(c,me,target,near,best,range)
-  if self.trade_from and now()-(self.trade_at or 0)<SEARCH_MS and world.distance(me,self.trade_from)<1
-    and self.trade_target==target.id then return self.traded end
-  self.trade_at,self.trade_from,self.trade_target=now(),{x=me.x,y=me.y},target.id
   local skill,entry=best.skill,best.entry
+  local timing_skill=best.timing and skill.id
+  if self.trade_from and now()-(self.trade_at or 0)<SEARCH_MS and world.distance(me,self.trade_from)<1
+    and self.trade_target==target.id and self.trade_timing==best.timing
+    and self.trade_timing_skill==timing_skill then return self.traded end
+  self.trade_at,self.trade_from,self.trade_target=now(),{x=me.x,y=me.y},target.id
+  self.trade_timing,self.trade_timing_skill=best.timing,timing_skill
   local per=value.cast_damage(skill,target)
   local count=entry.count and entry.count(skill.level) or 1
   -- (A monster's life in points of the volley as it lands on the target:
@@ -790,7 +1121,7 @@ function neural:trade(c,me,target,near,best,range)
   local spend=me.life-TRADE.floor*me.max_life+math.min(supplies.life_points(me),POTION_BUDGET*me.max_life)
   self.traded=map.safe_spot{threats=c:threats(me),missiles=c.missile_lanes,hazards=c.ground_hazards,
     radius=TRADE.radius,occupied=1,clearance=1,lead=0,risk=true,pace=KITE.pace,stride=TRADE.stride,
-    targets=targets,volley={damage=count*per,seconds=CAST_S,range=range,spread=entry.spread or 0,
+    targets=targets,volley={damage=count*per,seconds=best.timing or CAST_S,range=range,spread=entry.spread or 0,
       near=LANDING.near,from=LANDING.from,fall=LANDING.fall,least=LANDING.least,
       pack_share=PACK_SHARE,pack_reach=PACK_REACH,fan_cos=FAN_COS},
     life=math.max(0,spend)/math.max(1,me.life),
@@ -895,12 +1226,150 @@ function neural:aim_spot(c,me,target,landing,worth,least,safe,floor)
   return nil
 end
 
-function neural:candidates(c,me,target,global,heading)
-  KITE.tick()
+-- Hold during a cast. For a move, follow only the straight leg the
+-- executor can actually request, then hold at its cell center. The host
+-- clips travel to the observed flight horizon and prices each lane once.
+local function missile_cost(c,me,lanes)
+  if not c.build.close_missile_exposure or #lanes==0 or not map.missile_loss then return end
+  local still=map.missile_loss(lanes,me.x,me.y)/MISSILE_LETHAL
+  local travel=(stamina.walk(me,true) and KITE.walk or KITE.run)*c.MISSILE_LEAD/1000
+  return function(spot)
+    local point=spot and spot.path and c.tactical_leg(me,spot.path)
+    if not point then return still end
+    local x,y=math.floor(point.x)+.5,math.floor(point.y)+.5
+    return map.missile_loss(lanes,me.x,me.y,x,y,travel)/MISSILE_LETHAL
+  end
+end
+
+-- Compare a cast with a retreat the controller already offered. Restoring
+-- a full pool is priced at 18 seconds here. Emergency visits took about 12
+-- seconds on the Catacombs checkpoints and usually restored part of a pool.
+-- Charge both legs of the detour. Do not assume an unobserved hit or use a
+-- landing beyond the first movement command to justify going there.
+local RECOVERY_SECONDS = 18
+local MARKER_LIMIT = 16 -- matches policy.melee_leg's strike count and frame bounds
+local WINDUP_REACH = 16 -- local stationary swings and a cast-length run fit in this window
+local function cast_strikes(c,me,lock,price)
+  local strikes={}
+  for _,u in ipairs(c:hostiles(me,WINDUP_REACH)) do
+    if u.mode==4 or u.mode==5 then
+      local source=forecast.melee_windup(me,u)
+      if source then
+        for _,marker in ipairs(source.pending) do
+          if marker.frame<=lock then
+            if #strikes==MARKER_LIMIT then return end
+            local pace=value.cadence(value.monster(u.class_id),u.mode,1)
+            if pace>0 then
+              strikes[#strikes+1]={x=math.floor(u.x),y=math.floor(u.y),size_x=u.size_x,
+                range=source.range,frames=marker.frame,seconds=math.min(3600,value.harm(u,me)/pace*price)}
+            end
+          end
+        end
+      end
+    end
+  end
+  return strikes
+end
+
+local function retreat_candidate(a,score)
+  return score and a.spot and (a.name=='escape' or a.name=='kite')
+end
+
+function neural:avoid_impact(c,me,actions,rows,scores,index)
+  local cast=actions[index]
+  local deadline=self.forecast_deadline
+  if not (cast and cast.attack and cast.skill and not cast.melee and me.size_x and me.life>0 and me.max_life>0)
+    or deadline and charon.wall()>=deadline then return index end
+  local offered=false
+  for i,a in ipairs(actions) do
+    if retreat_candidate(a,scores[i]) then offered=true; break end
+  end
+  if not offered then return index end
+  local price=RECOVERY_SECONDS/me.max_life
+  local lock=math.min(MARKER_LIMIT,math.ceil((cast.seconds or CAST_S)*25))
+  local strikes=cast_strikes(c,me,lock,price)
+  if not strikes then return index end
+  local lanes=c.missile_lanes or {}
+  local still=#lanes>0 and map.missile_loss(lanes,me.x,me.y) or 0
+  if #strikes==0 and still<=0 then return index end
+  local speed=stamina.walk(me,true) and KITE.walk or KITE.run
+  local risk=self.scorer:get(rows[index],'lethality_after')
+  local best,gain=index,0
+  for i,a in ipairs(actions) do
+    if deadline and charon.wall()>=deadline then return index end
+    if retreat_candidate(a,scores[i]) and self.scorer:get(rows[i],'lethality_after')<=risk
+      and route_legal(c,me,a.spot) then
+      local point=c.tactical_leg(me,a.spot.path)
+      if point then
+        local x,y=math.floor(point.x),math.floor(point.y)
+        local hold,move,added=policy.melee_leg(me,strikes,speed,x,y)
+        local walking=#lanes>0 and map.missile_loss(lanes,me.x,me.y,x+.5,y+.5,speed*c.MISSILE_LEAD/1000) or 0
+        local relief=hold-move+(still-walking)*me.life*price
+        local cost=2*world.distance(me,point)/speed
+        if not added and relief-cost>gain then best,gain=i,relief-cost end
+      end
+    end
+  end
+  if best~=index then
+    print(string.format('impact: %s before %s, %d markers, %.3f lane loss, %.3fs saved',
+      actions[best].name,cast.name,#strikes,still,gain))
+  end
+  return best
+end
+
+function neural:candidates(c,me,target,global,heading,for_dispatch)
+  KITE.tick(self,me)
+  local landing_share = self.volley_landing
   local known=c:known_skills()
+  local cast_animation=c.build.cast_clock and game.cast_animation
+  local deadline=self.forecast_deadline
+  local timings
+  local function cast_timing(s)
+    -- known_skills returns only the character's own skills (native owner -1).
+    if not (cast_animation and s and ORDINARY_CAST[s.id]) then return nil end
+    timings=timings or {}
+    local id=s.id
+    if timings[id]==nil then
+      timings[id]=false
+      if not deadline or charon.wall()<deadline then
+        local snapshot=cast_animation(id)
+        local passes=snapshot and snapshot.client_passes
+        if type(passes)=='number' and passes>=1 and passes%1==0 and (not deadline or charon.wall()<deadline) then
+          timings[id]=passes/25
+        end
+      end
+    end
+    return timings[id] or nil
+  end
   local near=c:hostiles(me,16)
+  local reentry,pursuit,landing
+  local spacing=c.build.prefer_boss_spacing and c.boss_spacing_id and (not c.build.space_with_deferred_route
+    or c.deferred_boss_spacing_frame==charon.frame())
+  if for_dispatch and not global and (c.reentry_frame or spacing or c.boss_contact_return)
+    and now()>=(c.escape_retry_until or 0) and act.move_observed then
+    if c.reentry_frame and c.reentry_frame==charon.frame() then
+      for _,u in ipairs(near) do
+        if not value.shooter(u) and world.distance(me,u)<=KITE.contact then
+          reentry=true
+          break
+        end
+      end
+    end
+    if spacing and (not deadline or charon.wall()<deadline) then
+      pursuit=boss_pursuit(c,me,charon.frame())
+    end
+    if c.boss_contact_return and (not deadline or charon.wall()<deadline) then
+      landing=boss_reentry_contact(c,me,target,charon.frame())
+    end
+  end
   local distance=target and world.distance(me,target) or 0
-  local target_life=target and value.life(target)*(target.life_percent or 100)/100 or 0
+  local reported_life=target and value.life(target)*(target.life_percent or 100)/100 or 0
+  -- A live, attackable monster can read 0/32768 after a portal return.
+  -- Keep one HP of useful direct damage in that censored bin. Retain the
+  -- reported ratio for Static Field and leave hit chance and resistance alone.
+  local target_life=reported_life
+  if target and target.alive and target.attackable and target.life==0 and (target.max_life or 0)>0
+    and target.life_percent==0 then target_life=1 end
   -- A fanned volley also meets the target's neighbours and whatever stands
   -- between us and it: their life adds to what one cast can usefully remove,
   -- and the nearest of them is where the bolts start connecting.
@@ -946,17 +1415,29 @@ function neural:candidates(c,me,target,global,heading)
     end
     return on_target,on_others,count
   end
+  -- Target resistance and skill level are shared by all firing positions
+  -- considered in this decision. Re-read both on the next decision.
+  local bolt_damage_by_skill
+  local function bolt_damage(skill)
+    bolt_damage_by_skill=bolt_damage_by_skill or {}
+    local amount=bolt_damage_by_skill[skill]
+    if amount==nil then
+      amount=value.cast_damage(skill,target)
+      bolt_damage_by_skill[skill]=amount
+    end
+    return amount
+  end
   -- Expected damage of one volley from `d` subtiles: on the target, and in
   -- all. With `from` (where she would stand) and the paths known, by those.
   local function volley(entry,skill,d,discount,from)
-    local per=value.cast_damage(skill,target)
+    local per=bolt_damage(skill)
     local count=entry.count and entry.count(skill.level) or 1
     local hits,beside=aimed(entry,skill,from)
     if hits then
       local on_target=math.min(hits*per*AIM.trust*(discount or 1),target_life)
       return on_target,on_target+math.min(beside*per*AIM.trust,pack_life),hits,beside
     end
-    local share=landed(entry,d)
+    local share=landing_share(entry,d)
     local on_target=math.min(count*per*share*(discount or 1),target_life)
     if not entry.spread or pack==0 then return on_target,on_target end
     -- Bolts that miss the target still connect with the pack, from its nearest member on.
@@ -972,15 +1453,24 @@ function neural:candidates(c,me,target,global,heading)
     return on_target,on_target+math.max(0,math.min(count*per*connect-on_target,pack_life))
   end
   -- The learned bolt with the best damage rate from its ideal distance leads the build.
-  local best,has_spells
+  local best,has_spells,affordable
   if target then
     for _,entry in ipairs(BOLTS) do
       local s=known[entry.name]
       if s and s.level>0 then
         has_spells=true
         local _,total=volley(entry,s,entry.spread or entry.range)
-        if value.cast_damage(s,target)>0 and (not best or total>best.total) then
-          best={entry=entry,skill=s,total=total}
+        if bolt_damage(s)>0 then
+          local timing=not global and cast_timing(s) or nil
+          local rate=total/(timing or CAST_S)
+          local leads=not best or rate>best.rate
+          local ready=c.melee_ok and not global and distance<=entry.range and available(s,me)
+            and (not affordable or rate>affordable.rate)
+          if leads or ready then
+            local shot={entry=entry,skill=s,total=total,rate=rate,timing=timing}
+            if leads then best=shot end
+            if ready then affordable=shot end
+          end
         end
       end
     end
@@ -1037,6 +1527,11 @@ function neural:candidates(c,me,target,global,heading)
   end
   self.fenced=target and not afoot or false
   local melee=melee_allowed and afoot and (not company or spent and not elite(target))
+  -- Staff fallback against an elite pack or across a fence has no legal
+  -- swing. Use a cheaper shot already in range if no dose can pay for the
+  -- main attack. Ordinary restock and voluntary rationing still take priority.
+  if spent and c.melee_ok and not melee and affordable and supplies.mana()==0
+    and not (c.mana_coming and c:mana_coming(me)) then best=affordable end
   -- Stance is shared by every candidate: a dry or weaponless caster closes to
   -- contact, a caster with mana closes to where its volley connects.
   local weapon=melee and game.attack_damage and game.attack_damage()
@@ -1064,7 +1559,7 @@ function neural:candidates(c,me,target,global,heading)
   local ration=can_ration and self.stance:decide{potions=supplies.mana(),pool=me.mana/math.max(me.max_mana,1),
     saving=c.save_mana and true or false,blows=blows,pack=pack,
     harm=value.dps(target)*blows*SWING_S/math.max(me.life,1)} or false
-  local melee_stance=melee and (ration or not best or me.mana<best.skill.mana or swing/SWING_S>=best.total/CAST_S)
+  local melee_stance=melee and (ration or not best or me.mana<best.skill.mana or swing/SWING_S>=best.rate)
   local range=melee_stance and MELEE_CONTACT or best and best.entry.range or c.build.range
   -- Close to where the whole volley connects; single missiles only need their range.
   local firing_range=melee_stance and MELEE_CLOSE or best and best.entry.spread or math.max(2.5,range-0.5)
@@ -1092,32 +1587,49 @@ function neural:candidates(c,me,target,global,heading)
     -- the volley, as before.
     local pace=KITE.pace_of(target)
     local keeps=KITE.keeps(pace)
-    firing_range=math.max(fanned,(1-keeps)*(KITE.contact+pace*KITE.strike)+keeps*(fanned/SURE+closing*CAST_S))
+    local seconds=best.timing or CAST_S
+    firing_range=math.max(fanned,(1-keeps)*(KITE.contact+pace*(best.timing or KITE.strike))+keeps*(fanned/SURE+closing*seconds))
   end
   local shortage=ration or best and me.mana<best.skill.mana or false
   self.attack_mana=best and best.skill.mana or nil -- what the build's attack costs, for combat:dry
   -- How far she strikes from as she is, for combat:fight: a fanned volley from where it lands.
   self.reach=target and (fanned and fanned/SURE or range) or nil
   local sight=target and map.line_of_sight(me.x,me.y,target.x,target.y) or false
-  -- Best damage rate our legal attacks reach from `d` subtiles, sight assumed.
-  local function offense(d)
-    local rate=0
+  local function landing_distance(d,walk_seconds,cast_seconds)
+    if not walk_seconds then return d end
+    return math.min(d,math.max(fanned,d-closing*(walk_seconds+cast_seconds)))
+  end
+  -- Best attack rate, observed spell duration, swing flag and mana per action.
+  -- Evaluated at rest or after a walk, with sight assumed.
+  local function offense(d,walk_seconds)
+    local rate,timing,mana=0,nil,0
     if not shortage then
       for _,entry in ipairs(BOLTS) do
         local s=known[entry.name]
-        if available(s,me) and d<=entry.range then
-          local _,total=volley(entry,s,d)
-          rate=math.max(rate,total/CAST_S)
+        if available(s,me) then
+          local seconds=not global and cast_timing(s) or nil
+          local landed=landing_distance(d,walk_seconds,seconds or CAST_S)
+          if landed<=entry.range then
+            local _,total=volley(entry,s,landed)
+            local worth=total/(seconds or CAST_S)
+            if worth>rate then rate,timing,mana=worth,seconds,s.mana end
+          end
         end
       end
     end
-    if melee and d<=MELEE_CONTACT then rate=math.max(rate,swing/SWING_S) end
-    return rate
+    if melee and landing_distance(d,walk_seconds,CAST_S)<=MELEE_CONTACT and swing/SWING_S>rate then
+      return swing/SWING_S,nil,true,0
+    end
+    return rate,timing,false,mana
   end
   -- Every candidate's damage rate is judged against the best one on offer,
   -- including what the leading attack would reach from its ideal distance.
-  local best_rate=math.max(melee and swing/SWING_S or 0,best and not shortage and best.total/CAST_S or 0)
-  local escape,approach=self:routes(c,me,global and nil or target,firing_range,heading)
+  local best_rate=math.max(melee and swing/SWING_S or 0,best and not shortage and best.rate or 0)
+  -- A global dodge can use the target for defensive spells. Only a fight
+  -- can use an approach route or request a detour toward that target.
+  local route_target
+  if not global then route_target=target end
+  local escape,approach,coordinate,checked_escape=self:routes(c,me,route_target,firing_range,heading,for_dispatch,reentry or pursuit or landing)
   local here=escape or approach or {}
   -- Staff work walks up to its target. The safe-spot search will not end a
   -- route beside a monster, which left a dry sorceress waiting six subtiles
@@ -1142,11 +1654,15 @@ function neural:candidates(c,me,target,global,heading)
   -- A lane counts for what its missile would take from us: a Fallen Shaman's
   -- fireball is not worth a step, an arrow volley that halves our life is.
   local lanes=c.missile_lanes or {}
-  local harm=#lanes==0 and 1 or 0 -- danger without a known lane counts in full
-  for _,lane in ipairs(lanes) do
-    harm=math.max(harm,(lane.hit or me.life)/math.max(1,me.life)/MISSILE_LETHAL)
+  local lane_cost=missile_cost(c,me,lanes)
+  local harm=1 -- danger without a known lane counts in full
+  if not lane_cost and #lanes>0 then
+    harm=0
+    for _,lane in ipairs(lanes) do
+      harm=math.max(harm,(lane.hit or me.life)/math.max(1,me.life)/MISSILE_LETHAL)
+    end
+    harm=math.min(1,harm)
   end
-  harm=math.min(1,harm)
   local incoming=here.missile_here or 0
   local static=known['Static Field']
   local static_ok=available(static,me)
@@ -1176,6 +1692,12 @@ function neural:candidates(c,me,target,global,heading)
   -- they've spawned". See lib/value.)
   self.harder=1
   local exposed=lethality(threats,me,me.life)
+  local chilled_exposure
+  local function standing_exposure(chilled)
+    if not chilled then return exposed end
+    if not chilled_exposure then chilled_exposure=lethality(threats,me,me.life,true) end
+    return chilled_exposure
+  end
   -- Out of range, with the spot where the whole volley connects too dangerous
   -- to walk to, the leg on offer ends where the farthest bolts reach instead;
   -- closing in is a second step, taken or not once she can shoot. With only
@@ -1190,7 +1712,10 @@ function neural:candidates(c,me,target,global,heading)
   local kiting=not global and target and (not target.boss or shed) and (not melee_stance or company) and best~=nil
     and route_legal(c,me,escape) or false
   local function risk(at,lead,chilled)
-    if not kiting then return lethality(threats,at,me.life,chilled) end
+    if not kiting then
+      if at==me then return standing_exposure(chilled) end
+      return lethality(threats,at,me.life,chilled)
+    end
     local share=strike(threats,at,lead or 0,chilled)/math.max(1,me.life)
     return share/(1+share)
   end
@@ -1225,19 +1750,18 @@ function neural:candidates(c,me,target,global,heading)
   -- the last monsters for ten minutes with three healing potions in her
   -- belt, neither drinking (a potion heals more than she lacked) nor going
   -- in. Ten minutes cost more than the potions.
-  local budget=me.life+math.min(supplies.life_points(me),POTION_BUDGET*me.max_life)
-  local cast_mana=math.max(best and not melee_stance and best.skill.mana or 0,static_ok and static.mana or 0)
+  local budget=math.max(1,me.life+math.min(supplies.life_points(me),POTION_BUDGET*me.max_life))
   local mana_bank=me.mana+supplies.mana_points(me)
   -- Share of that budget left once the threats in reach are dead, fighting
   -- from `at` with the target `d` away: every melee monster in reach arrives,
-  -- each cast is the better of Static Field and the best volley, and a fight
-  -- that outlasts CLEAR_CASTS or the mana is not decided here. Also returns
+  -- each action uses the better damage of Static Field and the leading attack.
+  -- The existing action and mana limits still apply. Also returns
   -- the mana the fight takes.
   --
   -- Against packs with spells in hand this plan and the strike below were
   -- tried and withdrawn: every one of eighteen sudden losses of life in a
   -- run followed an attack they had allowed at an exposure of 0.3 or more.
-  local function outlast(at,d,purse)
+  local function outlast(at,d)
     if not (duel or staff) then return 0,0 end
     local rate,pool,in_static=0,0,0
     for _,t in ipairs(threats) do
@@ -1245,33 +1769,42 @@ function neural:candidates(c,me,target,global,heading)
       if t.ranged or reach<MELEE_REACH then
         rate=rate+t.dps*(t.stands_off and RANGED_SHARE or 1) -- what also strikes arrives like the rest
         pool=pool+t.life
-        if reach<=static_reach then in_static=in_static+t.static end
+        if static_ok and static_in_range(at,t,static_reach) then in_static=in_static+t.static end
       end
     end
     if rate<=0 then return 1,0 end
-    local volley_damage=offense(d)*CAST_S
-    local casts=0
+    local offense_rate,timing,staff_hit,hit_mana=offense(d)
+    local whole_swing=staff_hit and c.build.whole_staff_swings
+    local seconds=whole_swing and SWING_S or timing or CAST_S
+    local damage=whole_swing and swing or offense_rate*seconds
+    local actions,timing_delta,need=0,0,0
     while pool>1 do
       local field=in_static*STATIC_SHARE
-      local hit=math.min(volley_damage,pool)
-      if math.max(field,hit)<=0 or casts>=(staff and STAFF_BLOWS or CLEAR_CASTS) then return 0,0 end
+      local hit=math.min(damage,pool)
+      if math.max(field,hit)<=0 or actions>=(staff and STAFF_BLOWS or CLEAR_CASTS) then return 0,0 end
       if field>hit then
+        need=need+static.mana
         in_static,pool=in_static-field,pool-field
+        timing_delta=timing_delta+((cast_timing(static) or CAST_S)-CAST_S)
       else
+        need=need+hit_mana
         in_static,pool=in_static*(1-hit/pool),pool-hit
+        timing_delta=timing_delta+(seconds-CAST_S)
       end
-      casts=casts+1
+      actions=actions+1
     end
-    local need=casts*cast_mana
     if need>mana_bank then return 0,0 end
-    return clip(1-rate*casts*CAST_S*CLEAR_SLACK/math.max(1,purse or budget)),need
+    -- The same sequence now supplies damage, elapsed time and mana spent.
+    local loss=rate*(actions*CAST_S+timing_delta)*CLEAR_SLACK
+    local remaining=clip(1-loss/budget)
+    return remaining,need,remaining>0 and loss>=math.max(1,me.life)
   end
-  local stay,stay_mana=outlast(me,distance)
-  self.stay,self.stay_mana=stay,stay_mana
+  local stay,stay_mana,stay_needs_heal=outlast(me,distance)
+  self.stay,self.stay_mana,self.stay_budget=stay,stay_mana,budget
   local target_chill=target and distance<=NOVA_REACH and can_chill(target) and sight or false
   local priority=target and (elite(target) or value.is_resurrector(target)) and 1 or 0
   local actions={}
-  local function add(a)
+  local function describe(a)
     if a.spot then
       a.seconds=a.spot.travel_seconds
       if not a.seconds then
@@ -1289,13 +1822,18 @@ function neural:candidates(c,me,target,global,heading)
       -- What comes at her goes on coming while she walks and casts.
       local landed=from-beyond
       -- (Never farther than the spot itself: a step up beside it ends there.)
-      if fanned and closing>0 and landed<=range and (kiting or a.name=='approach') then
-        landed=math.min(landed,math.max(fanned,landed-closing*(a.seconds+CAST_S)))
+      local walking=fanned and closing>0 and landed<=range and (kiting or a.name=='approach') and a.seconds or nil
+      a.rate=0
+      if target and not global then
+        local rate,timing=offense(landed,walking)
+        a.rate=rate*math.max(0,HORIZON-a.seconds-beyond/KITE.pace)/HORIZON
+        a.cast_timing=timing
       end
-      a.rate=target and not global
-        and offense(landed)*math.max(0,HORIZON-a.seconds-beyond/KITE.pace)/HORIZON or 0
       -- (A step taken for where the volley lands is worth what lands from there.)
-      if a.aim then a.rate=a.aim/CAST_S*math.max(0,HORIZON-a.seconds)/HORIZON end
+      if a.aim then
+        a.cast_timing=cast_timing(known['Charged Bolt']) -- the only walking volley with modeled paths
+        a.rate=a.aim/(a.cast_timing or CAST_S)*math.max(0,HORIZON-a.seconds)/HORIZON
+      end
       -- Out of range, an approach that still ends short closes part of the gap;
       -- within range its worth is the damage rate at its end (tempo).
       local gap=target and distance-range or 0
@@ -1305,13 +1843,17 @@ function neural:candidates(c,me,target,global,heading)
     else
       a.rate=a.damage and a.damage/a.seconds or 0
     end
-    best_rate=math.max(best_rate,a.rate)
     a.family=a.family or a.name
+    return a
+  end
+  local function add(a)
+    describe(a)
+    best_rate=math.max(best_rate,a.rate)
     actions[#actions+1]=a
   end
   if not global and target then
-    -- Whether she can simply walk closer: the step is there and ends in no danger.
-    local closer=now()>=(c.escape_retry_until or 0) and route_legal(c,me,approach)
+    -- The healing-volley trial counts only approaches the controller can take.
+    local closer=not (self.shy and c.build.healing_volley) and now()>=(c.escape_retry_until or 0) and route_legal(c,me,approach)
       and world.distance(approach,target)<distance-0.5 and risk(approach,walk(approach))<FAR_LETHAL
     -- A step to where the volley lands (see AIM), once begun, is finished:
     -- until she is there, or it has taken too long, the volley waits.
@@ -1330,14 +1872,24 @@ function neural:candidates(c,me,target,global,heading)
     if away and (now()>=away.due or world.distance(me,away)<1 or not route_legal(c,me,escape)) then
       self.away,away=nil,nil
     end
-    -- Mask cheaper bolts while the strongest learned bolt is unaffordable.
+    -- Keep the current mana plan, including any decision to save the dose.
     local here_hits,here_worth
     for _,entry in ipairs(BOLTS) do
       local s=known[entry.name]
-      if available(s,me) and not shortage and distance<=entry.range and sight then
+      local ready=available(s,me) and not shortage and sight
+      local early
+      if ready and for_dispatch and c.build.early_fire_bolt and s.id==36 and distance>entry.range and not away
+        and (not deadline or charon.wall()<deadline) then early=early_fire(c,me,target,charon.frame(),entry.range) end
+      local clear
+      if ready and for_dispatch and not global and c.build.clear_fire_bolt and s.id==36
+        and distance>entry.range and not away and not early and (not deadline or charon.wall()<deadline) then
+        clear=clear_fire(c,me,target,distance,self.fired_lane)
+      end
+      if ready and (distance<=entry.range or early or clear) then
+        local seconds=early and early.lock/25 or cast_timing(s) or CAST_S
         -- A monster keeps coming while the cast completes.
         local meets=entry.spread
-          and math.max(entry.spread,distance-closing*CAST_S) or distance
+          and math.max(entry.spread,distance-closing*seconds) or distance
         -- (What lands is reckoned from where she casts: the measured share
         -- is by that distance, whatever the target did meanwhile.)
         local on_target,total,hits,beside=volley(entry,s,distance,miss,me)
@@ -1353,11 +1905,16 @@ function neural:candidates(c,me,target,global,heading)
           -- Nor at one monster from where next to none of it lands, step or
           -- no step. (At a pack it lands on something: see `connect`.)
           if entry.spread and pack==0 and on_target<target_life
-            and landed(entry,distance)<LANDING.worth then total=0 end
+            and landing_share(entry,distance)<LANDING.worth then total=0 end
         end
         if (goal and entry.walks) or away then total=0 end
         if total>0 then
-          add{name=entry.name,family='bolt',skill=s,damage=total,target_damage=on_target,seconds=CAST_S,attack=true}
+          add{name=entry.name,family='bolt',skill=s,damage=total,target_damage=on_target,seconds=seconds,attack=true,earlyfire=early,clearfire=clear}
+          if early and now()-(self.earlyfire_at or -1000)>=1000 then
+            self.earlyfire_at=now()
+            print(string.format('earlyfire: candidate boss=%d range=%.2f marker_range=%.2f marker=%d lock=%d',
+              target.id,early.distance,early.at_marker,early.release,early.lock))
+          end
         end
       end
     end
@@ -1370,7 +1927,7 @@ function neural:candidates(c,me,target,global,heading)
       add{name='aim',family='move',spot=goal,aim=goal.worth}
     elseif best and best.entry.walks and not melee_stance and not shortage and available(best.skill,me) and not self.shy
       and distance<=AIM.reach+AIM.step and not (self.aimed and now()-self.aimed<AIM.hold_ms) then
-      local per=value.cast_damage(best.skill,target)*AIM.trust
+      local per=bolt_damage(best.skill)*AIM.trust
       local function worth(on_target,on_others)
         return math.min(on_target*per,target_life)+math.min(on_others*per,pack_life)
       end
@@ -1407,10 +1964,32 @@ function neural:candidates(c,me,target,global,heading)
       local sy=dy>0.5 and 1 or dy<-0.5 and -1 or 0
       if sx~=0 or sy~=0 then
         local x,y=math.floor(target.x)+0.5+sx,math.floor(target.y)+0.5+sy
-        local asked,clear=pcall(map.line_clear,me.x,me.y,x,y)
-        if (not asked or clear) and world.distance(me,{x=x,y=y})>=1 then
-          add{name='close',family='move',spot={found=true,x=x,y=y,path={{x=x,y=y}},
-            danger_here=0,danger_there=0,missile_there=0,hazard_there=0}}
+        local legal=not self.coordinate_footprint or (x>=0 and x<=65535 and y>=0 and y<=65535)
+        local shortened=false
+        if legal and self.coordinate_footprint and map.coordinate_endpoint_clear then
+          local clear,px,py=map.coordinate_endpoint_clear(x,y,true)
+          if clear==false then
+            -- Use the center of the checked cell for both pricing and dispatch.
+            legal=false
+            if px and (px~=math.floor(me.x) or py~=math.floor(me.y)) then
+              local at={x=px+0.5,y=py+0.5}
+              if world.distance(at,target)<distance and map.line_of_sight(at.x,at.y,target.x,target.y) then
+                x,y,legal,shortened=at.x,at.y,true,true
+              end
+            end
+          end
+        end
+        if legal and not shortened then
+          local asked,clear=pcall(map.line_clear,me.x,me.y,x,y)
+          legal=(not asked or clear) and world.distance(me,{x=x,y=y})>=1
+        end
+        if legal then
+          local missile_there=0
+          if c.build.close_missile_exposure and #lanes>0 and not lane_cost then
+            missile_there=map.missile_exposure(lanes,x,y)
+          end
+          add{name='close',family='move',close_prefix=shortened,spot={found=true,x=x,y=y,path={{x=x,y=y}},
+            danger_here=0,danger_there=0,missile_there=missile_there,hazard_there=0}}
         end
       end
     end
@@ -1438,8 +2017,13 @@ function neural:candidates(c,me,target,global,heading)
     -- Left out of every reckoning, as it stood for an hour, was "too far".)
     if static_ok and not away then
       local total,target_damage=0,0
+      local lead=c.build.lead_field or c.build.time_boss_attacks and me.difficulty==0 and me.area==37
+        and target and target.class_id==156
+      local entry=lead and for_dispatch and target.id~=c.boss_last
+        and (not deadline or charon.wall()<deadline) and field_entry(me,target,static_reach,charon.frame())
       for _,u in ipairs(near) do
-        if world.distance(me,u)<=static_reach and (u.id~=c.boss_last or u.id==target.id) then
+        if (static_in_range(me,u,static_reach) or entry and u.id==target.id)
+          and (u.id~=c.boss_last or u.id==target.id) then
           local full=value.life(u)
           local hp=full*(u.life_percent or 100)/100
           local damage=math.min(hp*STATIC_SHARE,math.max(0,hp-full*floor/100))*value.through(value.resist(u,'lightning'))
@@ -1448,8 +2032,8 @@ function neural:candidates(c,me,target,global,heading)
         end
       end
       if total>0 then
-        add{name='Static Field',skill=static,damage=total,target_damage=target_damage,seconds=CAST_S,attack=true,self_cast=true,
-          reach=static_reach}
+        add{name='Static Field',skill=static,damage=total,target_damage=target_damage,
+          seconds=cast_timing(static) or CAST_S,attack=true,self_cast=true,reach=static_reach,entry=entry}
       end
     end
     -- Nova: a ring of lightning around her, on everything within its reach
@@ -1477,7 +2061,8 @@ function neural:candidates(c,me,target,global,heading)
         end
       end
       if total>0 and total/math.max(1,ring.mana)>thrift then
-        add{name='Nova',skill=ring,damage=total,target_damage=target_damage,seconds=CAST_S,attack=true,self_cast=true}
+        add{name='Nova',skill=ring,damage=total,target_damage=target_damage,
+          seconds=cast_timing(ring) or CAST_S,attack=true,self_cast=true}
       end
     end
   end
@@ -1508,15 +2093,17 @@ function neural:candidates(c,me,target,global,heading)
     -- step away, or among three and more.
     local spares=not global and chill>0
     if target_chill or defensive or spares then
-      add{name='Frost Nova',skill=nova,damage=damage,target_damage=target_damage,seconds=CAST_S,attack=true,
+      add{name='Frost Nova',skill=nova,damage=damage,target_damage=target_damage,seconds=cast_timing(nova) or CAST_S,attack=true,
         self_cast=true,nova=true,kite_only=not (defensive or spares),reach=NOVA_REACH}
     end
   end
+  local field_eligible
   if now()>=(c.escape_retry_until or 0) then
-    local dodging=incoming>0.25 and incoming-(escape.missile_there or 0)>=0.25
+    local dodging=incoming>0.25 and escape and escape.found and incoming-(escape.missile_there or 0)>=0.25
     local relevant=dodging or not global and exposed>=ESCAPE_EXPOSURE
+    field_eligible=self.escape_field and for_dispatch and not global and target and escape and escape.found
     if relevant and route_legal(c,me,escape) and ((escape.danger_here or 0)-(escape.danger_there or 0)>0.05) then
-      add{name='escape',family='move',spot=escape}
+      add{name='escape',family='move',spot=escape,coordinate=coordinate}
     end
     if kiting and (fanned or company) and (flanked or risk(me,0)>=KITE.matter) then
       local spot=self:kite_spot(c,me,target,threats,fanned and range or MELEE_REACH+KITE.step)
@@ -1583,6 +2170,7 @@ function neural:candidates(c,me,target,global,heading)
   if traded and traded.traded then
     local go=traded.found and route_legal(c,me,traded)
     if go or (traded.dealt_here or 0)>0 then
+      if traded.won and incoming<=0.25 then field_eligible=false end
       local kept={}
       for _,a in ipairs(actions) do
         local move=a.name=='approach' or a.name=='kite' or a.name=='aim' or a.name=='close'
@@ -1599,7 +2187,7 @@ function neural:candidates(c,me,target,global,heading)
   local frugal=best and not shortage and best.total/math.max(1,best.skill.mana) or 0
   if static_ok and target then
     local full=value.life(target)
-    frugal=math.max(frugal,math.min(target_life*STATIC_SHARE,math.max(0,target_life-full*floor/100))
+    frugal=math.max(frugal,math.min(reported_life*STATIC_SHARE,math.max(0,reported_life-full*floor/100))
       *value.through(value.resist(target,'lightning'))/math.max(1,static.mana))
   end
   for _,a in ipairs(actions) do
@@ -1610,8 +2198,7 @@ function neural:candidates(c,me,target,global,heading)
   -- way out: one cast, exposed for STRIKE_S, and then what leaving costs
   -- anyway. The step away is then owed: until it is taken, the next cast in
   -- danger counts in full again.
-  local full=lethality(threats,me,me.life)
-  if self.struck and (now()-self.struck>STRIKE_MS or full<STRIKE_CLEAR) then self.struck=nil end
+  if self.struck and (now()-self.struck>STRIKE_MS or exposed<STRIKE_CLEAR) then self.struck=nil end
   local way_out
   for _,a in ipairs(actions) do
     if a.name=='escape' then way_out=a.spot end
@@ -1627,9 +2214,12 @@ function neural:candidates(c,me,target,global,heading)
   if staff then
     for _,a in ipairs(actions) do
       if a.name=='melee' or a.name=='approach' then
-        local at=a.spot or me
-        local d=a.spot and world.distance(a.spot,target) or distance
-        if outlast(at,d)>0 and outlast(at,d,me.life)<=0 then c.heal_first=now() end
+        local needs_heal=stay_needs_heal
+        if a.spot then
+          local remaining,_,assisted=outlast(a.spot,world.distance(a.spot,target))
+          a.staff_remaining,needs_heal=remaining,assisted
+        end
+        if needs_heal then c.heal_first=now() end
       end
     end
   end
@@ -1646,10 +2236,12 @@ function neural:candidates(c,me,target,global,heading)
         local d=world.distance(a.spot or me,t)
         local strikes
         if a.spot then strikes=t.id==target.id and not a.away and a.name~='escape'
+        elseif a.name=='Static Field' then strikes=static_in_range(me,t,static_reach) or a.entry and target.id==t.id
         elseif a.self_cast then strikes=d<=(a.reach or NOVA_REACH)
         else strikes=a.attack and t.id==target.id end
         if strikes then
-          total=total+t.burst/8*value.bolts_back(d)/math.max(a.melee and SWING_S or CAST_S,value.LIGHTNING_BURST)
+          local seconds=a.spot and (a.cast_timing or CAST_S) or a.seconds
+          total=total+t.burst/8*value.bolts_back(d)/math.max(seconds,value.LIGHTNING_BURST)
         end
       end
     end
@@ -1661,26 +2253,43 @@ function neural:candidates(c,me,target,global,heading)
     local share=lethal/math.max(1e-6,1-lethal)+dps*EXPOSURE_S/math.max(1,me.life)
     return share/(1+share)
   end
-  -- What a Frost Nova cast here spares her: standing where she is among
-  -- what is in reach, before and after.
-  local spared=math.max(0,lethality(threats,me,me.life)-lethality(threats,me,me.life,true))
   local committed=duel and me.life>=DUEL_FLOOR*me.max_life
   local striking=duel and way_out and (committed or not self.struck) and (stay<=0 or 1-stay>strike_cost())
-  self.strike=striking and full>=STRIKE_CLEAR
-  local rows={}
-  for i,a in ipairs(actions) do
-    rows[i]=self.scorer:row{
+  self.strike=striking and exposed>=STRIKE_CLEAR
+  local price
+  local delivery=self.delivery
+  if delivery and not global and target and delivery.frame==charon.frame()
+    and (not self.forecast_deadline or charon.wall()<self.forecast_deadline)
+    and (delivery.net or 0)>0 then
+    local here_rate=pressure(threats,me)
+    if #threats>0 and (here_rate>0 or not delivery.melee_only) then
+      local pack_hp=0
+      for _,t in ipairs(threats) do pack_hp=pack_hp+t.life end
+      local standing_rate=offense(distance)
+      price=function(a,features,at,held)
+        at,held=at or a.spot or me,held or a.seconds or 0
+        local rate=at==me and standing_rate or offense(world.distance(at,target))
+        local left=math.max(0,pack_hp-(a.damage or 0))
+        local seconds=math.min(HORIZON,held+(left<=0 and 0 or rate>0 and left/rate or HORIZON))
+        local relative=1
+        if delivery.melee_only and (at~=me or a.nova) then relative=pressure(threats,at,a.nova)/here_rate end
+        delivery:price(self.scorer,features,seconds,held,relative)
+      end
+    end
+  end
+  local function row(a)
+    local features=self.scorer:row{
       tempo=best_rate>0 and a.rate/best_rate or 0,
       finish=ratio(a.target_damage or 0,target_life),progress=a.progress or 0,
       lethality_after=with(a.spot and KITE.through(risk(a.spot,a.seconds),a.spot.loss_there)
         or a.attack and striking and strike_cost(a.nova)/(1+strike_cost(a.nova))
-        or a.attack and flanked and lethality(threats,me,me.life,a.nova)
+        or a.attack and flanked and standing_exposure(a.nova)
         or a.attack and risk(me,a.melee and kill_lead or 0,a.nova)
-        or lethality(threats,me,me.life,a.nova),answered(a)),
-      relief=a.nova and not global and spared or 0,
+        or standing_exposure(a.nova),answered(a)),
+      relief=a.nova and not global and math.max(0,exposed-standing_exposure(true)) or 0,
       outlast=(a.name=='wait' or a.attack and striking) and 0
-        or a.spot and outlast(a.spot,target and world.distance(a.spot,target) or 0) or stay,
-      missile_after=(a.spot and (a.spot.missile_there or 0) or incoming)/2*harm,
+        or a.staff_remaining or a.spot and outlast(a.spot,target and world.distance(a.spot,target) or 0) or stay,
+      missile_after=lane_cost and lane_cost(a.spot) or (a.spot and (a.spot.missile_there or 0) or incoming)/2*harm,
       move=a.spot~=nil,time=a.seconds or 0,
       mana=ratio(me.mana,me.max_mana),mana_cost=ratio(a.skill and a.skill.mana or 0,me.max_mana),
       thrift=a.skill and (a.skill.mana or 0)>0 and frugal>0 and ratio((a.damage or 0)/a.skill.mana,frugal) or 1,
@@ -1688,8 +2297,47 @@ function neural:candidates(c,me,target,global,heading)
       continuity=self.last_family==a.family and self.last_target==(target and target.id),
       -- kite_intent stays 0 here; rank() raises it for the second pass.
       target_priority=(a.damage or a.name=='approach') and priority or 0}
+    if price then price(a,features) end
+    return features
   end
-  return actions,rows,shortage,has_spells and not best and not melee_allowed,exposed
+  local rows={}
+  for i,a in ipairs(actions) do rows[i]=row(a) end
+  -- The prefix has its own damage opportunity and exposure. Construct it only
+  -- for an actual spell decision, after all incumbent candidates are scored.
+  local option
+  if field_eligible then
+    option=function()
+      local w=self:escape_field(c,me,escape)
+      if not w or w.slack_seconds<0 or not route_legal(c,me,w.spot) then return end
+      local a=describe{name='escape',family='move',spot=w.spot,witness=w}
+      local ordinary=true
+      for _,t in ipairs(threats) do
+        if (t.burst or 0)>0 then ordinary=false; break end
+      end
+      return a,row(a),ordinary,price
+    end
+  end
+  local preference=checked_escape and {leg=checked_escape,reentry=reentry,pursuit=pursuit,landing=landing}
+  local pursuit_shot
+  if for_dispatch and not global and c.build.wait_boss_pursuit and target and target.id==c.boss_spacing_id
+    and target.class_id==156 and sight and not shortage and incoming==0 then
+    local alone=true
+    for _,u in ipairs(near) do if u.id~=target.id then alone=false; break end end
+    if alone then
+      for _,a in ipairs(actions) do if a.attack and not a.kite_only then alone=false; break end end
+    end
+    if alone then
+      for _,entry in ipairs(BOLTS) do
+        local skill=known[entry.name]
+        if not entry.spread and distance>entry.range and available(skill,me) and value.cast_damage(skill,target)>0 then
+          pursuit_shot={range=entry.range,seconds=math.min(CAST_S,cast_timing(skill) or CAST_S)}
+          break
+        end
+      end
+    end
+  end
+  local impact=lane_cost and lane_cost() or incoming/2*harm
+  return actions,rows,shortage,has_spells and not best and not melee_allowed,exposed,option,impact,preference,pursuit_shot
 end
 
 function neural:rank(actions,rows)
@@ -1781,7 +2429,7 @@ function neural:decide(c,me,target,global,heading)
   end
   -- Candidate searches may retire an accepted step; only execution commits that change.
   local away,goal,aimed=self.away,self.aim_goal,self.aimed
-  local actions,rows,shortage,immune,exposed=self:candidates(c,me,target,global,heading)
+  local actions,rows,shortage,immune,exposed,option,incoming,preference,pursuit_shot=self:candidates(c,me,target,global,heading,true)
   decision.evaluated=true
   decision.away,decision.aim_goal,decision.aimed=self.away,self.aim_goal,self.aimed
   self.away,self.aim_goal,self.aimed=away,goal,aimed
@@ -1793,7 +2441,14 @@ function neural:decide(c,me,target,global,heading)
     -- A fight with an elite or its company: what the last potions are kept for (combat:spare_mana).
     if self.elite_fight then c.elite_at=now() end
     -- The projection of the fight in hand, for the survival rules and the potions.
-    c.outlast,c.outlast_at,c.mana_need=self.stay,now(),self.stay>0 and self.stay_mana or nil
+    local budget=self.stay_budget
+    c.fight_projection=target and self.stay>0 and {
+      at=decision.at,game_id=charon.game_id and charon.game_id(),area=me.area,
+      player=me.id,player_name=me.name,player_class=me.class_id,life=me.life,max_life=me.max_life,
+      target=target.id,target_class=target.class_id,target_area=target.area,
+      budget=budget,loss=(1-self.stay)*budget,
+    } or nil
+    c.mana_need=c.fight_projection and self.stay_mana or nil
   end
   if immune and not global then
     c.ignored[target.id],c.target_id=now()+30000,nil
@@ -1807,9 +2462,24 @@ function neural:decide(c,me,target,global,heading)
     print('neural: leaving target '..tostring(target.id)..', which she cannot walk to and has no cast for')
     return decision
   end
-  local index,scores=self:rank(actions,rows)
+  local index,scores=self:rank(actions,rows,c,me,target,global,option)
+  if c.build.price_cast_exposure and not global and target and me.area==37 then
+    index=self:avoid_impact(c,me,actions,rows,scores,index)
+  end
   local a=assert(actions[index],'policy.rank returned an invalid candidate')
   decision.action=a
+  if pursuit_shot and (a.name=='approach' or a.name=='close') and a.spot and a.spot~=self.detour_spot
+    and (not self.detour_request or a.spot~=self.detour_request.spot) then decision.pursuit_shot=pursuit_shot end
+  if preference and a.attack and a.skill and not a.melee then
+    local leg=preference.leg
+    if leg.risk_there<leg.risk_here and (preference.reentry or spacing_escape(me,preference.pursuit,a,leg)
+      or preference.landing and farther_from(me,leg,preference.landing))
+      and route_legal(c,me,leg) then decision.escape_preference=preference end
+  end
+  if a.spot and (a.coordinate or a.spot.travel_seconds~=nil) then
+    decision.native_frame=coordinate_frame(decision.frame)
+    decision.game_id=charon.game_id and charon.game_id()
+  end
   -- Sampling the diagnostic model is bounded independently of the action cadence.
   if now()-(self.forecast_at or -1000)>=1000 then
     self.forecast_at=now()
@@ -1841,14 +2511,9 @@ function neural:decide(c,me,target,global,heading)
   -- campaign is told how long this has lasted.
   if not global and target then
     local cost=self.attack_mana
-    if cost and me.mana<cost and not (a.attack or a.name=='approach') then
-      c.reserve_open=true
-      if supplies.mana()==0 and not (c.mana_coming and c:mana_coming(me)) then
-        c.stuck_since,c.stuck_seen=c.stuck_since or now(),now()
-      end
-    else
-      c.reserve_open,c.stuck_since=nil,nil
-    end
+    local blocked=cost and me.mana<cost and not (a.attack or a.name=='approach')
+    c.reserve_open=blocked or nil
+    c:report_stuck(blocked and supplies.mana()==0 and not (c.mana_coming and c:mana_coming(me)))
   end
   -- The last choice, for the campaign's report of a stand (act1 `idle:` lines).
   self.last_pick={name=a.name,global=global or nil,target=target and target.id,frame=charon.frame and charon.frame()}
@@ -1871,7 +2536,7 @@ function neural:decide(c,me,target,global,heading)
       self.version,a.name,tostring(target and target.id),target and world.distance(me,target) or -1,
       ratio(me.life,me.max_life),self.scorer:get(rows[index],'mana'),exposed,
       (self.harder or 1)>1 and string.format(' (x%.1f measured)',self.harder) or '',self.stay or 0,
-      self.scorer:get(rows[#rows],'missile_after'),table.concat(summary,','),of))
+      incoming,table.concat(summary,','),of))
     self.logged,self.logged_at=a.name,now()
   end
   if a.name=='wait' then
@@ -1893,7 +2558,73 @@ function neural:decide(c,me,target,global,heading)
   return decision
 end
 
+local function checked_leg_current(c,me,spot,native_frame)
+  local fresh=map.evaluate_safe_leg(spot.options,spot.path)
+  local endpoint=c.tactical_leg(me,spot.path)
+  return fresh and fresh.x==spot.x and fresh.y==spot.y and fresh.capture_frame==native_frame
+    and fresh.game_id==spot.game_id and fresh.game_id==charon.game_id() and fresh.player_id==me.id and fresh.area==me.area
+    and fresh.anchor_x==spot.anchor_x and fresh.anchor_y==spot.anchor_y
+    and fresh.anchor_x==math.floor(me.x) and fresh.anchor_y==math.floor(me.y)
+    and endpoint and endpoint.x==fresh.x and endpoint.y==fresh.y
+    and (spot.map_revision==nil or fresh.map_revision==spot.map_revision)
+    and (not spot.options.coordinate_footprint or fresh.coordinate_footprint)
+    and fresh.risk_there<fresh.risk_here
+end
+
 -- A decision belongs to this snapshot and can be dispatched at most once, even on refusal.
+-- Unit casts keep tracking until the action marker. A ground click instead
+-- fixes the heading and the seeds immediately. Compare both on this frame.
+local function bolt_course(me,target,targets,deadline)
+  if not policy.bolt_intercept or not game.cast_animation then return end
+  for _,unit in ipairs(targets) do
+    if unit.size_x~=2 and unit.size_x~=3 then return end
+  end
+  local release=action_marker(38)
+  if not release or release>16 then return end
+  local course={release=release,dx=0,dy=0}
+  if target.mode==2 or target.mode==15 then
+    if not game.monster_motion or not charon.game_id then return end
+    local p=game.monster_motion(target.id,3)
+    if not p or not p.active or p.id~=target.id or p.class_id~=target.class_id
+      or p.area~=me.area or p.mode~=target.mode or p.x~=target.x or p.y~=target.y
+      or p.frame~=coordinate_frame(charon.frame()) or p.game_id~=charon.game_id() then return end
+    local q=math.floor(p.velocity*(p.step_scale>0 and p.step_scale or 1024)/64)
+    course.dx=math.floor(p.direction_x4096*q/4096)/65536
+    course.dy=math.floor(p.direction_y4096*q/4096)/65536
+    if math.abs(course.dx)>2 or math.abs(course.dy)>2 then return end
+    course.points=p.points
+  end
+  if deadline then course.max_ms=math.min(16,math.max(0,deadline-charon.wall())) end
+  return course
+end
+
+-- Refine an already selected cast without changing its timing or target priority.
+-- The contact model is a comparison of directions, not a damage estimate.
+local function ground_bolt(c,me,target,level,deadline)
+  if not policy.bolt_aim or not target or not act.ready() or (deadline and charon.wall()>=deadline) then return end
+  local targets={target}
+  for _,unit in ipairs(c:hostiles(me,10)) do
+    if unit.id~=target.id then
+      if #targets==16 then return end -- keep every potential first contact or use the unit cast
+      targets[#targets+1]=unit
+    end
+  end
+  local model,scenario=policy.bolt_aim,not target.ranged
+  local course=c.build.intercept_bolt and bolt_course(me,target,targets,deadline)
+  if course then
+    model,scenario=policy.bolt_intercept,course
+  elseif c.build.cell_bolt and policy.bolt_aim_cells then
+    model=policy.bolt_aim_cells
+    for _,u in ipairs(targets) do
+      if u.size_x~=2 and u.size_x~=3 then model=policy.bolt_aim; break end
+    end
+  end
+  if deadline and course and course.max_ms<=0 then return end
+  local aim=model(me,targets,math.min(24,level+2),scenario)
+  if aim and aim.primary>aim.direct_primary and map.line_of_sight(me.x,me.y,aim.x,aim.y)
+    and (not deadline or charon.wall()<deadline) then return aim end
+end
+
 function neural:execute(c,me,target,decision)
   if not decision or decision.owner~=self or decision.combat~=c or decision.used
     or decision.at~=now() or decision.frame~=(charon.frame and charon.frame()) or not me or me.alive==false
@@ -1910,6 +2641,52 @@ function neural:execute(c,me,target,decision)
     self.strike=decision.strike
   end
   if not a then return false end
+  if not global and c.build and c.build.wait_boss_pursuit then
+    local shot=decision.pursuit_shot
+    local prior=self.pursuit_wait
+    local passes,game_id
+    if shot and (not self.forecast_deadline or charon.wall()<self.forecast_deadline) then
+      passes,game_id=pursuit_crossing(c,me,target,decision.frame,shot)
+    end
+    local same=prior and target and prior.target==target.id and prior.player==me.id and prior.game_id==game_id
+    if passes and (not same or decision.frame==prior.frame+1 and now()<prior.due) then
+      if not same then
+        prior={target=target.id,player=me.id,game_id=game_id,due=now()+passes*40}
+        print(string.format('pursuitwait: holding for Andariel %d to enter cast range in %d ms',target.id,passes*40))
+      end
+      prior.frame=decision.frame
+      self.pursuit_wait=prior
+      if self.last_pick then self.last_pick.name='wait' end
+      return true
+    end
+    self.pursuit_wait=nil
+  end
+  local preference,verified=decision.escape_preference
+  if preference and act.move_observed and act.ready()
+    and (not self.forecast_deadline or charon.wall()<self.forecast_deadline) then
+    local leg=preference.leg
+    local reentry=preference.reentry and c.reentry_frame==decision.frame
+    local spacing=not reentry and preference.pursuit and c.boss_spacing_id==preference.pursuit.id
+      and (not (c.build and c.build.space_with_deferred_route) or c.deferred_boss_spacing_frame==decision.frame)
+      and spacing_escape(me,boss_pursuit(c,me,decision.frame),a,leg) and route_legal(c,me,leg)
+    local landing=not (reentry or spacing) and preference.landing and boss_reentry_contact(c,me,target,decision.frame)
+    if landing and (not farther_from(me,leg,landing) or not route_legal(c,me,leg)) then landing=nil end
+    local native_frame=coordinate_frame(decision.frame)
+    if (reentry or spacing or landing) and type(native_frame)=='number' and leg.capture_frame==native_frame
+      and type(leg.map_revision)=='number' and leg.game_id==charon.game_id() then
+      local clear=checked_leg_current(c,me,leg,native_frame)
+      if coordinate_frame(decision.frame)~=native_frame or charon.frame()~=decision.frame
+        or charon.game_id()~=leg.game_id then return false end
+      if clear then
+        print(string.format('%s: %s yields to escape (risk %.3f -> %.3f)',
+          landing and 'bosscontactreturn' or reentry and 'reentrymove' or 'bossspacing',
+          a.name,leg.risk_here,leg.risk_there))
+        a,verified={name='escape',family='move',spot=leg},true
+        decision.native_frame,decision.game_id=native_frame,leg.game_id
+        if self.last_pick then self.last_pick.name=a.name end
+      end
+    end
+  end
   if a.name=='wait' then
     if not global or c.plan and c.plan.missile then c.plan=nil end
     return false
@@ -1917,20 +2694,44 @@ function neural:execute(c,me,target,decision)
   if a.spot then
     local spot=a.spot
     local checked=spot.travel_seconds~=nil
-    if checked then
+    local native_frame
+    if checked or a.coordinate then
+      native_frame=coordinate_frame(decision.frame)
+      local captured=decision.native_frame
+      if not charon.client_frame and captured==nil then captured=decision.frame end
+      if type(native_frame)~='number' or native_frame<0 or native_frame>=math.huge or native_frame~=captured
+        or decision.game_id and decision.game_id~=charon.game_id() then c.plan=nil;return false end
+      if a.witness and charon.client_frame and (a.witness.capture_frame~=native_frame
+        or a.witness.script_frame~=decision.frame) then c.plan=nil;return false end
+    end
+    local coordinate_index
+    if a.coordinate then
+      local proof=a.coordinate
+      local fresh,_,first=assess_escape(c,me,proof.options,spot,proof.anchor_x,proof.anchor_y)
+      if proof.capture_frame~=native_frame or proof.game_id~=charon.game_id()
+        or not fresh or fresh.capture_frame~=native_frame or fresh.player_id~=me.id or fresh.area~=me.area
+        or type(proof.map_revision)~='number' or fresh.map_revision~=proof.map_revision
+        or fresh.game_id~=charon.game_id() or fresh.anchor_x~=math.floor(me.x) or fresh.anchor_y~=math.floor(me.y) then
+        c.plan=nil
+        return false
+      end
+      coordinate_index=first
+    end
+    if checked and not verified then
       -- Recheck the same straight leg after ranking and any diagnostic capture.
-      local fresh=map.evaluate_safe_leg(spot.options,spot.path)
-      if not fresh or fresh.x~=spot.x or fresh.y~=spot.y or fresh.capture_frame~=decision.frame
-        or fresh.game_id~=spot.game_id or fresh.player_id~=me.id or fresh.area~=me.area
-        or fresh.anchor_x~=spot.anchor_x or fresh.anchor_y~=spot.anchor_y
-        or fresh.risk_there>=fresh.risk_here then
+      if (a.witness and spot.map_revision==nil) or not checked_leg_current(c,me,spot,native_frame) then
         c.plan=nil
         return false
       end
     end
+    if (checked or a.coordinate) and (coordinate_frame(decision.frame)~=native_frame
+      or charon.frame()~=decision.frame or decision.game_id and charon.game_id()~=decision.game_id) then
+      c.plan=nil;return false
+    end
     -- Reuse accepted routes until the next search, retaining follow_plan's real
     -- progress budget and refusal handling rather than renewing it each tick.
     if not c.plan or not c.plan.neural or c.plan.x~=a.spot.x or c.plan.y~=a.spot.y
+      or (a.close_prefix and c.plan.why~='neural close')
       or now()-c.plan.since>600 then
       c.plan={x=a.spot.x,y=a.spot.y,path=a.spot.path,since=now(),from=a.spot.danger_here,
         start={x=me.x,y=me.y},lead=0.5,occupied=1.5,why='neural '..a.name,
@@ -1941,7 +2742,10 @@ function neural:execute(c,me,target,decision)
     end
     -- A checked prefix is anchored to this decision, even when its endpoint repeats.
     if checked then c.plan.path,c.plan.index=a.spot.path,nil end
-    local owns_tick,movement_issued=c:follow_plan(me,checked and act.move_observed~=nil)
+    if coordinate_index then c.plan.path,c.plan.index=spot.path,coordinate_index end
+    local retreat=(not global or c.transit_escape) and (a.name=='escape' or a.name=='kite')
+    local approach_dodge=global and c.observe_approach_dodge and a.name=='escape'
+    local owns_tick,movement_issued=c:follow_plan(me,checked and act.move_observed~=nil,retreat,approach_dodge)
     if movement_issued then
       -- (See `away` in the candidates: as long as the step takes, 700 ms at most.)
       if not global and target and (a.name=='escape' or a.away) and not self.away then
@@ -1978,17 +2782,58 @@ function neural:execute(c,me,target,decision)
     end
     return owns_tick
   end
+  if a.clearfire then
+    if (self.forecast_deadline and charon.wall()>=self.forecast_deadline)
+      or not clear_fire_current(c,a.clearfire,me,target,decision.frame)
+      or (self.forecast_deadline and charon.wall()>=self.forecast_deadline) then return false end
+  elseif a.earlyfire then
+    local prior=a.earlyfire
+    if (self.forecast_deadline and charon.wall()>=self.forecast_deadline) or not act.ready() then return false end
+    local fresh=early_fire(c,me,target,decision.frame,prior.range)
+    if not fresh or (self.forecast_deadline and charon.wall()>=self.forecast_deadline)
+      or fresh.release~=prior.release or fresh.lock~=prior.lock or fresh.x~=prior.x or fresh.y~=prior.y
+      or fresh.boss.frame~=prior.boss.frame or fresh.boss.game_id~=prior.boss.game_id
+      or fresh.boss.x~=prior.boss.x or fresh.boss.y~=prior.boss.y or fresh.boss.mode~=prior.boss.mode
+      or fresh.boss.step_x~=prior.boss.step_x or fresh.boss.step_y~=prior.boss.step_y
+      or fresh.point.x~=prior.point.x or fresh.point.y~=prior.point.y
+      or charon.frame()~=decision.frame or coordinate_frame(decision.frame)~=fresh.boss.frame
+      or charon.game_id()~=fresh.boss.game_id then return false end
+  end
+  if a.entry then
+    if not act.ready() or (self.forecast_deadline and charon.wall()>=self.forecast_deadline) then return false end
+    local fresh=field_entry(me,target,a.reach,decision.frame)
+    if not fresh or fresh.x~=a.entry.x or fresh.y~=a.entry.y or fresh.release~=a.entry.release
+      or fresh.game~=a.entry.game or fresh.frame~=a.entry.frame or c.boss_last==target.id then return false end
+  end
   c.plan=nil
   local skill=a.skill and a.skill.id or 0
   local hand=a.melee and 'left' or 'right'
+  local aim=skill==38 and c.build and c.build.ground_bolt and ground_bolt(c,me,target,a.skill.level,self.forecast_deadline)
   if (hand=='left' and me.left_skill or hand=='right' and me.right_skill)~=skill
     and not act.select_skill(hand,skill) then error('neural: could not select skill '..skill) end
   local receipt
   if a.self_cast then receipt=act.cast(hand,math.floor(me.x),math.floor(me.y))
+  elseif aim then receipt=act.cast(hand,aim.x,aim.y)
   else receipt=act.cast_at(hand,target,not a.melee) end
   if receipt==false then return false end
   -- A dispatched request owns this tick even when its animation start is unconfirmed.
   if type(receipt)~='table' or receipt.started~=true then return true end
+  if a.entry then
+    print(string.format('fieldlead: target=%d now=%.1f before marker %d=%.1f',target.id,
+      world.distance(me,target),a.entry.release,world.distance(me,a.entry)))
+  end
+  if aim then
+    print(string.format('bolt_aim: target=%d point=(%d,%d) contacts=%.1f+%.1f direct=%.1f+%.1f',
+      target.id,aim.x,aim.y,aim.primary,aim.others,aim.direct_primary,aim.direct_others))
+  end
+  if a.clearfire then
+    self.fired_lane=a.clearfire
+    print(string.format('clearfire: started boss=%d range=%.2f',target.id,a.clearfire.distance))
+  elseif a.earlyfire then
+    print(string.format('earlyfire: started boss=%d range=%.2f marker_range=%.2f',
+      target.id,a.earlyfire.distance,a.earlyfire.at_marker))
+  end
+  if c.boss_delivery then c.boss_delivery:cast_started(me,receipt) end
   c.last_action,c.escape_progress=now(),nil
   if self.strike and not global then self.struck=now() end
   if global and a.self_cast then c.dodge_cast=true end
@@ -2006,10 +2851,15 @@ function neural:execute(c,me,target,decision)
       -- paths follow from those, see LANDING.)
       local entry
       for _,e in ipairs(BOLTS) do if e.name==a.name then entry=e end end
+      local range, life = world.distance(me,target), value.life(target)
+      local bolts = entry and entry.count and a.skill and entry.count(a.skill.level) or 1
+      local per_bolt = a.skill and value.cast_damage(a.skill,target) or 0
       print(string.format('shot: %s target=%d at %.1f, %d%% of %.0f from (%.2f,%.2f) to (%.2f,%.2f) %d bolts of %.2f',
-        a.name,target.id,world.distance(me,target),target.life_percent or 100,value.life(target),
-        me.x,me.y,target.x,target.y,entry and entry.count and a.skill and entry.count(a.skill.level) or 1,
-        a.skill and value.cast_damage(a.skill,target) or 0))
+        a.name,target.id,range,target.life_percent or 100,life,
+        me.x,me.y,target.x,target.y,bolts,per_bolt))
+      if self.yield_trace and skill==38 then
+        pcall(self.yield_trace.start,self.yield_trace,receipt,me,target,decision.frame,bolts,per_bolt,aim)
+      end
       self.shot_at=target.id
     end
   end

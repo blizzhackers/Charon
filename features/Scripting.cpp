@@ -11,6 +11,7 @@
  * folder. Scripts reload when their files change.
  */
 #include "headers/feature.h"
+#include "headers/frame_wait.h"
 #include "headers/common.h"
 #include "headers/remote.h"
 #include "headers/script_game.h"
@@ -30,6 +31,7 @@ namespace {
 
 std::wstring oogPath, gamePath;
 bool allowFFI = false, gameActive = false, gameStopped = false;
+bool autopilotFailureExitAttempted = false;
 // Exact Lua numbers through 2^53-1; process-local like Script::SharedStore.
 // Script unload/reload and area changes never advance this game sequence.
 const uint64_t MaxGameId = 9007199254740991ULL;
@@ -47,11 +49,10 @@ const uint32_t FrameGapLimit = 250;
 // The script clock: game time while a game runs, wall time otherwise.
 double scriptClockMs = 0, clockWallMs = 0;
 uint32_t clockFrame = 0;
-// A deterministic run (::Deterministic()) enters each game at where the last one
-// ended plus this, so that a game's clock is a count of frames from a whole number
-// and never carries the fractions the menus' wall time left. With them a check such
-// as `t - last >= 160` came out 159.99999999 in one replay and 160 in another, and a
-// move went a frame later (combat.lua). The menus between games took 1.0 s at the
+// A deterministic run budgets this much between games. Longer menus retain
+// their actual cost. Both clock modes align each entry so that subtracting
+// in-game timestamps gives an exact number of frame milliseconds, even if
+// the menu used more than its allowance. The menus between games took 1.0 s at the
 // median and 2.1 s at most over 857 games at twelve workers; a player's save and
 // exit and new game takes some seconds.
 const double MenuAllowanceMs = 5000.0;
@@ -234,6 +235,7 @@ uint32_t AdvanceDeterministicClock(double wall, bool inGame) {
         if (entry >= scriptClockMs) scriptClockMs = entry;
         else WriteLog("deterministic: the menus took longer than their allowance; this replay may differ (clock "
             + std::to_string(scriptClockMs) + ", last game ended at " + std::to_string(gameClockEndMs) + ")");
+        scriptClockMs = FrameWait::GameClockEntryMs(scriptClockMs);
         sessionFrame = frame;
     }
     else {
@@ -261,7 +263,10 @@ uint32_t AdvanceClock() {
     }
     else {
         scriptClockMs += wall - clockWallMs;
-        if (inGame) clockFrame = *Game::ClientFrame;
+        if (inGame) {
+            scriptClockMs = FrameWait::GameClockEntryMs(scriptClockMs);
+            clockFrame = *Game::ClientFrame;
+        }
     }
     clockInGame = inGame;
     clockWallMs = wall;
@@ -294,6 +299,12 @@ int CharonContext(lua_State* L) {
 
 int CharonFrame(lua_State* L) {
     lua_pushnumber(L, strcmp(currentContext, "game") == 0 ? gameFrame : oogFrame);
+    return 1;
+}
+
+int CharonClientFrame(lua_State* L) {
+    if (CurrentGameId()) lua_pushnumber(L, *Game::ClientFrame);
+    else lua_pushnil(L);
     return 1;
 }
 
@@ -400,15 +411,35 @@ int CharonLog(lua_State* L) {
     return 0;
 }
 
+int CharonLogPipeActive(lua_State* L) {
+    lua_pushboolean(L, logPipe.CanWrite());
+    return 1;
+}
+
+int CharonLogPipeStop(lua_State* L) {
+    LONG grid;
+    const auto state = logPipe.Stop(&grid);
+    if (state == ScriptLogPipe::StopState::Unavailable) lua_pushnil(L);
+    else lua_pushboolean(L, state == ScriptLogPipe::StopState::Requested);
+    if (grid == 1 || grid == 2) {
+        lua_pushboolean(L, grid == 2);
+        return 2;
+    }
+    return 1;
+}
+
 const bool registered = (Script::RegisterModule(Script::AnyContext, [](lua_State* L) {
     static const luaL_Reg functions[] = {
         { "context", Script::Bind<CharonContext> },
         { "frame", Script::Bind<CharonFrame> },
+        { "client_frame", Script::Bind<CharonClientFrame> },
         { "game_id", Script::Bind<CharonGameId> },
         { "now", Script::Bind<CharonNow> },
         { "wall", Script::Bind<CharonWall> },
         { "cpu", Script::Bind<CharonCpu> },
         { "log", Script::Bind<CharonLog> },
+        { "log_pipe_active", Script::Bind<CharonLogPipeActive> },
+        { "log_pipe_stop", Script::Bind<CharonLogPipeStop> },
         { "overlay", Script::Bind<CharonOverlay> },
         { "memory", Script::Bind<CharonMemory> },
         { nullptr, nullptr },
@@ -519,6 +550,7 @@ public:
                 // Teardown proves leaving; callbacks must not read the vanished world.
                 gameHost->CallGlobal("on_game_end");
                 gameHost->Unload();
+                gameHost->FinishGameTickTiming();
             }
         }
         if (!oogHost || !TickDue(oogNextTick)) return;
@@ -540,6 +572,7 @@ public:
             // before ANY Load, including a queued first-entry chat reload.
             gameActive = true;
             gameStopped = false;
+            autopilotFailureExitAttempted = false;
             gameFrame = 0;
             if (gameSequence == MaxGameId) {
                 gameId = 0;
@@ -549,6 +582,7 @@ public:
             else gameId = ++gameSequence;
         }
         if (!gameHost || !gameId) return;
+        if (entering) gameHost->BeginGameTickTiming(gameId);
         // The escape menu pauses single player: no frames, so no ticks, and a
         // script cannot close a menu that a stray Escape of its own opened.
         // One run sat in it for twelve minutes, twice. Left open this long
@@ -588,7 +622,11 @@ public:
                 WriteLog("deterministic: entered at server gate " + std::to_string(DeterministicServerFrames())
                     + ", client frame " + std::to_string(*Game::ClientFrame)
                     + ", clock entries " + std::to_string(DeterministicClockEntries())
-                    + ", game seed " + std::to_string(DeterministicGameSeed()));
+                    + ", game seed " + std::to_string(CurrentSinglePlayerSeed()));
+            else if (FixedSeedSequence() && Game::ClientGameType() == 0)
+                WriteLog("fixed seed sequence: game seed " + std::to_string(CurrentSinglePlayerSeed()));
+            else if (Game::ClientGameType() == 0 && !CharonOption(L"-seed", nullptr).empty())
+                WriteLog("single player: game seed " + std::to_string(CurrentSinglePlayerSeed()));
             gameHost->Load();
         }
         else if (!gameStopped) ReloadIfChanged(*gameHost, gameReloadCheck);
@@ -596,6 +634,24 @@ public:
         if (gameHost->Failed()) {
             Game::StopMissileScanTrace();
             Game::StopSendTrace();
+            auto& store = Script::SharedStore();
+            const auto autonomous = store.find("pilot.autonomous");
+            if (autonomous == store.end() || autonomous->second != Script::Value(true)) return;
+            if (store.find("campaign.result") == store.end()) {
+                store["campaign.detail"] = std::string("pilot script failed; see lua.log");
+                store["campaign.result"] = std::string("failed");
+            }
+            const auto owner = store.find("campaign.game_id");
+            if (!autopilotFailureExitAttempted && !Game::UIOpen(EscapeMenuFlag) && owner != store.end()
+                && owner->second == Script::Value(static_cast<double>(gameId))) {
+                // Only an admitted world belongs to this campaign.
+                autopilotFailureExitAttempted = true;
+                try {
+                    Game::SaveAndExit();
+                } catch (const Script::Error& error) {
+                    gameHost->Log(std::string("autopilot: save and exit after script failure: ") + error.what());
+                }
+            }
         }
     }
 

@@ -71,6 +71,39 @@ void Near(double value, double want, double tolerance, const char* what) {
 }
 
 int main() {
+    FrameWait::ViewerClock viewer;
+    assert(viewer.Wait(false, 0, 22, 40) == 0);
+    assert(viewer.Wait(true, 1, 100, 40) == 40);
+    assert(viewer.Wait(true, 1, 140, 40) == 0); // one deadline per distinct frame
+    assert(viewer.Wait(true, 2, 145, 40) == 35);
+    assert(viewer.Wait(true, 3, 189, 40) == 31); // no accumulated drift
+    assert(viewer.Wait(true, 4, 700, 40) == 40); // stalled renderer
+    assert(viewer.Wait(false, 4, 900, 40) == 0);
+    assert(viewer.Wait(true, 5, 905, 40) == 40);
+    assert(viewer.Wait(true, 1, 970, 40) == 40); // new game
+    assert(viewer.Wait(true, 2, 1014, 10) == 10); // changed rate
+    assert(viewer.Wait(true, 3, 1024, 0) == 0);
+    assert(viewer.Wait(true, ~0u, ~0u - 15, 40) == 40);
+    assert(viewer.Wait(true, 0, 27, 40) == 37);
+
+    // With a 5029.7325 ms menu at seed 1136286746, the four updates from
+    // f282 to f286 straddle 2^14 ms. Subtracting the unaligned times gave
+    // 159.99999999999818 ms and delayed a movement request by one update.
+    const double menuTimes[] = { 0.0, 5000.0, 5029.7325, 0.0001, 5394.3449, 94239108.9123 };
+    for (double menu : menuTimes) {
+        const double start = FrameWait::GameClockEntryMs(menu);
+        assert(start >= menu && start - menu < 0.001);
+        assert(FrameWait::GameClockEntryMs(start) == start);
+        double prior = start;
+        for (int frame = 1; frame <= 50000; ++frame) {
+            const double next = prior + 40.0;
+            assert(next - prior == 40.0);
+            assert(next - start == frame * 40.0);
+            if (frame >= 4) assert(next - (start + (frame-4) * 40.0) == 160.0);
+            prior = next;
+        }
+    }
+
     // The stock rate: 25 frames a second, asleep for all but the work, and one sleep a frame.
     Result r = Run(40, 5000, 300);
     Near(r.frames / 20.0, 25.0, 0.3, "stock rate");

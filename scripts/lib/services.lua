@@ -43,10 +43,12 @@ local ANTIDOTE_WAIT_MS = 8000    -- refused uses must never stall the fight inde
 -- Monster class ids of town NPCs, for finding their spawn when out of sight.
 services.NPC_CLASS = { Akara = 148, Kashya = 150, Charsi = 154, Gheed = 147, Warriv = 155 }
 
-function services.new(wanted, order)
+function services.new(wanted, order, repair_economy, lean_carry)
   return setmetatable({
     wanted = wanted or { hp = 4, mp = 4 },
     order = order or { 'hp', 'mp', 'vps', 'yps' },
+    repair_economy = repair_economy,
+    lean_carry = lean_carry,
     mover = move.new({purpose = 'errand:npc'}),
     step = 'start',
     last = 0,
@@ -77,7 +79,7 @@ function services.prepare_antidote(me)
   local count=store.get(key..'count') or 0
   local started=store.get(key..'started')
   if count+outstanding>=2 or started and t-started>=ANTIDOTE_WAIT_MS or not act.ready() then return false end
-  for _,item in ipairs(game.items()) do
+  for _,item in ipairs((game.inventory_slots or game.items)()) do
     if item.code=='yps' and item.location=='container' and item.page==0 and supplies.available(item,me)
       and store.get(key..'refused.'..item.id)~=store.get(key..'until') then
       store.set(key..'started',started or t)
@@ -184,13 +186,20 @@ end
 -- Loot in the inventory worth turning into gold, and gear she will not
 -- wear, whatever it fetches (loot.surplus, set by the bot): a staff that
 -- came off for a better one is worth a few coins and three cells of the pack.
-local function for_sale(me)
+local function for_sale(me, visit)
   local items = {}
-  for _, item in ipairs(game.items()) do
+  local held = game.items()
+  for _, item in ipairs(held) do
     if item.location == 'container' and item.page == 0 and supplies.available(item,me)
       and (loot.sellable(item) or (loot.surplus and loot.surplus(item))) then
       items[#items + 1] = item
     end
+  end
+  -- Only the actual visit may offer worn jewelry. Exhaust ordinary
+  -- sales first and count every vendor receipt before offering another.
+  if #items == 0 and visit and visit.spare_jewelry and me.in_town then
+    local spare = visit.spare_jewelry(visit:funded(me), held)
+    if spare and supplies.available(spare, me) then items[1] = spare end
   end
   return items
 end
@@ -237,7 +246,10 @@ services.scrolls = scrolls
 -- Potions of a kind to carry: the base stock, plus two more of each per
 -- thousand gold on hand (up to ten more) while the inventory has room. Gold
 -- does nothing in the pocket; potions save trips back to town.
-local INVENTORY_CELLS, KEEP_FREE = 40, 6
+services.CASH_IN_FREE_CELLS = 5
+local INVENTORY_CELLS, KEEP_FREE = 40, services.CASH_IN_FREE_CELLS + 1
+-- Leave room for a large 2-by-4 drop without reaching the cash-in cutoff.
+local LEAN_KEEP_FREE = KEEP_FREE + 8
 function services:want(prefix)
   local base = self.wanted[prefix] or 0
   if loot.SUPPLIES[prefix] then
@@ -246,9 +258,14 @@ function services:want(prefix)
   end
   if prefix ~= 'hp' and prefix ~= 'mp' then return base end
   local me = game.me()
-  local extra = math.min(10, 2 * math.floor((me.gold + (me.stash_gold or 0)) / 1000))
-  local room = INVENTORY_CELLS - loot.used_cells() - KEEP_FREE
-  return base + math.max(0, math.min(extra, room))
+  local gold = self.lean_carry and self:funds(me) or spendable(me)
+  local extra = math.min(10, 2 * math.floor(gold / 1000))
+  local room = INVENTORY_CELLS - loot.used_cells()
+  if self.lean_carry then
+    local already_extra = math.max(0, carried(prefix) - base)
+    return base + math.min(extra, already_extra + math.max(0, room - LEAN_KEEP_FREE))
+  end
+  return base + math.max(0, math.min(extra, room - KEEP_FREE))
 end
 
 function services:short()
@@ -264,28 +281,76 @@ end
 -- maximum, and an ethereal item cannot be mended). A third leaves a long
 -- stint's worth of blows before it breaks and gives her nothing.
 local REPAIR_SHARE = 0.34
+local PLAIN_ARMOR_REPAIR_SHARE = 0.20 -- trial for armor that supplies only base defense
+-- BODYLOC_HEAD, TORSO, FEET, GLOVES in headers/ghidra/enums.h.
+local PLAIN_ARMOR_SLOT = { [1] = true, [3] = true, [9] = true, [10] = true }
 local REPAIR_MS = 25000 -- approach budget only; an issued repair retains its own proof window
-function services.worn_out()
+function services.worn_out(repair_economy, targets)
   if not game.stat then return nil end
   for _, item in ipairs(game.items()) do
-    if item.location == 'equipped' and not item.ethereal and item.id then
-      local most = game.stat('item', item.id, 73) or 0
-      if most > 0 and (game.stat('item', item.id, 72) or 0) <= most * REPAIR_SHARE then return item end
+    if item.location == 'equipped' and not item.ethereal and item.id and (not targets or targets[item.id]) then
+      local most = targets and targets[item.id] or game.stat('item', item.id, 73) or 0
+      if most > 0 then
+        local left = game.stat('item', item.id, 72) or 0
+        local share = REPAIR_SHARE
+        if repair_economy and left > 1 and PLAIN_ARMOR_SLOT[item.body_location]
+          and item.quality == 2 and item.socketed == false and item.runeword == false then
+          share = PLAIN_ARMOR_REPAIR_SHARE
+        end
+        if left <= most * share then return item end
+      end
     end
   end
 end
 
+function services:repair_budget(me, charsi)
+  if not self.repair_economy and not town.repair_quote then return true end
+  local gold = self:funds(me)
+  if self.repair_economy and gold <= 0 then return false, 'no gold' end
+  if town.repair_quote then
+    local bill, targets = town.repair_quote()
+    -- A known bill can rule out the walk before Charsi is loaded. Keep
+    -- ordinary visits compatible with hosts lacking the quest record.
+    if not bill then return not self.repair_economy, targets end
+    if not services.worn_out(self.repair_economy, targets) then return false, 'no worn repairable equipment' end
+    -- After spending the last portal to reach town, she needs to buy the
+    -- next one. A spare scroll in the bag already pays for that return.
+    local reserve = self.repair_economy and self.scroll_replacement_price and portal_scrolls() < 2
+      and self.scroll_replacement_price or 0
+    if bill < 0 or bill + reserve > gold then
+      return false, string.format('repair bill %d plus %d scroll reserve against %d gold', bill, reserve, gold)
+    end
+    return true, nil, targets
+  end
+  charsi = charsi or npc_named(me, 'Charsi')
+  if not charsi then return true end
+  -- Older hosts expose the total only when sent.
+  local quote = 0
+  for _, item in ipairs(game.items()) do
+    if item.location == 'equipped' and not item.ethereal
+      and (game.stat('item', item.id, 72) or 0) < (game.stat('item', item.id, 73) or 0) then
+      quote = quote + town.price(item, charsi, 'repair')
+    end
+  end
+  if quote > gold then return false, string.format('equipped-item quotes %d exceed %d gold', quote, gold) end
+  return true
+end
+
 function services:needs_akara(me)
   local hurt = me.life < me.max_life * 0.9 or me.mana < me.max_mana * 0.5
-  return hurt or #for_sale(me) > 0 or (self:short() and spendable(me) > 0)
+  return hurt or #for_sale(me, self) > 0 or (self:short() and spendable(me) > 0)
 end
 
 function services:needs(me)
-  return self:needs_akara(me) or self.stasher:wanted(me) or (not self.repair_attempted and services.worn_out() ~= nil)
+  if self:needs_akara(me) or self.stasher:wanted(me) then return true end
+  if self.repair_attempted or not services.worn_out(self.repair_economy) then return false end
+  return (self:repair_budget(me))
 end
 
 -- Walks to an NPC and opens their menu; returns the NPC once the menu is open.
-function services:talk(me, name)
+-- An optional errand can retry one unanswered request, then finish
+-- with the supplies actually on hand.
+function services:talk(me, name, retry_unanswered)
   local npc = npc_named(me, name)
   if not npc then
     -- Units are only known near the player: walk to the NPC's spawn first.
@@ -321,11 +386,20 @@ function services:talk(me, name)
     return nil
   end
   if self.conversation then
-    local state, why = self.conversation:tick()
-    if state == 'failed' then error('services: conversation with ' .. name .. ': ' .. why) end
+    local request = self.conversation
+    local state, why = request:tick()
+    if state == 'failed' then
+      if not retry_unanswered or request.sends == 0 or request.busy_from then
+        error('services: conversation with ' .. name .. ': ' .. why)
+      end
+      self.conversation = nil
+      if self.retried_talk == npc.id then return nil, why end
+      self.retried_talk = npc.id
+    end
     if state == 'done' then self.conversation = nil end -- speech may end before dismissal
     return nil
   end
+  if retry_unanswered and self.retried_talk == npc.id and action.interacting(1, npc.id) then return nil end
   if world.distance(me, npc) > TALK_RANGE then
     if self.mover.status ~= 'moving' or now() - (self.planned or 0) > 2000 then
       self.mover:to(npc.x, npc.y)
@@ -357,8 +431,12 @@ end
 -- its id) is an identical request, which the sender drops within TRADE_MS of
 -- the last; until then nothing is sent and the caller comes back next tick.
 -- Any other trade goes at once.
+local function repeat_trade(self, item)
+  return self.traded_id == item.id and self.traded_at and now() - self.traded_at < TRADE_MS
+end
+
 function services:purchase(me, item, price, kind, count)
-  if self.traded_id == item.id and self.traded_at and now() - self.traded_at < TRADE_MS then return end
+  if repeat_trade(self, item) then return end
   self.traded_id = item.id
   local p = { kind = kind, count = count, balance = self:funds(me) - price }
   p.action = action.new {
@@ -479,20 +557,18 @@ function services:tick(me)
   end
 
   if self.step == 'akara' then
-    if not self:needs_akara(me) then
-      -- Talking healed us and there is nothing to trade. But she has been
-      -- spoken to, and until her menu has come up and been closed the
-      -- conversation is still on: on a first meeting she gives the Den's
-      -- speech, and with that left running the character answered nothing
-      -- for forty seconds, the portal she had come to town for included.
-      -- talk() skips the speech and sees the menu up; finish() closes it.
-      if self.talked_at and not self.menu_seen and not self:talk(me, 'Akara') then return 'busy' end
+    local needs = self:needs_akara(me)
+    -- If talking healed her, settle any open conversation before leaving.
+    if not needs and (not self.talked_at or self.menu_seen) then return self:finish('belt') end
+    local akara, why = self:talk(me, 'Akara', true)
+    if why then
+      print('services: restock ended without an answer from Akara: ' .. why)
       return self:finish('belt')
     end
-    local akara = self:talk(me, 'Akara')
     if not akara then return 'busy' end
+    if not needs then return self:finish('belt') end
     self.akara = akara
-    if #for_sale(me) == 0 and not (self:short() and spendable(me) > 0) then return self:finish('belt') end
+    if #for_sale(me, self) == 0 and not (self:short() and spendable(me) > 0) then return self:finish('belt') end
     if self.opening or not game.ui('npc_shop') then
       print('services: trade')
       if not self:open_shop(akara) then return 'busy' end
@@ -514,7 +590,7 @@ function services:tick(me)
     end
     -- (Each sale is of another item, so none is an identical request.)
     local item
-    for _, candidate in ipairs(for_sale(me)) do
+    for _, candidate in ipairs(for_sale(me, self)) do
       if not self.sell_refused[candidate.id] then item = candidate; break end
     end
     if item then
@@ -547,7 +623,7 @@ function services:tick(me)
         end,
         seen = function() return 'id=' .. p.id .. ' item_left=' .. tostring(p.received or false) .. ' gold=' .. spendable(game.me()) .. '/' .. p.balance end,
       }
-      print(string.format('services: sell %s for %d', tostring(item.name), price))
+      print(string.format('services: sell %s%s for %d', item.location == 'equipped' and 'equipped ' or '', tostring(item.name), price))
       self.sell_pending, self.traded_at = p, now()
       p.action:tick()
       return 'busy'
@@ -577,10 +653,23 @@ function services:tick(me)
     end
     -- (An identical request is spaced in services:purchase; anything else goes at once.)
     local room = INVENTORY_CELLS - loot.used_cells()
-    local function buy_potion(kind, target)
+    local function buy_potion(kind, target, keep_free, other)
       if self.buy_refused[kind] or carried(kind) >= target then return false end
       local potion, price = stock_potion(self.akara, kind, self:funds(me))
-      if not potion or (potion.width or 1) * (potion.height or 1) > room then return false end
+      if not potion or (potion.width or 1) * (potion.height or 1) > room - (keep_free or 0) then return false end
+      if repeat_trade(self, potion) then
+        -- Between two identical purchases, spend the frame on the other base
+        -- stock only when both orders fit, at this vendor's actual prices.
+        if not other or self.buy_refused[other] then return true end
+        local missing, alternate = target - carried(kind), (self.wanted[other] or 0) - carried(other)
+        if alternate <= 0 then return true end
+        local second, cost = stock_potion(self.akara, other, self:funds(me))
+        if not second or repeat_trade(self, second)
+          or missing * price + alternate * cost > self:funds(me)
+          or missing * (potion.width or 1) * (potion.height or 1)
+            + alternate * (second.width or 1) * (second.height or 1) > room then return true end
+        kind, potion, price = other, second, cost
+      end
       print(string.format('services: buy %s (gold %d)', tostring(potion.name), self:funds(me)))
       self:purchase(me, potion, price, kind, carried(kind))
       return true
@@ -588,12 +677,12 @@ function services:tick(me)
     -- A way home comes first: without a scroll every later restock is a new
     -- game and the walk back from the last waypoint, minutes against the
     -- price of two mana potions.
-    local function buy_scroll(code)
-      code = code or 'tsc'
-      if room < 1 or self.buy_refused[code] or scrolls(code) >= (self.wanted[code] or 0) then return false end
+    local function buy_scroll(code, target)
+      if room < 1 or self.buy_refused[code] or scrolls(code) >= target then return false end
       for _, item in ipairs(game.items(self.akara)) do
         local price = item.code == code and town.price(item, self.akara, 'buy')
         if price and price <= self:funds(me) then
+          if repeat_trade(self, item) then return true end
           print(string.format('services: buy %s (gold %d)', tostring(item.name), self:funds(me)))
           self:purchase(me, item, price, code, scrolls(code))
           return true
@@ -601,7 +690,16 @@ function services:tick(me)
       end
       return false
     end
-    if buy_scroll() then return 'busy' end
+    -- The visit may predate the finds or their sale. Count what remains
+    -- once at the counter, after the ordinary supplies have been bought.
+    local function buy_readings()
+      if self.readings_needed and self.readings == nil then
+        self.readings = self.readings_needed(self:funded(me))
+      end
+      return buy_scroll('isc', self.readings or self.wanted.isc or 0)
+    end
+    local wanted_portals = self.wanted.tsc or 0
+    if buy_scroll('tsc', math.min(1, wanted_portals)) then return 'busy' end
     -- Attack and healing reserves must survive optional travel purchases.
     local reserves_ready = true
     for _, kind in ipairs({ 'mp', 'hp' }) do
@@ -612,11 +710,40 @@ function services:tick(me)
     -- Save toward the missing reserve; cheap stamina must not spend the last
     -- 25 gold each visit and prevent ever affording a 60-gold mana potion.
     if not reserves_ready then return self:finish('belt') end
-    for _, prefix in ipairs(self.order) do
-      if buy_potion(prefix, self:want(prefix)) then return 'busy' end
+    if wanted_portals > 1 and buy_scroll('tsc', wanted_portals) then return 'busy' end
+    local prices = self.base_potion_prices
+    if prices then
+      local hp, mp = self.wanted.hp or 0, self.wanted.mp or 0
+      local missing_hp, missing_mp = math.max(0, hp - carried('hp')), math.max(0, mp - carried('mp'))
+      -- When both bases cannot be afforded, fill the more depleted reserve first.
+      if missing_hp * mp > missing_mp * hp
+        and self:funds(me) < missing_hp * prices.hp + missing_mp * prices.mp
+        and buy_potion('hp', hp) then return 'busy' end
     end
-    -- Last, with what is left: scrolls to read what she has found (wanted.isc).
-    if buy_scroll('isc') then return 'busy' end
+    if self.lean_carry then
+      -- Fill both base stocks before optional stock can spend money or cells.
+      for _, kind in ipairs(self.order) do
+        if kind == 'mp' or kind == 'hp' then
+          local other = prices and not self.keep_purchase_order and (kind == 'mp' and 'hp' or 'mp')
+          if buy_potion(kind, self.wanted[kind] or 0, nil, other) then return 'busy' end
+        end
+      end
+      if portal_scrolls() < (self.wanted.tsc or 0) or carried('mp') < (self.wanted.mp or 0)
+        or carried('hp') < (self.wanted.hp or 0) then return self:finish('belt') end
+      for _, kind in ipairs(self.order) do
+        if kind ~= 'mp' and kind ~= 'hp' and buy_potion(kind, self:want(kind)) then return 'busy' end
+      end
+      if buy_readings() then return 'busy' end
+      for _, kind in ipairs(self.order) do
+        if (kind == 'mp' or kind == 'hp') and buy_potion(kind, self:want(kind), LEAN_KEEP_FREE) then return 'busy' end
+      end
+    else
+      for _, prefix in ipairs(self.order) do
+        if buy_potion(prefix, self:want(prefix)) then return 'busy' end
+      end
+      -- Last, with what is left: scrolls to read what she has found (wanted.isc).
+      if buy_readings() then return 'busy' end
+    end
     -- Then, out of the gold above a restock, a weapon for her attack if the
     -- shelf has one (services.upgrade, set by the bot; the maintainer,
     -- 2026-11-15: "prioritize below restocking and higher than merc stuff").
@@ -660,6 +787,8 @@ function services:tick(me)
       self.upgrade_pending:tick()
       return 'busy'
     end
+    -- On-demand visits already covered the items waiting to be identified.
+    if self.readings_needed then return self:finish('belt') end
     -- And after everything, out of the gold above a restock (services.liquid,
     -- set by the bot): a tome of identify, and scrolls into it, so that what
     -- she finds is read where she stands and worn at once (the maintainer,
@@ -687,6 +816,7 @@ function services:tick(me)
       code = 'ibk'
     end
     if code and not self.buy_refused[code] then
+      if repeat_trade(self, shelf[code].item) then return 'busy' end
       print(string.format('services: buy %s (%d gold above a restock)', tostring(shelf[code].item.name), liquid))
       self:purchase(me, shelf[code].item, shelf[code].gold, code, scrolls(code))
       return 'busy'
@@ -696,10 +826,19 @@ function services:tick(me)
 
   -- The smith, when something she wears is wearing out: once a visit, after
   -- Akara's business, since the potions come first if the gold is short.
-  if self.step == 'belt' and not self.repair_attempted and services.worn_out() then
-    self.step, self.repair_since = 'repair', now()
-    self.talked_at, self.menu_seen = nil, false
-    print('services: ' .. tostring(services.worn_out().name) .. ' is wearing out; to Charsi')
+  if self.step == 'belt' and not self.repair_attempted then
+    local item = services.worn_out(self.repair_economy)
+    if item then
+      local fits, why = self:repair_budget(me)
+      if fits then
+        self.step, self.repair_since = 'repair', now()
+        self.talked_at, self.menu_seen = nil, false
+        print('services: ' .. tostring(item.name) .. ' is wearing out; to Charsi')
+      else
+        self.repair_attempted = true
+        print('services: defer repair (' .. why .. ')')
+      end
+    end
   end
   if self.step == 'repair' then
     -- Once asked, the repair owns this state through durability and gold replies.
@@ -708,36 +847,65 @@ function services:tick(me)
         self:record_repair('failed', 'not reached before approach deadline')
         return self:finish('belt')
       end
-      local charsi = self:talk(me, 'Charsi')
+      local charsi, missed = self:talk(me, 'Charsi', true)
+      if missed then
+        self:record_repair('failed', missed)
+        return self:finish('belt')
+      end
       if not charsi then return 'busy' end
+      local fits, why, worn = self:repair_budget(me, charsi)
+      if not fits then
+        self.repair_attempted = true
+        print('services: defer repair (' .. why .. ')')
+        return self:finish('belt')
+      end
       if self.opening or not game.ui('npc_shop') then
         if not self:open_shop(charsi) then return 'busy' end
       end
-      local worn = {}
-      for _, item in ipairs(game.items()) do
-        if item.location == 'equipped' and not item.ethereal then
-          local most = game.stat('item', item.id, 73) or 0
-          if most > 0 then worn[item.id] = most end
+      local exact, displayed = worn ~= nil, spendable(me)
+      local balance, restored, mark, price = exact and self:funds(me) or displayed, false
+      if not worn then
+        worn = {}
+        for _, item in ipairs(game.items()) do
+          if item.location == 'equipped' and not item.ethereal then
+            local most = game.stat('item', item.id, 73) or 0
+            if most > 0 then worn[item.id] = most end
+          end
         end
       end
-      local balance, restored = spendable(me), false
       self.repair_pending = action.new {
         name = 'repair equipment',
         busy = function() return restored end,
         limit = GOLD_SETTLE_FRAMES,
         send = function()
-          local price = town.repair_all(charsi)
+          if exact then mark = trade_mark() end
+          price = town.repair_all(charsi)
           balance = balance - price
           print(string.format('services: repair all for %s (gold %d)', tostring(price), spendable(me)))
         end,
+        broken = exact and function()
+          local reply = trade_answer(mark)
+          if reply and reply.operation == 0 then return 'smith refused repair (result ' .. tostring(reply.result) .. ')' end
+        end or nil,
         done = function()
+          if exact and not price then return false end
           if not restored then
             for id, most in pairs(worn) do
               if (game.stat('item', id, 72) or 0) < most then return false end
             end
             restored = true
           end
-          return spendable(game.me()) <= balance
+          local observed = spendable(game.me())
+          if not exact then return observed <= balance end
+          -- A sale can put the ledger ahead of the displayed wallet. If the
+          -- pre-sale amount also equals the new balance, require a fresh
+          -- successful repair reply (0x2A, operation 1, result 2).
+          local reply = trade_answer(mark)
+          if observed ~= balance or (reply and reply.operation == 0) then return false end
+          if displayed == balance and price > 0
+            and not (reply and reply.operation == 1 and reply.result == 2) then return false end
+          self.ledger = nil
+          return true
         end,
         seen = function()
           local rows = {}

@@ -64,6 +64,40 @@ local function reset(list)
     skills = { { id = 38, level = 3, base_level = 3, owner = -1 } } }
 end
 
+do -- A melee-only affix on magic jewelry has no value to a spell build.
+  local ring = item { code = 'rin', location = 'equipped', body_location = 6, quality = 4, identified = true }
+  reset { ring }
+  local base = gear:sheet(me).base
+  ring.stats = { [22] = { [0] = 1 } }
+  assert(gear:spare_jewelry(ring, base))
+  for _, stat in ipairs({ 0, 2, LIFE, MANA, FIRE, LIGHT, COLD, POISON, 35, 74, 79, CAST, 110, 114, KILL, ALL }) do
+    ring.stats = { [stat] = { [0] = 1 } }
+    assert(not gear:spare_jewelry(ring, base), 'protect jewelry stat ' .. stat)
+  end
+  ring.stats = { [TAB] = { [9] = 1 } }
+  assert(not gear:spare_jewelry(ring, base))
+  ring.stats, ring.identified = nil, false
+  assert(not gear:spare_jewelry(ring, base))
+  ring.identified, ring.quality = true, 6
+  assert(not gear:spare_jewelry(ring, base))
+  ring.quality, ring.code = 4, 'amu'
+  assert(not gear:spare_jewelry(ring, base), 'wrong body slot')
+  ring.body_location = 2
+  assert(gear:spare_jewelry(ring, base))
+  ring.stats = { [1] = { [0] = 1 } } -- a point of energy gives two mana
+  assert(not gear:spare_jewelry(ring, base))
+  assert(not gear:spare_jewelry(ring, base, 2), 'keep the item on a tie')
+  assert(gear:spare_jewelry(ring, base, 3))
+  for _, stat in ipairs({0, 2, LIFE, FIRE, LIGHT, COLD, POISON, CAST, KILL, ALL, 110, 114}) do
+    ring.stats[stat] = { [0] = 1 }
+    assert(not gear:spare_jewelry(ring, base, 3), 'mana sale must preserve stat ' .. stat)
+    ring.stats[stat] = nil
+  end
+  ring.stats = nil
+  ring.location = 'container'
+  assert(not gear:spare_jewelry(ring, base))
+end
+
 do -- a pick for defence does not take the weapon out of her hand; a pick for her attack may
   local staff = item { code = 'sst', slots = hands(), two_handed = true, location = 'equipped', body_location = RIGHT,
     stats = { [23] = { [0] = 1 }, [24] = { [0] = 5 } } }

@@ -16,7 +16,10 @@ setfenv(1, P)
   -- ride that fails says why, with what was seen, and is not asked for
   -- again that game (`wp_refused`).
 return {
-    exit = function(m, to) MOVEMENT.retire(m, 'take_waypoint', to) end,
+    exit = function(m, to)
+      m.data.wp_open_ride = nil
+      MOVEMENT.retire(m, 'take_waypoint', to)
+    end,
     enter = function(m)
       players(m, 1)
       m.data.wp_click, m.data.wp_ride, m.data.wp_spot = nil, nil, nil
@@ -39,10 +42,12 @@ return {
       if m.data.wp_ride or game.ui('waypoint') then
         m.data.wp_ride = m.data.wp_ride or WAYPOINT.ride(to)
         local state, why = m.data.wp_ride:tick()
+        if state ~= 'pending' then m.data.wp_open_ride = nil end
         if state == 'failed' then return off(string.format('no ride to %s: %s', game.level_name(to), why)) end
         if state == 'done' then return RAVEN.close(m, 'decide', 'arrived by waypoint', 'waypoint') end
         return
       end
+      m.data.wp_open_ride = nil -- The panel closed before any ride was asked for.
       if me.area == to then return RAVEN.close(m, 'decide', 'arrived by waypoint', 'waypoint') end
       if not click then
         local wp = world.nearest(game.units('object'), me, function(o) return o.waypoint end)
@@ -63,7 +68,10 @@ return {
       -- waypoint fills its own; see move.beside). A walk there that fails
       -- is a failure of the ride, with the mover's own reason.
       local spawn = waypoint_spawn(me.area)
-      if not spawn then return 'decide', 'no waypoint here' end
+      if not spawn then
+        if me.area == COLD_PLAINS and to == TOWN and marker_stands() then return off('the Cold Plains waypoint cannot be located') end
+        return 'decide', 'no waypoint here'
+      end
       local spot = m.data.wp_spot
       if not spot then
         spot = move.beside(spawn.x, spawn.y, WAYPOINT.stand) or false

@@ -482,16 +482,6 @@ function value.auras(unit, level)
   return damage, pace
 end
 
--- Expected life lost per second while a monster is in reach of us: its
--- blow (see `blow` and value.elite_blow), as often as it can swing
--- (value.cadence), times the share of its blows that land on her
--- (value.hits) and what the class has been seen to make of that
--- (value.lands). `chilled`: as it would be under a chill.
-local ELITE_DAMAGE, CHAMPION_DAMAGE = 2, 1.5
-function value.dps(unit, chilled)
-  return value.table_dps(unit, chilled) * value.lands(unit.class_id) * value.hits(unit.class_id)
-end
-
 -- What a class's blows take from her mana: MonStats.txt's elemental
 -- additions of the mana-drain kind (`additions` in game.monster_info, type
 -- 7), each by its chance. Ghosts and their kin, and whatever else the
@@ -603,27 +593,51 @@ function value.answer(unit, d, period)
   return burst / 8 * value.bolts_back(d) / math.max(period or 0.55, value.LIGHTNING_BURST)
 end
 
--- The share of a class's blows that land on her, by the game's own
--- arithmetic (game.hit_chance: its to-hit against her defence and both
--- levels, and then her block): asked of the game instead of being found out
--- blow by blow (the maintainer's question). What that arithmetic does not
--- hold, how often a monster swings at all, is still what value.lands
--- measures. Asked again every HITS_MS, since her defence changes with her gear.
-local HITS_MS = 2000
+-- The attack-rating test and the shield block are two independent gates.
+-- Hits (0x5AE04C) consults Missiles.txt ToHit. ApplyMissileHitDamage
+-- (0x5AD7F9) only enables the block roll for nonzero physical damage.
+-- These are conditional on reaching the player. They say nothing about
+-- stepping out of a lane, a wall, or a different unit intercepting it.
+local HITS_MS = 2000 -- reuse the legacy class estimate between equipment changes
 local hits = {}
-function value.hits(class_id)
-  if not class_id or not game.hit_chance then return 1 end
+local missile_rolls = {}
+local function missile_roll(class_id, level, mode)
+  if not game.attack_chance or (mode ~= 4 and mode ~= 5 and mode ~= 7 and mode ~= 8) then return end
+  local frame = charon.frame and charon.frame()
+  local saved = missile_rolls[class_id]
+  if frame and saved and saved.frame == frame and saved.level == level and saved.mode == mode then
+    return saved.chance
+  end
+  local chance = game.attack_chance(class_id, mode, 'ar_missile', level)
+  if frame then missile_rolls[class_id] = { frame = frame, level = level, mode = mode, chance = chance } end
+  return chance
+end
+
+function value.hits(class_id, missile, mode, physical, level)
+  if not class_id then return 1 end
+  local rolls = not missile or missile.checks_to_hit ~= false
+  local blockable = physical ~= false
+  if not rolls and not blockable then return 1 end
+  if missile and missile.checks_to_hit ~= nil then
+    -- The block percentage uses the player's current movement. Ignore the
+    -- returned AR percentage altogether if this shot skips that roll.
+    local chance = missile_roll(class_id, level, mode)
+    if chance then
+      return (rolls and chance.to_hit / 100 or 1) * (blockable and 1 - chance.block / 100 or 1)
+    end
+  end
+  if not game.hit_chance then return 1 end
   local t = charon.now()
   local known = hits[class_id]
-  if known and t - known.at < HITS_MS and t >= known.at then return known.share end
-  local chance, block = game.hit_chance(class_id)
-  local share = chance and chance / 100 * (1 - (block or 0) / 100) or 1
-  if chance and not known then
-    print(string.format('value: class %d lands %d%% of its blows on her as the game reckons it (block %d%%)',
-      class_id, chance, block or 0))
+  if not known or t < known.at or t - known.at >= HITS_MS then
+    local chance, block = game.hit_chance(class_id)
+    if chance and not known then
+      print(string.format('value: class %d attack rating roll %d%%, block %d%%', class_id, chance, block or 0))
+    end
+    known = { at = t, hit = (chance or 100) / 100, unblocked = 1 - (block or 0) / 100 }
+    hits[class_id] = known
   end
-  hits[class_id] = { at = t, share = share }
-  return share
+  return (rolls and known.hit or 1) * (blockable and known.unblocked or 1)
 end
 
 -- What a blow carries besides its physical damage: MonStats.txt's elemental
@@ -679,12 +693,13 @@ end
 -- their kin was a third of what they did.)
 -- (Also returns the missile's row when the blow is one let fly, and the
 -- animation the blow is, for how long it takes.)
-local function blow(info)
+local function blow(info, observed)
   if not (info and info.attack_max) then return 0 end
   local first, second = struck(info, 4) + carried(info, 4), struck(info, 5) + carried(info, 5)
   local best, flies, mode = math.max(first, second), nil, second > first and 5 or 4
+  if observed then best = 0 end
   for _, entry in ipairs(info.missiles or {}) do
-    local hit = flown(info, entry)
+    local hit = (not observed or observed == entry.id) and flown(info, entry)
     if hit and hit >= best and hit > 0 then best, flies, mode = hit, value.missile(entry.id), entry.mode end
   end
   return best, flies, mode
@@ -713,17 +728,20 @@ end
 -- incoming damage properly for risk assessment").
 local ELITE_ADDED = { 27, 9, 17, 18 }
 local elite_rows, elite_blows = {}, {}
-function value.elite_blow(unit, info)
+local function elite_blow(unit, info, observed)
   if not (game.umod_constant and unit.enchants and info) then return nil end
   local up = (unit.unique or unit.superunique or unit.minion) and 3 or unit.champion and 2 or 0
   if up == 0 then return nil end
   local key = unit.class_id .. ':' .. up .. ':' .. table.concat(unit.enchants, ',') .. (unit.champion and 'c' or '')
-  if elite_blows[key] ~= nil then return elite_blows[key] or nil end
+  if observed then key = key .. '/shot/' .. observed end
+  local last = elite_blows[key]
+  if last then return last.hit, last.info, last.missile, last.mode end
+  if last == false then return nil end
   local level = (info.own_level or info.level or 1) + up
   local row_key = unit.class_id .. ':' .. level
   if elite_rows[row_key] == nil then elite_rows[row_key] = game.monster_info(unit.class_id, level) or false end
   local own = elite_rows[row_key]
-  local hit, flies = blow(own or nil)
+  local hit, flies, mode = blow(own or nil, observed)
   if hit <= 0 then
     elite_blows[key] = false
     return nil
@@ -738,36 +756,88 @@ function value.elite_blow(unit, info)
   -- Multiple Shots (29): with every missile it lets fly go two more, aimed a
   -- subtile to each side of her (0x5A3610), unless the missile's row says no.
   -- All three are taken to land on her where she stands: not measured.
-  local shots = has[29] and flies and flies.multishot ~= false and 3 or 1
+  local shots = not observed and has[29] and flies and flies.multishot ~= false and 3 or 1
   physical = physical * shots
   local added = 0
   for _, id in ipairs(ELITE_ADDED) do
     if has[id] then added = added + (constant(28) + constant(31)) / 2 * (own.level_damage or 0) / 100 end
   end
-  elite_blows[key] = physical + added
+  elite_blows[key] = { hit = physical + added, info = own, missile = flies, mode = mode }
   print(string.format('value: %s (class %d, level %d, modifiers %s) blows for %.1f: %.1f of its kind at that level, %+.0f%%%s%s, and %.1f added',
     tostring(unit.name), unit.class_id, level, table.concat(unit.enchants, ','), physical + added, hit, percent,
     has[7] and ', doubled by its curse' or '', shots > 1 and ', three shots at a time' or '', added))
-  return physical + added
+  return physical + added, own, flies, mode
+end
+
+function value.elite_blow(unit, info)
+  local hit = elite_blow(unit, info)
+  return hit
 end
 
 -- (`chilled`: as under a chill. A boss is left at a blow a second: what an
 -- act boss does to her is mostly not its swing.)
-function value.table_dps(unit, chilled)
-  local info = value.monster(unit.class_id)
-  local hit, _, mode = blow(info)
-  -- No table damage (an older host, or a monster that only casts): scale with level.
+local ELITE_DAMAGE, CHAMPION_DAMAGE = 2, 1.5
+-- For a shot already in flight, require its own missile row. Never give
+-- it the cadence of the shooter's strongest attack or count a volley twice.
+local function attack_damage(unit, info, observed)
+  local hit, missile, mode = blow(info, observed)
+  local elite, own, elevated_missile, elevated_mode = elite_blow(unit, info, observed)
+  if elite then hit, info, missile, mode = elite, own, elevated_missile, elevated_mode end
+  if observed and not missile then return end
   if hit <= 0 then hit = 1 + 0.75 * (info and info.level or 1) end
-  if info and info.boss then return hit end
-  local level = (info and (info.own_level or info.level) or 1)
+  if not elite then
+    if unit.unique or unit.superunique then hit = hit * ELITE_DAMAGE
+    elseif unit.champion then hit = hit * CHAMPION_DAMAGE end
+  end
+  local physical
+  if missile and not missile.formula and missile.checks_to_hit ~= nil then
+    physical = (missile.max or 0) > 0 or ((missile.source_damage or 0) > 0 and struck(info, mode) > 0)
+  end
+  return hit, missile, mode, physical
+end
+
+local function attack_level(unit, info)
+  return (info and (info.own_level or info.level) or 1)
     + ((unit.unique or unit.superunique or unit.minion) and 3 or unit.champion and 2 or 0)
+end
+
+local function attack_rate(unit, chilled)
+  local info = value.monster(unit.class_id)
+  if info and info.boss then
+    local hit = blow(info)
+    return hit > 0 and hit or 1 + 0.75 * (info.level or 1)
+  end
+  local hit, missile, mode, physical = attack_damage(unit, info)
+  local level = attack_level(unit, info)
   local raised, quickened = value.auras(unit, level)
   local pace = value.cadence(info, mode or 4, (chilled and value.chill(unit.class_id) or 1) * quickened) * raised
-  local elite = value.elite_blow(unit, info)
-  if elite then return elite * pace end
-  if unit.unique or unit.superunique then return hit * ELITE_DAMAGE * pace end
-  if unit.champion then return hit * CHAMPION_DAMAGE * pace end
-  return hit * pace
+  return hit * pace, missile, mode, physical, level
+end
+
+function value.table_dps(unit, chilled)
+  local rate = attack_rate(unit, chilled)
+  return rate
+end
+
+function value.dps(unit, chilled)
+  local rate, missile, mode, physical, level = attack_rate(unit, chilled)
+  return rate * value.lands(unit.class_id) * value.hits(unit.class_id, missile, mode, physical, level)
+end
+
+function value.incoming(unit, id)
+  if not id or not unit.class_id then return value.dps(unit) end
+  local info = value.monster(unit.class_id)
+  local hit, missile, mode, physical = attack_damage(unit, info, id)
+  if hit then
+    local level = attack_level(unit, info)
+    local raised = value.auras(unit, level)
+    return hit * raised * value.hits(unit.class_id, missile, mode, physical, level)
+  end
+  -- An unidentified skill or formula has no calibrated impact magnitude.
+  -- Retain the owner estimate, using the observed projectile's ToHit flag.
+  local shot = value.missile(id)
+  if not shot or shot.checks_to_hit == nil then return value.dps(unit) end
+  return value.table_dps(unit) * value.lands(unit.class_id) * value.hits(unit.class_id, shot)
 end
 
 -- Names of monsters that bring others back; killing them first saves time.

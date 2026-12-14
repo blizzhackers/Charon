@@ -21,7 +21,7 @@ return {
       -- has nothing on until she has it.
       if flag('corpse_area') and me.in_town then return 'corpse' end
       -- Request a full quest record once before trusting the client's quest bits.
-      if me.in_town and not m.data.quests_synced then return 'sync_quests' end
+      if not m.data.quests_synced and (me.in_town or m.data.andariel_credit_refresh) then return 'sync_quests' end
       -- Likewise the waypoint list is only current once a waypoint panel has
       -- opened this game (before that it is missing or left over from the last
       -- game): open the town's once per game, unless the goal is next door.
@@ -50,7 +50,10 @@ return {
       -- offers a merc without the quest, then hire a cold merc and it's
       -- business as usual"). Not while one lies dead: she is brought back.
       local merc = town.mercenary()
-      if (build.hireling or me.class ~= 'sorceress') and me.in_town and not m.data.hire_tried and (not merc or merc.dead)
+      -- Hiring requires a new game to clear the hire list, which would undo damage to Andariel.
+      local can_hire = me.in_town and not m.data.hire_tried
+        and not (build.andy_finish and m.data.andariel_supply_damaged)
+      if can_hire and (build.hireling or me.class ~= 'sorceress') and (not merc or merc.dead)
         and me.level >= (build.hireling or 8) and not town.dead_mercenary()
         and RAVEN.liquid(me) >= HIRE_MIN_GOLD then
         m.data.hire_cold = build.hireling and true or nil
@@ -72,7 +75,7 @@ return {
       end
       -- And a Rogue who shoots fire is changed for one who shoots cold, at
       -- once, with the gold for it.
-      if build.hireling and me.in_town and not m.data.hire_tried and merc and not merc.dead
+      if can_hire and build.hireling and merc and not merc.dead
         and RAVEN.cold(merc) == false and (flag('raven_hires') or 0) < RAVEN.hires
         and RAVEN.liquid(me) >= HIRE_MIN_GOLD then
         m.data.hire_cold = true
@@ -130,21 +133,34 @@ return {
       if flag('corpse_area') then return 'corpse' end
       -- The Den's reward is Akara's to give, and a new game starts beside her.
       local den = game.quest(QUEST_DEN)
-      if me.in_town and den and den.reward_pending and not den.completed and not m.data.den_reward_tried then
-        return 'den_reward', 'Akara, for the Den'
+      if den and den.reward_pending and not den.completed then
+        -- Credit can arrive during a gear swap. Resume the clear state's return to Akara.
+        if me.area == DEN then return 'clear', 'Den reward pending' end
+        if me.in_town and not m.data.den_reward_tried then return 'den_reward', 'Akara, for the Den' end
       end
       local step, step_why = opening(m, me)
       if step then return step, step_why end
       local staging = m.data.boss_supply_stage
+      if not staging and me.in_town and flag('progress_supply_recovery') then
+        staging = { recover = true }
+        m.data.boss_supply_stage, m.data.farm_commit = staging, nil
+      end
       if staging then
-        if PROGRESS.supply_deficit() == 0 then
+        if PROGRESS.supply_deficit(staging.recover) == 0 then
           m.data.boss_supply_stage, m.data.farm_commit = nil, nil
+          if staging.recover then
+            set_flag('progress_supply_recovery', nil)
+            if build.check_boss_departure then set_flag('recovery_failed_area', nil) end
+            set_flag('dead_end.level', nil)
+            set_flag('dead_end.count', nil)
+          end
           print('andariel: carried supply reserve restored; resume the boss route')
         else
-          SCOPE.refuse('boss_supply_stage', 'supplies for Andariel') -- pilot: the stop rule
-          staging.farm = PROGRESS.supply_farm(m, me, staging.farm)
+          if not build.andy_finish then SCOPE.refuse('boss_supply_stage', 'supplies for Andariel') end
+          staging.farm = PROGRESS.supply_farm(m, me, staging.farm, staging.recover)
           if not staging.farm then return 'save_exit', 'no unspent boss supply farm via a known waypoint' end
-          return 'farm', 'supplies for Andariel via ' .. game.level_name(staging.farm.via)
+          return 'farm', (staging.recover and 'rebuild the depleted reserve via ' or 'supplies for Andariel via ')
+            .. game.level_name(staging.farm.via)
         end
       end
       -- Blood Raven, once she is of the level for it: to the Burial Grounds
@@ -173,9 +189,24 @@ return {
         -- A boss is always fought once she stands on its level.
         if me.area == CATACOMBS_4 then return 'andariel' end
         local goal, trial = objective(m, me, nil, true)
+        if goal and goal.progress and me.in_town and not m.data.town_done and visit:needs(me) then
+          return 'town', 'stock supplies for Andariel'
+        end
         local sell, sell_why = cash_in(m, me)
         if sell then return sell, sell_why end
         if not goal then return 'save_exit', 'nothing left in this game that pays' end
+        -- A new game heals her without replacing a single dose. Check
+        -- what actually left the shop before committing to the waypoint.
+        if build.check_boss_departure and goal.progress and me.in_town and store.get('pilot.autonomous') == true then
+          local due, tp, hp, mp = PROGRESS.supply_deficit(true)
+          local gold = stock.gold(me)
+          if due > gold and (hp == 0 or mp == 0) then
+            set_flag('progress_supply_recovery', true)
+            m.data.town_done = true
+            print(string.format('objective: unfunded departure hp=%d mp=%d tp=%d gold=%d reserve_cost=%d', hp, mp, tp, gold, due))
+            return -- the ordinary recovery owner chooses the farm on the next tick
+          end
+        end
         if goal.refresh then
           m.data.objective = nil
           return 'save_exit', goal.refresh

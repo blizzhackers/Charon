@@ -3,9 +3,11 @@
  */
 #include "headers/pathfinding.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <deque>
+#include <limits>
 #include <queue>
 #include <stdexcept>
 #include <utility>
@@ -42,6 +44,325 @@ double PathLength(const std::vector<Point>& points) {
         distance += std::hypot(dx, dy);
     }
     return distance;
+}
+
+namespace {
+
+constexpr int PassageWorldSize = 65536;
+constexpr int PassageWindow = 20;
+constexpr int PassageSide = 2 * PassageWindow + 1;
+constexpr double PassageMinLeg = 2.5;
+
+bool PassageWorldPosition(double x) {
+    return x >= 0 && x < PassageWorldSize;
+}
+
+bool PassageDiskContains(const PassageDisk& disk, double x, double y, double radius) {
+    const double dx = x - disk.x, dy = y - disk.y;
+    return dx * dx + dy * dy <= radius * radius;
+}
+
+bool PassageDiskPieceClear(const PassageDisk& disk, double fromX, double fromY,
+    double toX, double toY, double fromRadius, double toRadius) {
+    if (PassageDiskContains(disk, fromX, fromY, fromRadius)
+        || PassageDiskContains(disk, toX, toY, toRadius)) return false;
+
+    const double x = fromX - disk.x, y = fromY - disk.y;
+    const double dx = toX - fromX, dy = toY - fromY, grow = toRadius - fromRadius;
+    // The squared clearance is quadratic in fractional segment progress.
+    // After testing both endpoints, only an interior minimum can intersect.
+    const double curvature = dx * dx + dy * dy - grow * grow;
+    const double toward = fromRadius * grow - x * dx - y * dy;
+    if (toward <= 0 || toward >= curvature) return true;
+
+    // The sign at the vertex is the quadratic's determinant divided by
+    // its positive curvature. Expand the determinant as squared cross terms
+    // so a small clearance does not require subtracting two along-leg terms.
+    const double cross = dx * y - dy * x;
+    const double rx = dx * fromRadius - grow * x, ry = dy * fromRadius - grow * y;
+    return cross * cross > rx * rx + ry * ry;
+}
+
+// In relative coordinates each leg is a straight chord. Clip first to
+// the active time interval, then to the disk. Inside the disk the price
+// is a quadratic, so three samples integrate it exactly, even on a very
+// short grazing contact between two game frames.
+double PassageCost(const PassageExposure& zone, double fromX, double fromY,
+    double toX, double toY, double start, double seconds) {
+    const double begin = std::max(start, zone.begin), end = std::min(start + seconds, zone.end);
+    if (end <= begin) return 0;
+    const double vx = (toX - fromX) / seconds - zone.vx, vy = (toY - fromY) / seconds - zone.vy;
+    const double x = fromX - zone.x - zone.vx * start + vx * (begin - start);
+    const double y = fromY - zone.y - zone.vy * start + vy * (begin - start);
+    const double r2 = zone.radius * zone.radius;
+    const auto height = [&](double t) {
+        const double px = x + vx * t, py = y + vy * t;
+        return std::max(0., 1 - (px * px + py * py) / r2);
+    };
+    double a = 0, b = end - begin;
+    if (height(a) == 0 || height(b) == 0) {
+        const double speed2 = vx * vx + vy * vy;
+        if (speed2 == 0) return 0;
+        const double dot = -(x * vx + y * vy);
+        const double cross = x * vy - y * vx;
+        const double discriminant = speed2 * r2 - cross * cross;
+        if (discriminant <= 0) return 0;
+        const double half = std::sqrt(discriminant);
+        a = std::max(a, (dot - half) / speed2);
+        b = std::min(b, (dot + half) / speed2);
+        if (b <= a) return 0;
+    }
+    return zone.cost * (b - a) * (height(a) + 4 * height((a + b) / 2) + height(b)) / 6;
+}
+
+struct PassageSearch {
+    const PassageOptions& options;
+    const GoalTest& blocked;
+    const std::function<bool()>& expired;
+    Point startCell;
+    PassageResult result;
+    std::array<uint8_t, PassageSide * PassageSide> cells{};
+    std::array<PassageDisk, MaxPassageDisks> disks;
+    size_t diskCount = 0;
+
+    bool Exhausted() {
+        // A priced direct leg may already have been found. Never expose it
+        // as the winner of an incomplete search, even to a native caller.
+        const auto reads = result.reads, work = result.work;
+        result = {};
+        result.status = PassageStatus::Budget;
+        result.reads = reads;
+        result.work = work;
+        return false;
+    }
+
+    bool Poll() {
+        if (result.status == PassageStatus::Budget) return false;
+        if (!expired || !expired()) return true;
+        return Exhausted();
+    }
+
+    bool Charge() {
+        if (result.work == MaxPassageWork) return Exhausted();
+        ++result.work;
+        return result.work % 32 != 0 || Poll();
+    }
+
+    bool CellClear(int x, int y) {
+        if (!Charge()) return false;
+        if (x == startCell.x && y == startCell.y) return true;
+        if (!PassageWorldPosition(x) || !PassageWorldPosition(y)) return false;
+        const int dx = x - startCell.x + PassageWindow, dy = y - startCell.y + PassageWindow;
+        if (dx < 0 || dy < 0 || dx >= PassageSide || dy >= PassageSide) return false;
+        uint8_t& cell = cells[dy * PassageSide + dx];
+        if (cell == 0) {
+            if (!Poll()) return false;
+            ++result.reads;
+            cell = blocked(x, y) ? 2 : 1;
+        }
+        return cell == 1;
+    }
+
+    bool TerrainClear(double fromX, double fromY, Point to) {
+        int x = int(std::floor(fromX)), y = int(std::floor(fromY));
+        if (!CellClear(x, y)) return false;
+        // A fractional departure can be exactly on a closed cell edge.
+        // Include all cells touched at that instant, even behind the motion.
+        if (fromX == x && !CellClear(x - 1, y)) return false;
+        if (fromY == y && !CellClear(x, y - 1)) return false;
+        if (fromX == x && fromY == y && !CellClear(x - 1, y - 1)) return false;
+
+        const int sx = x < to.x ? 1 : -1, sy = y < to.y ? 1 : -1;
+        const double dx = std::abs(to.x + 0.5 - fromX), dy = std::abs(to.y + 0.5 - fromY);
+        constexpr double done = std::numeric_limits<double>::infinity();
+        while (x != to.x || y != to.y) {
+            // Compare the crossing times by cross multiplication, using the
+            // original start on every iteration to avoid accumulated error.
+            const double nextX = x == to.x ? done : std::abs(x + (sx > 0) - fromX) * dy;
+            const double nextY = y == to.y ? done : std::abs(y + (sy > 0) - fromY) * dx;
+            if (nextX == nextY && (!CellClear(x + sx, y) || !CellClear(x, y + sy))) return false;
+            if (nextX <= nextY) x += sx;
+            if (nextY <= nextX) y += sy;
+            if (!CellClear(x, y)) return false;
+        }
+        return true;
+    }
+
+    bool DisksClear(double fromX, double fromY, double toX, double toY,
+        double elapsed, double travel) {
+        const double beginTime = std::min(elapsed, options.horizon);
+        const double endTime = std::min(elapsed + travel, options.horizon);
+        const bool split = elapsed < options.horizon && options.horizon < elapsed + travel;
+        const double fraction = split ? (options.horizon - elapsed) / travel : 1;
+        const double splitX = fromX + fraction * (toX - fromX);
+        const double splitY = fromY + fraction * (toY - fromY);
+        for (size_t i = 0; i < diskCount; ++i) {
+            if (!Charge()) return false;
+            const auto& disk = disks[i];
+            const double r0 = disk.radius + disk.pace * beginTime;
+            const double r1 = disk.radius + disk.pace * endTime;
+            // In the disk's frame the center is fixed and the player still
+            // follows straight segments. Time starts at capture, even for
+            // the second leg, and only radial growth stops at the horizon.
+            const double ax = fromX - disk.vx * elapsed, ay = fromY - disk.vy * elapsed;
+            const double bx = toX - disk.vx * (elapsed + travel), by = toY - disk.vy * (elapsed + travel);
+            if (split && disk.pace > 0) {
+                const double sx = splitX - disk.vx * endTime, sy = splitY - disk.vy * endTime;
+                if (!PassageDiskPieceClear(disk, ax, ay, sx, sy, r0, r1)
+                    || !PassageDiskPieceClear(disk, sx, sy, bx, by, r1, r1)) return false;
+            } else if (!PassageDiskPieceClear(disk, ax, ay, bx, by, r0, r1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool LegClear(double fromX, double fromY, Point to, double elapsed, double travel) {
+        return DisksClear(fromX, fromY, to.x + 0.5, to.y + 0.5, elapsed, travel)
+            && TerrainClear(fromX, fromY, to);
+    }
+
+    bool Price(double fromX, double fromY, Point to, double elapsed, double travel, double& cost) {
+        for (size_t i = 0; i < options.exposureCount; ++i) {
+            if (!Charge()) return false;
+            cost += PassageCost(options.exposures[i], fromX, fromY, to.x + 0.5, to.y + 0.5, elapsed, travel);
+        }
+        return true;
+    }
+};
+
+}
+
+PassageResult FindPassage(const PassageOptions& options, const GoalTest& blocked,
+    const std::function<bool()>& expired) {
+    const double startX = options.startX, startY = options.startY;
+    const double goalX = options.goal.x + 0.5, goalY = options.goal.y + 0.5;
+    const double dx = goalX - startX, dy = goalY - startY;
+    if (!blocked || !PassageWorldPosition(startX) || !PassageWorldPosition(startY)
+        || !PassageWorldPosition(goalX) || !PassageWorldPosition(goalY)
+        || std::abs(dx) > 16 || std::abs(dy) > 16
+        || !(options.pace >= 0.01 && options.pace <= 1000)
+        || !(options.detourSeconds >= 0 && options.detourSeconds <= 60)
+        || !(options.horizon >= 0 && options.horizon <= 60)
+        || options.diskCount > MaxPassageDisks || (options.diskCount && !options.disks)
+        || options.exposureCount > MaxPassageDisks || (options.exposureCount && !options.exposures)) return {};
+
+    const Point startCell{int(std::floor(startX)), int(std::floor(startY))};
+    PassageSearch search{options, blocked, expired, startCell};
+    if (!search.Poll()) return search.result;
+    for (size_t i = 0; i < options.exposureCount; ++i) {
+        if (!search.Charge()) return search.result;
+        const auto& z = options.exposures[i];
+        if (!PassageWorldPosition(z.x) || !PassageWorldPosition(z.y)
+            || !(z.radius >= 0.01 && z.radius <= 1000 && z.cost >= 0 && z.cost <= 1000)
+            || !(std::abs(z.vx) <= 1000 && std::abs(z.vy) <= 1000)
+            || !(z.begin >= 0 && z.begin < z.end && z.end <= 3600)) return {};
+    }
+
+    const double direct = std::sqrt(dx * dx + dy * dy), directTime = direct / options.pace;
+    const double extraLength = options.detourSeconds * options.pace;
+    const double lengthLimit = direct + extraLength;
+    const double lastTime = std::min(options.horizon, directTime + options.detourSeconds);
+    bool endpointBlocked = false;
+    for (size_t i = 0; i < options.diskCount; ++i) {
+        if (!search.Charge()) return search.result;
+        const auto& disk = options.disks[i];
+        if (!PassageWorldPosition(disk.x) || !PassageWorldPosition(disk.y)
+            || !(disk.radius >= 0 && disk.radius <= 1000) || !(disk.pace >= 0 && disk.pace <= 1000)
+            || !(std::abs(disk.vx) <= 1000 && std::abs(disk.vy) <= 1000)) return {};
+        if (disk.vx != 0 || disk.vy != 0) {
+            // A later arrival can find the goal clear. Test moving disks
+            // along each candidate, including those starting outside the window.
+            endpointBlocked |= PassageDiskContains(disk, startX, startY, disk.radius);
+            search.disks[search.diskCount++] = disk;
+            continue;
+        }
+        // Discard disks that cannot reach the local window by the route's
+        // latest admissible arrival. The window contains both legs in full.
+        const double nearestX = std::clamp(disk.x, double(startCell.x - PassageWindow),
+            double(startCell.x + PassageWindow + 1));
+        const double nearestY = std::clamp(disk.y, double(startCell.y - PassageWindow),
+            double(startCell.y + PassageWindow + 1));
+        if (!PassageDiskContains(disk, nearestX, nearestY, disk.radius + disk.pace * lastTime)) continue;
+        endpointBlocked |= PassageDiskContains(disk, startX, startY, disk.radius)
+            || PassageDiskContains(disk, goalX, goalY,
+                disk.radius + disk.pace * std::min(options.horizon, directTime));
+        search.disks[search.diskCount++] = disk;
+    }
+    if (endpointBlocked) {
+        if (search.Poll()) search.result.status = PassageStatus::Blocked;
+        return search.result;
+    }
+    double bestCost = std::numeric_limits<double>::infinity();
+    if (search.LegClear(startX, startY, options.goal, 0, directTime)) {
+        double price = 0;
+        if (!search.Price(startX, startY, options.goal, 0, directTime, price) || !search.Poll()) return search.result;
+        search.result.status = PassageStatus::Direct;
+        search.result.seconds = directTime;
+        search.result.directExposureSeconds = search.result.exposureSeconds = price;
+        if (price == 0 || extraLength == 0) return search.result;
+        bestCost = direct + price * options.pace;
+    } else if (extraLength == 0 || !search.CellClear(options.goal.x, options.goal.y)) {
+        if (search.Poll()) search.result.status = PassageStatus::Blocked;
+        return search.result;
+    }
+
+    // The length cap places every admissible via inside an ellipse with the
+    // two endpoints as foci. Its axis-aligned bounds cut the enumeration on
+    // short legs and small detour budgets. Round outwards before clamping.
+    const double minorSquared = extraLength * (lengthLimit + direct) / 4;
+    const double radiusX = std::sqrt(minorSquared + dx * dx / 4);
+    const double radiusY = std::sqrt(minorSquared + dy * dy / 4);
+    const double centerX = startX + dx / 2 - 0.5, centerY = startY + dy / 2 - 0.5;
+    const int minX = std::max({0, startCell.x - PassageWindow, int(std::floor(centerX - radiusX))});
+    const int minY = std::max({0, startCell.y - PassageWindow, int(std::floor(centerY - radiusY))});
+    const int maxX = std::min({PassageWorldSize - 1, startCell.x + PassageWindow, int(std::ceil(centerX + radiusX))});
+    const int maxY = std::min({PassageWorldSize - 1, startCell.y + PassageWindow, int(std::ceil(centerY + radiusY))});
+
+    std::optional<Point> via;
+    double chosen = 0;
+    const double advanceEnd = dx * dx + dy * dy;
+    for (int y = minY; y <= maxY; ++y) {
+        for (int x = minX; x <= maxX; ++x) {
+            if (search.result.status == PassageStatus::Budget || !search.Charge()) return search.result;
+            const double vx = x + 0.5 - startX, vy = y + 0.5 - startY;
+            const double advance = vx * dx + vy * dy;
+            if (advance <= 0 || advance >= advanceEnd) continue;
+            // A collinear waypoint repeats the rejected direct motion.
+            if (vx * dy == vy * dx) continue;
+            const double wx = x + 0.5 - goalX, wy = y + 0.5 - goalY;
+            const double firstSquared = vx * vx + vy * vy, secondSquared = wx * wx + wy * wy;
+            if (firstSquared < PassageMinLeg * PassageMinLeg || secondSquared < PassageMinLeg * PassageMinLeg) continue;
+            const double first = std::sqrt(firstSquared), second = std::sqrt(secondSquared);
+            const double length = first + second;
+            if (length > lengthLimit || length >= bestCost) continue;
+            const double firstTime = first / options.pace;
+            const double secondTime = second / options.pace;
+            if (search.LegClear(startX, startY, {x, y}, 0, firstTime)
+                && search.LegClear(x + 0.5, y + 0.5, options.goal, firstTime, secondTime)) {
+                double price = 0;
+                if (!search.Price(startX, startY, {x, y}, 0, firstTime, price)
+                    || !search.Price(x + 0.5, y + 0.5, options.goal, firstTime, secondTime, price)) return search.result;
+                const double cost = length + price * options.pace;
+                if (cost >= bestCost) continue;
+                via = Point{x, y};
+                bestCost = cost;
+                chosen = length;
+                search.result.exposureSeconds = price;
+            }
+        }
+    }
+    if (search.Poll()) {
+        if (via) {
+            search.result.status = PassageStatus::Via;
+            search.result.via = *via;
+            search.result.seconds = chosen / options.pace;
+            search.result.extraSeconds = std::max(0., chosen - direct) / options.pace;
+        } else if (!search.result.directExposureSeconds) {
+            search.result.status = PassageStatus::Blocked;
+        }
+    }
+    return search.result;
 }
 
 void Grid::Reset(int x, int y, int w, int h) {
@@ -227,9 +548,12 @@ struct PathSearch::Impl {
     const Grid& grid;
     const Grid* padded;
     int marginCost;
+    std::vector<uint8_t> exposure;
     GoalTest isGoal;
     Point hint;
     size_t maxExpansions, pops = 0, initialized = 0, pathSize = 0;
+    PathSearchOutput output;
+    int goalCost = 0;
     uint64_t work = 0;
     std::unique_ptr<Cell[]> cells;
     // Segmented storage avoids relocating all heap entries on a push.
@@ -240,9 +564,9 @@ struct PathSearch::Impl {
     enum Phase { Initialize, Search, Trace, Emit } phase = Initialize;
 
     Impl(const Grid& grid, const Grid* padded, int marginCost, Point start, GoalTest isGoal, Point hint,
-        size_t maxExpansions)
+        size_t maxExpansions, PathSearchOutput output)
         : grid(grid), padded(padded), marginCost(marginCost), isGoal(std::move(isGoal)), hint(hint),
-          maxExpansions(maxExpansions) {
+          maxExpansions(maxExpansions), output(output) {
         ValidateSearchGrid(grid);
         if (padded) ValidateSearchGrid(*padded);
         if (!grid.Passable(start.x, start.y)) status = PathSearchStatus::Exhausted;
@@ -267,6 +591,11 @@ struct PathSearch::Impl {
         const int localX = current % grid.width, localY = current / grid.width;
         const Point p = {grid.originX + localX, grid.originY + localY};
         if (isGoal(p.x, p.y)) {
+            goalCost = currentCost;
+            if (output == PathSearchOutput::Cost) {
+                status = PathSearchStatus::Found;
+                return;
+            }
             cursor = current;
             phase = Trace;
             return;
@@ -280,7 +609,11 @@ struct PathSearch::Impl {
             // No corner cutting: both orthogonal neighbours must be open for a diagonal step.
             if (d >= 4 && (!grid.Passable(nx, p.y) || !grid.Passable(p.x, ny))) continue;
             const int64_t step = d >= 4 ? DiagonalCost : StraightCost;
-            const int64_t nextCost = currentCost + (padded && !padded->Passable(nx, ny) ? step * marginCost : step);
+            int64_t nextCost = currentCost + step;
+            if (padded && !padded->Passable(nx, ny)) {
+                const int extra = exposure.empty() ? 0 : exposure[next];
+                nextCost += extra ? (step * extra + 5) / 10 : step * (marginCost - 1);
+            }
             if (nextCost >= cells[next].cost) continue; // Closed and out-of-range costs cannot improve a cell.
             cells[next] = {int32_t(nextCost), current};
             open.push({nextCost + Octile({nx, ny}, hint), next});
@@ -303,7 +636,7 @@ struct PathSearch::Impl {
         }
         case Search:
             Expand();
-            if (phase == Search) {
+            if (phase == Search && status == PathSearchStatus::Running) {
                 if (open.empty()) status = PathSearchStatus::Exhausted;
                 else if (pops == maxExpansions) status = PathSearchStatus::Limit;
             }
@@ -333,19 +666,29 @@ struct PathSearch::Impl {
 };
 
 PathSearch::PathSearch(const Grid& grid, const Grid* padded, int marginCost, Point start, GoalTest isGoal,
-    Point goalHint, size_t maxExpansions)
-    : impl(std::make_unique<Impl>(grid, padded, marginCost, start, std::move(isGoal), goalHint, maxExpansions)) {}
+    Point goalHint, size_t maxExpansions, PathSearchOutput output)
+    : impl(std::make_unique<Impl>(grid, padded, marginCost, start, std::move(isGoal), goalHint, maxExpansions, output)) {}
 
-PathSearch::PathSearch(const Grid& grid, Point start, GoalTest isGoal, Point goalHint, size_t maxExpansions)
-    : PathSearch(grid, nullptr, 1, start, std::move(isGoal), goalHint, maxExpansions) {}
+PathSearch::PathSearch(const Grid& grid, Point start, GoalTest isGoal, Point goalHint, size_t maxExpansions,
+    PathSearchOutput output)
+    : PathSearch(grid, nullptr, 1, start, std::move(isGoal), goalHint, maxExpansions, output) {}
 
 PathSearch::PathSearch(const Grid& exact, const Grid& padded, Point start, GoalTest isGoal, Point goalHint,
-    int marginCost, size_t maxExpansions)
-    : PathSearch(exact, &padded, std::max(1, marginCost), start, std::move(isGoal), goalHint, maxExpansions) {}
+    int marginCost, size_t maxExpansions, std::vector<uint8_t> exposure)
+    : PathSearch(exact, &padded, std::max(1, marginCost), start, std::move(isGoal), goalHint, maxExpansions,
+        PathSearchOutput::Path) {
+    if (!exposure.empty() && exposure.size() != exact.blocked.size())
+        throw std::invalid_argument("path exposure must have one entry per cell");
+    impl->exposure = std::move(exposure);
+}
 
 PathSearch::~PathSearch() = default;
 PathSearchStatus PathSearch::Status() const { return impl->status; }
 uint64_t PathSearch::WorkDone() const { return impl->work; }
+int PathSearch::CostTenths() const {
+    if (Status() != PathSearchStatus::Found) throw std::logic_error("path search: no goal cost");
+    return impl->goalCost;
+}
 PathSearchStatus PathSearch::Step(size_t maxWork) {
     for (size_t i = 0; i < maxWork && Status() == PathSearchStatus::Running; ++i) impl->One();
     return Status();
@@ -569,8 +912,8 @@ struct GridLineWalk {
 
     bool Done() const { return state == Blocked || state == Clear; }
 
-    template<bool Budgeted, typename Distance>
-    size_t Walk(const Grid& grid, size_t maxWork) {
+    template<bool Budgeted, typename Distance, class Collision>
+    size_t Walk(const Collision& grid, size_t maxWork) {
         int x = at.x, y = at.y;
         const int tx = target.x, ty = target.y;
         const Distance run = Distance(dx), rise = Distance(dy);
@@ -617,8 +960,8 @@ struct GridLineWalk {
         return used;
     }
 
-    template<bool Budgeted>
-    size_t Advance(const Grid& grid, size_t maxWork = 0) {
+    template<bool Budgeted, class Collision>
+    size_t Advance(const Collision& grid, size_t maxWork = 0) {
         if constexpr (Budgeted) if (!maxWork) return 0;
         // Preserve the normal subtiles' 32-bit arithmetic on Win32. Use the
         // wide variant when even doubling a step's accumulated error could overflow.
@@ -634,6 +977,34 @@ bool LineClear(const Grid& grid, Point a, Point b) {
     walk.Reset(a,b);
     walk.Advance<false>(grid);
     return walk.state == GridLineWalk::Clear;
+}
+
+std::optional<Point> ShortenLocalLine(Point start, Point goal, const GoalTest& passable) {
+    constexpr int MaxSteps = 12; // local tactical window
+    const auto steps = std::max(std::abs(int64_t(goal.x)-start.x),std::abs(int64_t(goal.y)-start.y));
+    if (steps < 2 || steps > MaxSteps) return {};
+    struct Collision {
+        const GoalTest& test;
+        bool Passable(int x, int y) const { return test(x,y); }
+    } collision{passable};
+
+    GridLineWalk walk;
+    walk.Reset(start,goal);
+    walk.Advance<true>(collision,1); // Check the start without taking a step.
+    std::array<Point,MaxSteps-1> prefix;
+    size_t count = 0;
+    while (!walk.Done()) {
+        walk.Advance<true>(collision,1);
+        if (!walk.Done()) prefix[count++] = walk.at;
+    }
+    // Asking for an earlier cell can change the slope and the raster.
+    while (count) {
+        const Point candidate = prefix[--count];
+        walk.Reset(start,candidate);
+        walk.Advance<false>(collision);
+        if (walk.state == GridLineWalk::Clear) return candidate;
+    }
+    return {};
 }
 
 std::vector<Point> Simplify(const Grid& grid, const std::vector<Point>& path, int maxStep) {
@@ -680,19 +1051,42 @@ std::vector<Point> SimplifySqueezing(const Grid& exact, const Grid& padded, cons
     return waypoints;
 }
 
-size_t BlockZones(Grid& grid, const std::vector<Zone>& zones, Point start, const Point* goal) {
+size_t BlockZones(Grid& grid, const std::vector<Zone>& zones, Point start, const Point* goal, bool exemptEndpoints,
+    std::vector<uint8_t>* exposure) {
     size_t marked = 0;
+    if (exposure) {
+        exposure->clear();
+        if (std::any_of(zones.begin(), zones.end(), [](const Zone& z) { return z.exposure > 0; }))
+            exposure->resize(grid.blocked.size());
+        else exposure = nullptr;
+    }
     auto inside = [](const Zone& zone, Point p) {
         const double dx = p.x + 0.5 - zone.x, dy = p.y + 0.5 - zone.y;
         return dx * dx + dy * dy <= zone.radius * zone.radius;
     };
     for (const Zone& zone : zones) {
-        if (zone.radius <= 0 || inside(zone, start) || (goal && inside(zone, *goal))) continue;
+        if (zone.radius <= 0 || (exemptEndpoints && (inside(zone, start) || (goal && inside(zone, *goal))))) continue;
         const int reach = (int)std::ceil(zone.radius);
         const int cx = (int)std::floor(zone.x), cy = (int)std::floor(zone.y);
         for (int y = cy - reach; y <= cy + reach; ++y) {
             for (int x = cx - reach; x <= cx + reach; ++x) {
-                if (grid.Contains(x, y) && inside(zone, { x, y })) grid.blocked[grid.Index(x, y)] = 1;
+                if (!grid.Contains(x, y) || !inside(zone, { x, y })) continue;
+                const size_t index = grid.Index(x, y);
+                if (exposure) {
+                    auto& extra = (*exposure)[index];
+                    // Flat zones supersede graded ones in either input order. Distinct
+                    // sources otherwise contribute independently at the cell center.
+                    if (grid.blocked[index] && !extra) continue;
+                    if (zone.exposure > 0) {
+                        const double dx = x + 0.5 - zone.x, dy = y + 0.5 - zone.y;
+                        const double r2 = zone.radius * zone.radius;
+                        const double weight = r2 > 0 ? 1 - (dx * dx + dy * dy) / r2 : 1.0;
+                        const int price = int(std::min(255.0, 10 * zone.exposure * weight + 0.5));
+                        if (!price) continue;
+                        extra = uint8_t(std::min(255, extra + price));
+                    } else extra = 0;
+                }
+                grid.blocked[index] = 1;
             }
         }
         ++marked;
@@ -772,6 +1166,66 @@ double MissileDanger(const std::vector<Missile>& missiles, double x, double y) {
     return danger;
 }
 
+double MissileDangerOnLeg(const Missile* missiles, size_t count, double x, double y,
+                          double toX, double toY, double travel, MissileWeight weight, const double* releases,
+                          const bool* aimAtRelease) {
+    const double dx = toX - x, dy = toY - y, length = std::hypot(dx,dy);
+    const double stop = travel > length ? length / travel : 1;
+    const double scale = length > travel ? travel / length : 1;
+    double danger = 0;
+    for (size_t i = 0; i < count; ++i) {
+        auto m = missiles[i];
+        const double release = releases ? releases[i] : 0;
+        if (aimAtRelease && aimAtRelease[i]) {
+            // Normal 1.14d observations for missiles 2 and 3 match the
+            // release-frame cell. After release the projectile is straight.
+            const double fraction = length > 0 ? std::min(1.,travel*release/length) : 0.;
+            const double aimX = std::floor(x + dx*fraction) + .5 - m.x;
+            const double aimY = std::floor(y + dy*fraction) + .5 - m.y;
+            const double distance = std::hypot(aimX, aimY);
+            const double flight = std::hypot(m.toX - m.x, m.toY - m.y);
+            if (flight < .1) continue;
+            if (distance == 0) {
+                // Same cell at launch. No direction can separate them in time.
+                danger += weight == MissileWeight::LifeShare ? m.hit : 2.0;
+                continue;
+            }
+            m.toX = m.x + aimX * (flight / distance);
+            m.toY = m.y + aimY * (flight / distance);
+        }
+        const double vx = m.toX - m.x, vy = m.toY - m.y;
+        if (vx*vx + vy*vy < 0.01) continue; // stationary effects belong to the ground layer
+        const double cost = weight == MissileWeight::LifeShare ? m.hit : 2.0;
+        if (length == 0 || travel == 0) {
+            danger += cost * LaneNearness(m,x,y);
+            continue;
+        }
+        if (release >= stop) {
+            danger += cost * LaneNearness(m,toX,toY);
+            continue;
+        }
+        // Measure the common part of the moving leg in the missile's
+        // clock. Never extend a delayed shot backwards before release.
+        const double walked = release > 0 ? release / stop : 0;
+        const double moving = release > 0 ? (stop - release) / (1 - release) : stop;
+        const double ax = m.x - x - dx*scale*walked, ay = m.y - y - dy*scale*walked;
+        const double sx = vx*moving - dx*scale*(1-walked), sy = vy*moving - dy*scale*(1-walked);
+        const double square = sx*sx + sy*sy, toward = -(ax*sx + ay*sy);
+        double nearest = 1.5;
+        if (toward >= 0) {
+            const double t = square > 0 ? std::min(1.,toward/square) : 0;
+            nearest = std::hypot(ax + t*sx,ay + t*sy);
+        }
+        if (stop < 1) {
+            const double bx = ax + sx, by = ay + sy;
+            const double t = std::clamp(-(bx*vx + by*vy)/(vx*vx + vy*vy),0.,1-moving);
+            if (t > 0) nearest = std::min(nearest,std::hypot(bx + t*vx,by + t*vy));
+        }
+        danger += cost * std::max(0.,1 - nearest/1.5);
+    }
+    return danger;
+}
+
 double MissileShare(const std::vector<Missile>& missiles, double x, double y) {
     double share = 0;
     for (const Missile& m : missiles) share += m.hit * LaneNearness(m, x, y);
@@ -825,6 +1279,10 @@ bool GroundHazardClear(const std::vector<GroundHazard>& hazards, double x1, doub
 namespace {
 
 constexpr double SafeSpotDiagonal = 1.414;
+
+bool HasVolley(const SafeSpotOptions& options) {
+    return options.risk && options.volley.damage > 0 && !options.targets.empty();
+}
 
 std::vector<Threat> ProjectSafeSpotThreats(Point player, const std::vector<Threat>& threats,
     const SafeSpotSettings& settings) {
@@ -946,12 +1404,12 @@ struct SafeSpotSearch::Impl {
     std::vector<int32_t> parent;
     Queue open;
     Phase phase = Route;
-    double headingX = 0, headingY = 0;
+    double headingX = 0, headingY = 0, initialGoalDistance = 0;
     double currentCost = 0;
     int32_t current = 0;
     int currentX = 0, currentY = 0, direction = 8;
     size_t nextCell = 0, missile = 0, pathSize = 0;
-    double stayScore = 0, bestScore = 0, bestForward = 0, penalty = 0;
+    double stayScore = 0, bestScore = 0, bestProgress = 0, penalty = 0;
     int32_t best = -1, cursor = -1, successor = -1;
     bool sectorOpen[8] = {};
     bool scoring = false;
@@ -1003,11 +1461,21 @@ struct SafeSpotSearch::Impl {
 void SafeSpotSearch::Impl::Prepare(const std::vector<Threat>& threats, const SafeSpotOptions& options) {
     auto inside = [&](int x, int y) { return x >= originX && y >= originY && x < originX + side && y < originY + side; };
     auto index = [&](int x, int y) { return size_t(y - originY) * side + size_t(x - originX); };
-    const double headingScale = std::max(std::abs(options.headingX), std::abs(options.headingY));
-    const double headingLength = headingScale > 0 && std::isfinite(headingScale)
-        ? std::hypot(options.headingX / headingScale, options.headingY / headingScale) : 0;
-    headingX = headingLength > 0 ? (options.headingX / headingScale) / headingLength : 0;
-    headingY = headingLength > 0 ? (options.headingY / headingScale) / headingLength : 0;
+    if (settings.hasProgressGoal) {
+        if (!(std::abs(settings.progressGoalX) <= 65535 && std::abs(settings.progressGoalY) <= 65535))
+            throw std::invalid_argument("safe spot search: invalid progress goal");
+        if (settings.headingX != 0 || settings.headingY != 0)
+            throw std::invalid_argument("safe spot search: heading and progress goal are mutually exclusive");
+        if (HasVolley(options))
+            throw std::invalid_argument("safe spot search: progress goal is unavailable with active volley scoring");
+        initialGoalDistance = std::hypot((player.x+0.5)-settings.progressGoalX,(player.y+0.5)-settings.progressGoalY);
+    } else {
+        const double headingScale = std::max(std::abs(options.headingX), std::abs(options.headingY));
+        const double headingLength = headingScale > 0 && std::isfinite(headingScale)
+            ? std::hypot(options.headingX / headingScale, options.headingY / headingScale) : 0;
+        headingX = headingLength > 0 ? (options.headingX / headingScale) / headingLength : 0;
+        headingY = headingLength > 0 ? (options.headingY / headingScale) / headingLength : 0;
+    }
 
     const auto predicted = ProjectSafeSpotThreats(player,threats,options);
 
@@ -1313,17 +1781,23 @@ void SafeSpotSearch::Impl::ScoreCandidate(size_t i, Point at, double targetPenal
         const double angle = std::atan2(double(y - player.y), double(x - player.x));
         sectorOpen[int(std::floor((angle + pi) / (2 * pi) * 8)) & 7] = true;
     }
-    const double forward = (x - player.x) * headingX + (y - player.y) * headingY;
+    double progress = 0;
+    if (settings.hasProgressGoal) {
+        if (i != start)
+            progress = initialGoalDistance - std::hypot((x+0.5)-settings.progressGoalX,(y+0.5)-settings.progressGoalY);
+    } else {
+        progress = (x - player.x) * headingX + (y - player.y) * headingY;
+    }
     const double cellDanger = risk
         ? settings.lifeWeight * RiskAfterWalking(loss[i],rate[i],lane[i],length[i],pace,settings.horizon)
         : danger[i];
     const double score = -(cellDanger + settings.travelWeight * length[i] + targetPenalty)
-        + settings.headingWeight * forward;
+        + settings.headingWeight * progress;
     const bool better = score > bestScore + 1e-9;
     if (better || (best >= 0 && score > stayScore + 1e-9
-        && std::abs(score - bestScore) <= 1e-9 && forward > bestForward + 1e-9)) {
-        if (better) bestScore = score; // heading ties never lower the primary score anchor
-        bestForward = forward;
+        && std::abs(score - bestScore) <= 1e-9 && progress > bestProgress + 1e-9)) {
+        if (better) bestScore = score; // Progress ties never lower the primary score anchor.
+        bestProgress = progress;
         best = (int32_t)i;
     }
 }
@@ -1434,16 +1908,13 @@ void SafeSpotSearch::Impl::RestartAimedSelection(const SafeSpotValues& here, con
     for (bool& sector : sectorOpen) sector = false;
     best = cursor = successor = -1;
     nextCell = missile = pathSize = 0;
-    stayScore = bestScore = bestForward = penalty = 0;
+    stayScore = bestScore = bestProgress = penalty = 0;
     scoring = false;
     hasTarget = true;
     phase = Stay;
 }
 
 namespace {
-bool HasVolley(const SafeSpotOptions& options) {
-    return options.risk && options.volley.damage > 0 && !options.targets.empty();
-}
 int ValidateSafeSpotWindow(const Grid& grid, Point player, const SafeSpotOptions& options) {
     ValidateSearchGrid(grid);
     const int r = std::max(2,options.radius);

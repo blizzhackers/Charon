@@ -45,9 +45,15 @@ void gameAutomapDraw() {
     }
 }
 
+// Use the current logical canvas. The menu can be 800x600 and the game
+// 640x480 inside the same physical window. A video change needs no new menu.
+static void UpdateDrawSize() {
+    D2::D2GFX_GetWindowSizeByResolutionMode(D2::D2GFX_GetResolutionMode(), &D2::ScreenWidth, &D2::ScreenHeight);
+}
+
 void oogDraw() {
     State["inGame"] = false;
-    D2::D2GFX_GetWindowSizeByResolutionMode(D2::D2GFX_GetResolutionMode(), &D2::ScreenWidth, &D2::ScreenHeight);
+    UpdateDrawSize();
     DWORD old = D2::SetAndReturnLastFont(DEFAULT_FONT);
     for (Feature* f = Features; f; f = f->next) {
         f->oogPostDraw();
@@ -61,6 +67,7 @@ void oogDraw() {
 REMOTEFUNC(unsigned int __stdcall, DRAW_GetTypeOfBorder,(void),0x45ae90);
 
 unsigned int __stdcall gamePreDraw() {
+    UpdateDrawSize();
     for (Feature* f = Features; f; f = f->next) {
         f->preDraw();
     }

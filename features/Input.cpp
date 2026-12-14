@@ -39,9 +39,10 @@ LRESULT CALLBACK WindowProc(_In_ HWND hwnd, _In_ UINT uMsg, _In_ WPARAM wParam, 
     // A scripted game takes no mouse input: its script works through the game's own
     // controls and requests, and a click meant for another window must not reach it
     // (one that did is the likely way a sorceress's run came up a necromancer), nor
-    // focus it.
+    // focus it. In a watched run allow the user to focus the window for
+    // keyboard shortcuts, consuming the activation click either way.
     if (ScriptDriven()) {
-        if (uMsg == WM_MOUSEACTIVATE) return MA_NOACTIVATEANDEAT;
+        if (uMsg == WM_MOUSEACTIVATE) return WatchScript() ? MA_ACTIVATEANDEAT : MA_NOACTIVATEANDEAT;
         if ((uMsg >= WM_MOUSEFIRST && uMsg <= WM_MOUSELAST) || uMsg == WM_MOUSELEAVE || uMsg == WM_MOUSEHOVER) return 0;
     }
     lParam = CharonGL::MapMouseMessage(hwnd, uMsg, lParam);

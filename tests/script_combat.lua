@@ -47,6 +47,53 @@ local function scenario(ranged, enemies)
   return combat.new(build),me,calls
 end
 
+do -- Harm per second of removal can outrank a slow kill on the road.
+  local units = {{x=5,y=0,priority=100},{x=3,y=0}}
+  local c, me = scenario(true, units)
+  local neural = require 'lib.neural_combat'
+  local life, harm, beside = value.life, value.harm, neural.beside
+  local tick, reads = 1, 0
+  charon.frame = function() return tick end
+  value.life = function(u) return u.id == 1 and 80 or 10 end
+  value.harm = function(u) return u.id == 1 and 20 or 10 end
+  neural.beside = function(_,u) reads=reads+1; return u.immune and 0 or 10 end
+  me.area=28
+  assert(c:threat(me,12)==units[1] and reads==0)
+  c.build.order_by_exposure=true
+  assert(c:threat(me,12)==units[2] and c:threat(me,12)==units[2] and reads==2)
+  tick,units[1].life_percent=2,10
+  assert(c:threat(me,12)==units[1] and reads==4,'reprice the new HP snapshot')
+  tick,units[1].immune=3,true
+  assert(c:threat(me,12)==units[2] and reads==6,'no bolt damage gives no removal time')
+  me.area=37
+  assert(c:threat(me,12)==units[1] and reads==6,'do not reorder the boss room')
+  value.life, value.harm, neural.beside = life, harm, beside
+end
+
+do -- Reading the room early must not determine the sight line on later frames.
+  local units = {{x=6,y=0},{x=37,y=1}}
+  local c, me = scenario(true, units)
+  local frame, rays, clear = 20, 0, false
+  charon.frame = function() return frame end
+  charon.now = function() return frame * 40 end
+  game.me = function() return {x=me.x,y=me.y} end -- snapshots, not aliases
+  map.line_of_sight = function(x,y,tx,ty)
+    rays = rays + 1
+    assert(x == me.x and y == me.y and tx == units[1].x and ty == units[1].y)
+    return clear
+  end
+  assert(#c:hostiles(me,8) == 0 and not c:usable(units[1]) and rays == 1)
+  frame, me.x, clear = frame+1, 1, true
+  assert(c:threat(me,8) == units[1] and #c:hostiles(me,8) == 1 and rays == 2)
+  frame, clear = frame+1, false -- closed door, same endpoints
+  assert(not c:usable(units[1]) and rays == 3)
+  units[1].x, clear = 5, true -- a newer target read in the same frame
+  assert(c:usable(units[1]) and rays == 4)
+  frame = frame+1
+  map.line_of_sight = function() error('room unavailable') end
+  assert(c:usable(units[1]), 'an unknown ray must not hide a possible threat')
+end
+
 do -- releasing an engagement is pure cleanup, never another combat decision
   local c,me=scenario(true,{})
   local old_act=act
@@ -217,12 +264,15 @@ end
 
 for _,case in ipairs({
   {bolt=8,nova=1,static=0,off=true},
-  {bolt=7,nova=1,static=1,off=true}, -- the build as it was until 2026-11-15: such a character is reset
-  {bolt=4,nova=1,static=4,off=false},
-  {bolt=5,nova=0,static=0,level=5,off=true},
-  {bolt=4,nova=0,static=0,level=5,off=false},
-  {bolt=4,nova=1,static=0,level=6,off=false},
-  {bolt=4,nova=0,static=1,level=6,off=true},
+  {bolt=7,nova=1,static=1,off=false}, -- level 9 committed Charged Bolt build: 7 CB, 1 FN, 1 SF
+  {bolt=4,nova=1,static=4,off=true}, -- old Maxroll build is off the committed Charged Bolt order
+  {bolt=5,nova=0,static=0,level=5,off=false},
+  {bolt=6,nova=0,static=0,level=6,off=true},
+  {bolt=5,nova=1,static=0,level=6,off=false},
+  {bolt=5,nova=0,static=1,level=6,off=true},
+  {bolt=6,nova=1,static=0,level=7,off=false},
+  {bolt=5,nova=1,static=1,level=7,off=true},
+  {bolt=6,nova=1,static=1,level=8,off=false},
   {bolt=0,nova=0,static=0,off=false},
   {bolt=2,nova=0,static=0,off=false},
   {bolt=5,nova=0,static=0,fire=1,off=true},
@@ -262,17 +312,25 @@ do
     {id=44,name='Frost Nova',required_level=6,max_level=20,prerequisites={}},
     {id=42,name='Static Field',required_level=6,max_level=20,prerequisites={}},
   } end
-  do -- Maxroll's order: four bolts, the point of level 5 kept for 6, Static Field to four, then Nova
-    local order,count=c.build.skills,{}
-    for i=1,17 do count[order[i]]=(count[order[i]] or 0)+1 end
-    assert(order[5]=='Frost Nova' and order[6]=='Static Field' and order[10]=='Telekinesis' and order[11]=='Frozen Armor'
-      and order[12]=='Nova' and count['Charged Bolt']==4 and count['Static Field']==4 and count['Nova']==6,
-      'the sorceress spends her points as the Maxroll leveling guide has them')
+  do -- Committed Charged Bolt order: five bolts through level 5 + Den, Frost Nova at 6, bolt at 7, Static Field at 8, then bolts to 20
     local builds=require 'lib.builds'
+    local order,count=c.build.skills,{}
+    for i=1,22 do count[order[i]]=(count[order[i]] or 0)+1 end
+    assert(order[5]=='Charged Bolt' and order[6]=='Frost Nova' and order[7]=='Charged Bolt'
+      and order[8]=='Static Field' and order[9]=='Charged Bolt' and order[22]=='Charged Bolt'
+      and order[23]=='Static Field' and count['Charged Bolt']==20 and count['Frost Nova']==1 and count['Static Field']==1,
+      'the sorceress commits to Charged Bolt through level 20 with Frost Nova at 6, Static Field at 8, and spare points in Static Field')
+    local maxroll=builds.for_class('sorceress','maxroll')
+    local mcount={}
+    for i=1,17 do mcount[maxroll.skills[i]]=(mcount[maxroll.skills[i]] or 0)+1 end
+    assert(maxroll.skills[5]=='Frost Nova' and maxroll.skills[6]=='Static Field'
+      and maxroll.skills[10]=='Telekinesis' and maxroll.skills[11]=='Frozen Armor'
+      and maxroll.skills[12]=='Nova' and mcount['Charged Bolt']==4 and mcount['Static Field']==4 and mcount['Nova']==6,
+      'the historical maxroll variant stays intact for comparisons')
     assert(builds.for_class('sorceress')==c.build and builds.for_class('sorceress','')==c.build,'no variant is the build itself')
     local trial=builds.for_class('sorceress','level12')
     assert(trial~=c.build and trial.progress_level==12 and trial.skills~=c.build.skills
-      and builds.for_class('sorceress','level12+maxroll').skills==c.build.skills and trial.variant=='level12'
+      and builds.for_class('sorceress','level12+maxroll').skills==maxroll.skills and trial.variant=='level12'
       and c.build.progress_level==nil,'a variant is the build with what the trial changes laid over it')
     assert(builds.players_at(trial,4)==5 and trial.loot_sale.per_cell==30 and builds.players_at(c.build,4)==1,
       'the level-12 objective plays at five players and sells down to 30 gold a cell')
@@ -345,9 +403,35 @@ do
     game.base_stat,act.add_stat,me.level,me.skill_points=kept_base,kept_add,kept_level,kept_skill
     me.stat_points=0
   end
+  for _,level in ipairs({2,3,4,5,5}) do -- the fifth allocation is the Den reward
+    me.level,me.skill_points=level,1
+    assert(c:next_skill(me).id==38,'opening levels and Den point must learn Charged Bolt despite bonus/item ranks')
+    spend()
+  end
+  assert(bolt.base_level==5 and me.skill_points==0 and not c:off_build(),'five bolts through level 5 + Den without drift')
+  me.level,me.skill_points=6,1
+  assert(c:next_skill(me).id==44,'Frost Nova must be learned at level 6')
+  spend()
+  me.level,me.skill_points=7,1
+  assert(c:next_skill(me).id==38,'level 7 continues Charged Bolt to rank 6')
+  spend()
+  me.level,me.skill_points=8,1
+  assert(c:next_skill(me).id==42,'Static Field must be learned at level 8 when committing to Andariel')
+  spend()
+  for level=9,12 do
+    me.level,me.skill_points=level,1
+    assert(c:next_skill(me).id==38,'levels 9+ continue dumping into Charged Bolt')
+    spend()
+  end
+  assert(bolt.base_level==10 and nova.base_level==1 and static.base_level==1 and not c:off_build(),
+    'level 12 has 10 Charged Bolt, 1 Frost Nova, and 1 Static Field without drift')
+
+  -- Verify the level-5 hold path on the maxroll variant.
+  c.build=require('lib.builds').for_class('sorceress','maxroll')
+  bolt.base_level,nova.base_level,static.base_level=0,0,0
   for _,level in ipairs({2,3,4,4}) do -- the fourth allocation is the early Den reward
     me.level,me.skill_points=level,1
-    assert(c:next_skill(me).id==38,'opening level and Den points must learn Charged Bolt despite bonus/item ranks')
+    assert(c:next_skill(me).id==38,'maxroll opening level and Den points must learn Charged Bolt')
     spend()
   end
   me.level,me.skill_points=5,1
@@ -372,6 +456,51 @@ do
   end
   assert(static.base_level==4 and bolt.base_level==4 and learned[#learned]==42 and not c:off_build(),
     'which has four by level 9, and Charged Bolt its four')
+end
+do -- Post-respec Nova order (around level 18-20): utility one-pointers, hard Nova up to level cap, spare points to Static Field
+  local c,me=scenario(true,{})
+  c.build=require('lib.builds').for_class('sorceress','novarespec')
+  local warmth={id=37,name='Warmth',base_level=0,owner=-1}
+  local fnova={id=44,name='Frost Nova',base_level=0,owner=-1}
+  local static={id=42,name='Static Field',base_level=0,owner=-1}
+  local tk={id=43,name='Telekinesis',base_level=0,owner=-1}
+  local tp={id=54,name='Teleport',base_level=0,owner=-1}
+  local nova={id=48,name='Nova',base_level=0,owner=-1}
+  local skills={warmth,fnova,static,tk,tp,nova}
+  game.skills=function() return skills,true end
+  game.skill_info=function() return {class_id=1} end
+  game.class_skills=function() return {
+    {id=37,name='Warmth',required_level=1,max_level=20,prerequisites={}},
+    {id=44,name='Frost Nova',required_level=6,max_level=20,prerequisites={}},
+    {id=42,name='Static Field',required_level=6,max_level=20,prerequisites={}},
+    {id=43,name='Telekinesis',required_level=6,max_level=20,prerequisites={}},
+    {id=54,name='Teleport',required_level=18,max_level=20,prerequisites={43}},
+    {id=48,name='Nova',required_level=12,max_level=20,prerequisites={42}},
+  } end
+  local t=10000
+  charon.now=function() return t end
+  charon.frame=function() return t/40 end
+  act.add_skill=function(id)
+    me.skill_points=me.skill_points-1
+    for _,s in ipairs(skills) do if s.id==id then s.base_level=s.base_level+1 end end
+  end
+  local function spend() t=t+40; c:spend_points(me); t=t+40; c:spend_points(me) end
+  me.stat_points,me.level,me.skill_points=0,17,5
+  for _=1,5 do spend() end
+  assert(warmth.base_level==1 and fnova.base_level==1 and static.base_level==1 and tk.base_level==1
+    and tp.base_level==0 and me.skill_points==1 and c:next_skill(me)==nil,
+    'before level 18 the fifth point holds for Teleport instead of overflowing')
+  me.level,me.skill_points=18,15 -- 4 already spent + 15 = 19 total (level 18 + Den + Radament)
+  for _=1,15 do spend() end
+  assert(tp.base_level==1 and nova.base_level==7 and static.base_level==8 and me.skill_points==0 and not c:off_build(),
+    'at level 18 Nova fills to its level-18 cap (7) and all 7 spare points go into Static Field')
+  me.level,me.skill_points=19,1
+  assert(not c:off_build(),'leveling up before spending the new point must not report drift')
+  assert(c:next_skill(me).id==48,'level 19 raises Nova cap to 8 so the next point goes to Nova')
+  spend()
+  assert(nova.base_level==8 and static.base_level==8 and not c:off_build(),'level 19 reaches 8 Nova and 8 Static Field')
+  warmth.base_level=2
+  assert(c:off_build(),'an extra point in Warmth must still be caught as off-build')
 end
 do -- allocations are single owned requests, including across reload and late replies
   local function fixture(kind)
@@ -594,6 +723,17 @@ local function health_scenario(life, maximum, active, projected, items)
   end
   act.use_item=function(item) state.used[#state.used+1]=item end
   return c,me,state
+end
+
+do
+  local c,me,state=health_scenario(160,200,false,nil,{
+    {id=91,code='hp1',location='container',page=4},
+    {id=92,code='hp1',location='container',page=0}})
+  game.inventory_slots=game.items
+  game.items=function() error('potion selection should use the compact slot read') end
+  c:drink(me)
+  assert(#state.used==1 and state.used[1].id==92,'drink the owned potion from inventory page zero')
+  game.inventory_slots=nil
 end
 
 for _,case in ipairs({
@@ -1181,17 +1321,18 @@ do -- A missing API yields, and a ground-fire leg keeps the existing dispatch.
   assert(owns and issued and #calls.moves==1 and offered.issued)
 end
 
-local function retained_leg_fixture()
+local function retained_leg_fixture(native_offset)
   local c,me,calls,plan,receipt=exact_movement_fixture()
   local offered=plan()
   offered.from=1
-  local scene={now=10000,frame=100,game_id=1,sends=0,reads=0,
-    motion={frame=100,game_id=1,player_id=me.id,area=me.area,map_revision=9,mode=3,active=true,
+  local scene={now=10000,frame=100,game_id=1,sends=0,reads=0,native_offset=native_offset or 0,
+    motion={frame=100+(native_offset or 0),game_id=1,player_id=me.id,area=me.area,map_revision=9,mode=3,active=true,
       end_x=2,end_y=0,goal_x=2,goal_y=0,target_x=2,target_y=0,
       target_token_present=false,pending_action=0,queued_action=0}}
   charon.now=function() return scene.now end
   charon.frame=function() return scene.frame end
   charon.game_id=function() return scene.game_id end
+  if native_offset then charon.client_frame=function() return scene.frame+scene.native_offset end end
   game.motion=function()
     scene.reads=scene.reads+1
     return scene.motion
@@ -1201,7 +1342,7 @@ local function retained_leg_fixture()
     scene.x,scene.y,scene.walk=x,y,walk
     if scene.sends>1 then return false end
     local row=receipt(x,y,walk)
-    row.frame,row.motion,row.map_revision=scene.frame,scene.motion,scene.motion.map_revision
+    row.frame,row.motion,row.map_revision=scene.frame+scene.native_offset,scene.motion,scene.motion.map_revision
     return true,row
   end
   local owns,sent=c:follow_plan(me,true)
@@ -1214,7 +1355,7 @@ end
 local function advance_leg(me,scene,ms,x)
   scene.now=10000+ms
   scene.frame=100+ms/40
-  scene.motion.frame=scene.frame
+  scene.motion.frame=scene.frame+(scene.native_offset or 0)
   me.x=x
 end
 
@@ -1253,14 +1394,290 @@ for _,case in ipairs{'short stop','stale pose','stale frame','issue frame','othe
   pending.x,pending.y,pending.at=me.x,me.y,10080 -- the last measured physical progress
   if case=='stale pose' then
     game.me=function() return {id=me.id,area=me.area,x=2.25,y=0.5,alive=true} end
-  elseif case=='stale frame' then scene.motion.frame=scene.frame-1
+  elseif case=='stale frame' then scene.motion.frame=100
   elseif case=='issue frame' then scene.frame,scene.motion.frame=100,100
   elseif case=='other game' then scene.game_id,scene.motion.game_id=2,2
   elseif case=='other player' then me.id,scene.motion.player_id=2,2
   elseif case=='other area' then me.area,scene.motion.area=3,3
   elseif case=='other active goal' then scene.motion.active,scene.motion.mode,scene.motion.goal_x=true,3,3 end
   c.neural.dodge=function() return false end
-  assert(not c:dodge(me) and c.escape_progress==pending and pending.exact_leg and pending.at==10080,case)
+  assert(not c:dodge(me) and c.escape_progress==pending and pending.at==10080,case)
+  assert((pending.exact_leg~=nil)==(case~='other player' and case~='other area' and case~='other active goal'),case)
+end
+
+local function ordinary_arrival_fixture(owned_cell,recovery_clock)
+  local c,me,calls,plan=exact_movement_fixture()
+  c.build.settle_retreat_cell=owned_cell
+  c.build.recovery_clock=recovery_clock
+  local scene={now=10000,frame=100,game_id=1,reads=0,sends=0,native_offset=917}
+  charon.now=function() return scene.now end
+  charon.frame=function() return scene.frame end
+  charon.game_id=function() return scene.game_id end
+  charon.client_frame=function() return scene.frame+scene.native_offset end
+  act.move=function(x,y)
+    scene.sends=scene.sends+1;scene.x,scene.y=x,y;return scene.accepted~=false
+  end
+  game.motion=function() scene.reads=scene.reads+1;return scene.motion end
+  plan()
+  assert(c:follow_plan(me) and scene.sends==1 and scene.reads==0)
+  assert(c.escape_progress.arrival and not c.escape_progress.exact_leg,
+    'an ordinary accepted endpoint is separate from path authority')
+  if not owned_cell then c.plan=nil end
+  c.neural.dodge=function() return false end
+  function scene:arrive()
+    self.now,self.frame=10160,104;me.x,me.y,me.mode=2.5,0.5,1
+    self.motion={frame=self.frame+self.native_offset,game_id=1,player_id=me.id,area=me.area,mode=1,
+      active=false,pending_action=0,queued_action=0,target_token_present=false}
+  end
+  return c,me,scene,plan
+end
+
+-- A trip interrupted by 15 frames of GetHit had spent just two frames
+-- trying to move. Only confirmed, consecutive unavailable intervals count.
+for _,case in ipairs{'interrupted','off','gap','other game','other player','other area','other action',
+    'other mode','ready','unseen','overdue','duplicate','expired'} do
+  local c,me,scene=ordinary_arrival_fixture(nil,case~='off')
+  local p=c.escape_progress
+  local ready=case=='ready'
+  act.ready=function() return ready end
+  local first=case=='overdue' and 16 or 2
+  me.mode=case=='other mode' and 10 or 4
+  if case=='unseen' then charon.client_frame=function() return nil end end
+  if case=='other game' then scene.game_id=2 end
+  if case=='other player' then me.id=2 end
+  if case=='other area' then me.area=3 end
+  if case=='other action' then c.last_action=10040 end
+  local stop=case=='expired' and 27 or 16
+  for f=first,stop do
+    scene.now,scene.frame=10000+40*f,100+f
+    if case~='gap' or f==first or f==stop then
+      c:dodge(me)
+      if case=='duplicate' then c:dodge(me) end
+    end
+  end
+  me.mode,me.id,me.area,scene.game_id,ready=1,1,2,1,true
+  scene.now,scene.frame=scene.now+40,scene.frame+1
+  c:dodge(me)
+  assert(scene.sends==1 and p.requested==10000 and c.last_action==(case=='other action' and 10040 or 10000),case)
+  if case=='interrupted' or case=='duplicate' then
+    assert(c.escape_progress==p and not c.escape_retry_until and not c.pinned,
+      'a forced GetHit interval must not consume the movement budget: '..case)
+    -- Keep the original inactivity expiry, even during a long interruption.
+    -- A real stall after a short hold is covered below.
+  elseif case=='expired' then
+    assert(not c.escape_progress and not c.pinned and not c.escape_retry_until,case)
+  else
+    assert(not c.escape_progress and c.pinned and c.escape_retry_until,case)
+  end
+end
+do
+  local c,me,scene=ordinary_arrival_fixture(nil,true)
+  me.mode=4
+  act.ready=function() return me.mode~=4 end
+  for f=2,6 do
+    scene.now,scene.frame=10000+40*f,100+f
+    c:dodge(me)
+  end
+  me.mode,scene.now,scene.frame=1,10720,118
+  c:dodge(me)
+  assert(c.escape_progress and not c.pinned)
+  scene.now,scene.frame=10760,119
+  c:dodge(me)
+  assert(c.pinned and c.escape_retry_until==11160 and scene.sends==1,'only actual GetHit time may be excluded')
+end
+
+for _,case in ipairs{'owned cell','superseded','not stopped','adjacent cell','queued'} do
+  local c,me,scene=ordinary_arrival_fixture(true)
+  local progress=c.escape_progress
+  scene:arrive()
+  me.y=0.4375
+  me.mode,scene.motion.mode=4,4
+  act.ready=function() return me.mode~=4 end
+  c:dodge(me)
+  assert(c.escape_progress==progress and progress.arrival,'GetHit keeps the owned arrival witness')
+  scene.now,scene.frame=10600,115
+  scene.motion.frame=scene.frame+scene.native_offset
+  me.mode,scene.motion.mode=1,1
+  if case=='superseded' then c.plan={x=2,y=0}
+  elseif case=='not stopped' then scene.motion.active=true
+  elseif case=='adjacent cell' then me.y=-0.0625
+  elseif case=='queued' then scene.motion.queued_action=3 end
+  progress.x,progress.y=me.x,me.y
+  c:dodge(me)
+  assert((c.escape_retry_until==nil)==(case=='owned cell'),case)
+  assert(not c.escape_progress,case)
+end
+
+for _,case in ipairs{'legacy offset','legacy receipt bound','legacy stale receipt','known nil','aligned binding'} do
+  local c,me,scene=ordinary_arrival_fixture()
+  local progress=c.escape_progress
+  if case=='legacy offset' or case=='legacy receipt bound' or case=='legacy stale receipt' then
+    charon.client_frame=nil
+    if case~='legacy offset' then progress.arrival.native_frame=1017 end
+  elseif case=='known nil' then charon.client_frame=function() return nil end
+  elseif case=='aligned binding' then scene.native_offset=0 end
+  scene:arrive()
+  if case=='legacy stale receipt' then scene.motion.frame=1017 end
+  c:dodge(me)
+  local complete=case~='known nil' and case~='legacy stale receipt'
+  assert((c.escape_progress==nil)==complete,'arrival keeps legacy fresh-read proof and known-native fail-closed behavior: '..case)
+end
+
+for _,case in ipairs{'arrived','deadline','active coordinate','short','mode','motion mode','game','player','area',
+  'name','endpoint','queued','unknown activity','newer action','interrupted','superseded','blocked','preempted'} do
+  local c,me,scene,plan=ordinary_arrival_fixture()
+  local pending=c.escape_progress
+  scene:arrive()
+  if case=='deadline' then
+    scene.now,scene.frame=10600,115;scene.motion.frame=scene.frame+scene.native_offset
+    pending.x,pending.y=me.x,me.y
+  elseif case=='active coordinate' then
+    me.mode,scene.motion.mode,scene.motion.active=3,3,true
+    scene.motion.target_x,scene.motion.goal_x,scene.motion.end_x=2,2,2
+    scene.motion.target_y,scene.motion.goal_y,scene.motion.end_y=0,0,0
+  elseif case=='short' then me.x=2.25
+  elseif case=='mode' then me.mode,scene.motion.mode=4,4
+  elseif case=='motion mode' then scene.motion.mode=4
+  elseif case=='game' then scene.game_id,scene.motion.game_id=2,2
+  elseif case=='player' then me.id,scene.motion.player_id=2,2
+  elseif case=='area' then me.area,scene.motion.area=3,3
+  elseif case=='name' then me.name='Other'
+  elseif case=='endpoint' then
+    me.mode,scene.motion.mode,scene.motion.active=3,3,true
+    scene.motion.target_x,scene.motion.goal_x,scene.motion.end_x=3,3,3
+  elseif case=='queued' then scene.motion.queued_action=3
+  elseif case=='unknown activity' then scene.motion.active=nil
+  elseif case=='newer action' then c.last_action=10040
+  elseif case=='interrupted' then
+    me.x,me.mode=0.25,10;c:dodge(me);me.x,me.mode=2.5,1
+  elseif case=='superseded' then
+    me.x,me.y=0.25,0;local p=plan();p.x,p.path=5,{{x=5,y=0}}
+    assert(c:follow_plan(me) and scene.sends==2);c.plan=nil;scene:arrive()
+  elseif case=='blocked' then scene.now,scene.frame,me.x,me.y=10600,115,0,0
+  elseif case=='preempted' then c:disengage() end
+  c:dodge(me)
+  local completed=case=='arrived' or case=='deadline' or case=='active coordinate'
+  assert((c.escape_progress==nil)==(completed or case=='blocked' or case=='preempted'),case)
+  if completed then
+    assert(scene.reads==1 and scene.sends==1 and not c.escape_retry_until and not c.pinned,case)
+    scene.now,scene.frame=10800,120;c:dodge(me)
+    assert(not c.escape_retry_until and scene.reads==1,'settled arrival cannot later false-stall')
+  elseif case=='blocked' then assert(c.escape_retry_until>scene.now and scene.reads==0)
+  end
+end
+
+for _,case in ipairs{'other goal','queued','pending','raw target','resolved target','unknown'} do
+  local c,me,scene=ordinary_arrival_fixture()
+  scene:arrive()
+  local progress=c.escape_progress
+  if case=='other goal' then
+    scene.motion.active,scene.motion.mode,me.mode=true,3,3
+    scene.motion.target_x,scene.motion.target_y=3,0
+  elseif case=='queued' then scene.motion.queued_action=3
+  elseif case=='pending' then scene.motion.pending_action=1
+  elseif case=='raw target' then scene.motion.target_token_present=true
+  elseif case=='resolved target' then scene.motion.path_target={type_id=1,id=7}
+  elseif case=='unknown' then scene.motion.active=nil end
+  c:dodge(me)
+  assert(c.escape_progress==progress and (progress.arrival~=nil)==(case=='unknown'),case)
+  scene.now,scene.frame,me.mode=10200,105,1
+  scene.motion={frame=1022,game_id=1,player_id=me.id,area=me.area,mode=1,active=false,
+    pending_action=0,queued_action=0,target_token_present=false}
+  c:dodge(me)
+  assert((c.escape_progress==nil)==(case=='unknown'),
+    'inactive at the old center cannot resurrect revoked arrival proof: '..case)
+end
+
+for _,case in ipairs{'recovers','off center','player','name','area','new action','live pose','live owner',
+  'motion owner','new goal'} do
+  local c,me,scene=ordinary_arrival_fixture()
+  scene:arrive();me.mode,scene.motion.mode=4,4
+  act.ready=function() return me.mode~=4 end
+  local progress=c.escape_progress
+  c:dodge(me)
+  assert(c.escape_progress==progress and progress.arrival,'centered GetHit cannot settle or discard arrival')
+  for i=1,15 do
+    scene.now,scene.frame=10160+i*40,104+i
+    scene.motion.frame=scene.frame+scene.native_offset
+    c:dodge(me)
+    assert(c.escape_progress==progress and progress.arrival,'continued centered GetHit keeps only the witness')
+  end
+  if case=='off center' then me.x=2.25
+  elseif case=='player' then me.id=2
+  elseif case=='name' then me.name='Other'
+  elseif case=='area' then me.area=3
+  elseif case=='new action' then c.last_action=scene.now
+  elseif case=='live pose' then
+    game.me=function() return {id=me.id,name=me.name,area=me.area,x=2.25,y=me.y,mode=4,alive=true} end
+  elseif case=='live owner' then
+    game.me=function() return {id=2,name=me.name,area=me.area,x=me.x,y=me.y,mode=4,alive=true} end
+  elseif case=='motion owner' then scene.motion.player_id=2
+  elseif case=='new goal' then scene.motion.active,scene.motion.goal_x=true,3 end
+  c:dodge(me)
+  if case~='recovers' then assert(not progress.arrival,'GetHit cannot hide changed pose/owner/order: '..case) end
+  me.id,me.name,me.area,me.x,me.y,me.mode=1,'Fixture',2,2.5,0.5,1
+  game.me=function() return me end
+  scene.now,scene.frame=10800,120
+  scene.motion={frame=1037,game_id=1,player_id=me.id,area=me.area,mode=1,active=false,
+    pending_action=0,queued_action=0,target_token_present=false}
+  c:dodge(me)
+  if case=='recovers' then
+    assert(not c.escape_progress and not c.escape_retry_until and not c.pinned,
+      'fresh neutral arrival after held GetHit settles before the overdue watchdog')
+  else
+    assert(c.escape_progress==progress or c.escape_retry_until,
+      'changed GetHit context must not later receive arrival credit: '..case)
+  end
+end
+
+do -- Exact-path arrival also separates the native and script clocks.
+  local c,me,scene=retained_leg_fixture(917)
+  c.plan=nil;advance_leg(me,scene,160,2.5)
+  me.y,me.mode,scene.motion.mode,scene.motion.active=0.5,1,1,false
+  scene.motion.frame=1021
+  c.neural.dodge=function() return false end
+  assert(not c:dodge(me) and not c.escape_progress,'offset native receipt/frame permits observed exact arrival')
+end
+
+for _,case in ipairs{'current','later sample','stale motion','unavailable clock'} do
+  local c,me,scene=retained_leg_fixture(917)
+  advance_leg(me,scene,case=='later sample' and 240 or 160,0.25)
+  if case=='stale motion' then scene.motion.frame=scene.motion.frame-1
+  elseif case=='unavailable clock' then charon.client_frame=function() return nil end end
+  local valid=case=='current' or case=='later sample'
+  assert(c:holds_checked_leg(me)==valid,'checked leg uses current native clock with a separate later script sample: '..case)
+end
+
+do -- The real fractional request is sent unchanged, but its receipt names the native cell.
+  local c,me,calls=scenario(true,{})
+  local frame=566
+  charon.frame=function() return frame end
+  charon.client_frame=function() return frame+917 end
+  local x,y=4737.0646984148,5221.6652840828
+  me.x,me.y=4736.5,5221.5
+  c.plan={x=x,y=y,path={{x=x,y=y}},since=10000,why='106287 g2 f566'}
+  act.move=function(px,py) assert(px==x and py==y,'submitted fractional request remains unchanged');return true end
+  assert(c:follow_plan(me) and c.escape_progress.arrival.x==4737 and c.escape_progress.arrival.y==5221)
+  c.plan=nil;frame=569;me.x,me.y=4737.5,5221.5
+  game.motion=function() return {frame=1486,game_id=1,player_id=me.id,area=me.area,mode=1,active=false,
+    pending_action=0,queued_action=0,target_token_present=false} end
+  c.neural.dodge=function() return false end
+  assert(not c:dodge(me) and not c.escape_progress,'canonical center settles a fractional accepted request')
+end
+
+for _,case in ipairs{
+  {'zero',0,true}, {'upper bound',65535,true}, {'fraction',12.75,true},
+  {'negative',-0.1,false}, {'above bound',65535.1,false}, {'infinity',math.huge,false},
+  {'nan',0/0,false}, {'starting center',12.75,false}, {'not explicit true',12.75,false},
+} do
+  local name,x,expected=unpack(case)
+  local c,me=scenario(true,{})
+  me.x,me.y=name=='starting center' and 12.5 or 10.5,0.5
+  c.plan={x=x,y=0,path={{x=x,y=0}},since=10000,why=name}
+  local sends=0
+  act.move=function() sends=sends+1;if name~='not explicit true' then return true end end
+  assert(c:follow_plan(me) and sends==1)
+  assert((c.escape_progress.arrival~=nil)==expected,'only eligible canonical coordinate records arrival: '..name)
 end
 
 do -- The genuine no-progress watchdog still retires a blocked checked leg and gates retry.
@@ -1581,6 +1998,42 @@ do
   t=10446
   assert(not c:dodge(me) and not c.plan and #c.missile_lanes==0,
     'unchanged known flight must expire after 200 ms, while never-moved effects never initiate lanes')
+end
+
+-- A volley may contain several kinds of missile from one owner. Only
+-- projectiles of the same class from that owner can share an impact estimate.
+do
+  local enemies={{x=8,y=0,ranged=true},{x=9,y=0,ranged=true}}
+  local c,me=scenario(true,enemies)
+  local t,queries=10000,0
+  local shots={
+    {id=40,class_id=127,owner_type=1,owner=1,x=6,y=0},
+    {id=41,class_id=198,owner_type=1,owner=1,x=6,y=1},
+    {id=42,class_id=127,owner_type=1,owner=1,x=6,y=2},
+    {id=43,class_id=127,owner_type=1,owner=2,x=6,y=3},
+  }
+  local saved=value.incoming
+  value.incoming=function(owner,id)
+    queries=queries+1
+    return owner.id*10+(id==127 and 6 or 4)
+  end
+  charon.now=function() return t end
+  charon.frame=function() return t end
+  game.units=function(kind) return kind=='missile' and shots or enemies end
+  c:observe_missiles(me)
+  assert(queries==0)
+  for step=1,2 do
+    t=t+40
+    me.life=100/step
+    for _,shot in ipairs(shots) do shot.x=shot.x-1 end
+    c:observe_missiles(me)
+    assert(#c.missile_lanes==4 and queries==3*step)
+    for i,expected in ipairs({16,14,16,26}) do
+      local lane=c.missile_lanes[i]
+      assert(lane.hit==expected and lane.share==expected/me.life)
+    end
+  end
+  value.incoming=saved
 end
 
 for _,guard in ipairs({'owner_type','owner','class','area','wall','absent','stale'}) do

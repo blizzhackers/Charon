@@ -1,5 +1,7 @@
 #include "headers/melee_geometry.h"
 #include <cassert>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <random>
@@ -125,6 +127,95 @@ void CheckRandomReference() {
     assert(overflowed > 0 && represented > 0);
 }
 
+void CheckSteps() {
+    using namespace MeleeGeometry;
+    Strike s{{100,100,2},0,8,1};
+    auto one = Evade(103.5,100.5,2,14.1,&s,1);
+    assert(one.holding == 1 && one.count > 0);
+    assert(one.steps[0].frames == 6 && one.steps[0].gain == 1 - 6/25.0);
+    auto same = CompareLeg(103.5,100.5,2,14.1,&s,1,103,100);
+    assert(same.holding == 1 && same.moving == 1 && !same.introduced);
+    auto toward = CompareLeg(107.5,100.5,2,14.1,&s,1,98,100);
+    assert(toward.holding == 0 && toward.moving == 1 && toward.introduced);
+    Throws<std::invalid_argument>([&]{ CompareLeg(0,0,2,14.1,&s,1,-1,2); });
+    Throws<std::invalid_argument>([&]{ CompareLeg(0,0,2,14.1,&s,1,0,65536); });
+    s.frames = 1;
+    assert(!Evade(103.5,100.5,2,14.1,&s,1).count);
+    s.frames = 8;
+    s.seconds = .01;
+    assert(!Evade(103.5,100.5,2,14.1,&s,1).count);
+    s.seconds = 1;
+    assert(!Evade(128,100,2,14.1,&s,1).count);
+    assert(!Evade(1,0,2,14.1,nullptr,0).count);
+    Throws<std::invalid_argument>([&]{ Evade(0,0,2,0,&s,1); });
+    Throws<std::invalid_argument>([&]{ Evade(0,0,2,14.1,&s,MaxStrikes+1); });
+    Throws<std::invalid_argument>([&]{ Evade(0,0,2,14.1,nullptr,1); });
+    Throws<std::invalid_argument>([&]{ Evade(65536,0,2,14.1,&s,1); });
+    Throws<std::invalid_argument>([&]{ Evade(0,0,2,std::numeric_limits<double>::quiet_NaN(),&s,1); });
+    s.frames = 17;
+    Throws<std::invalid_argument>([&]{ Evade(0,0,2,14.1,&s,1); });
+    s.frames = 16;
+    s.seconds = std::numeric_limits<double>::infinity();
+    Throws<std::invalid_argument>([&]{ Evade(0,0,2,14.1,&s,1); });
+
+    // Enumerate every destination separately with the literal game table.
+    // Check completeness too: no omitted cell can outrank a returned one.
+    std::mt19937 rng(93276);
+    for (int trial = 0; trial < 300; ++trial) {
+        const double x = 92 + (rng()%1000)*.001, y = 83 + (rng()%1000)*.001;
+        const double speed = 8 + (rng()%144)*.1;
+        const int n = 1+rng()%MaxStrikes;
+        Strike blows[MaxStrikes];
+        bool inside[MaxStrikes];
+        double exposure = 0;
+        int end = 0;
+        for (int i = 0; i < n; ++i) {
+            Strike& b = blows[i];
+            b = {{int(86+rng()%13), int(77+rng()%13),int(1+rng()%3)},int(rng()%3),int(1+rng()%16),double(1+rng()%12)};
+            inside[i] = Reference(b.attacker,{92,83,2}) <= b.range+4;
+            if (inside[i]) { exposure += b.seconds; end = (std::max)(end,b.frames); }
+        }
+        auto found = Evade(x,y,2,speed,blows,n);
+        assert(found.holding == exposure);
+        int matches = 0, eligible = 0;
+        for (int row = 75; row <= 91; ++row) for (int col = 84; col <= 100; ++col) {
+            if (row == 83 && col == 92) continue;
+            double dx = col+.5-x, dy = row+.5-y;
+            const double r = std::sqrt(dx*dx + dy*dy);
+            int frames = int(std::ceil(25*r/speed));
+            double cost = 0;
+            bool added = false;
+            for (int i = 0; i < n; ++i) {
+                bool hit = false;
+                for (int late : {0,1}) {
+                    const auto& b = blows[i];
+                    double u = (std::min)(1., (b.frames-late)*speed/(25*r));
+                    hit |= Reference(b.attacker,{int(x+dx*u),int(y+dy*u),2}) <= b.range+4;
+                }
+                if (hit && !inside[i]) added = true;
+                if (hit) cost += blows[i].seconds;
+            }
+            const auto leg = CompareLeg(x,y,2,speed,blows,n,col,row);
+            assert(leg.holding == exposure && leg.moving == cost && leg.introduced == added);
+            if (frames > end || added) continue;
+            const double gain = exposure-cost-frames/25.;
+            if (gain <= 0) continue;
+            ++eligible;
+            bool seen = false;
+            for (int k = 0; k < found.count; ++k) {
+                const auto& each = found.steps[k];
+                if (each.x != col || each.y != row) continue;
+                assert(!seen && each.frames == frames && each.gain == gain && each.exposure == cost);
+                if (k) assert(found.steps[k-1].gain >= gain);
+                seen = true;
+                ++matches;
+            }
+            if (!seen) assert(found.count == MaxSteps && found.steps[MaxSteps-1].gain >= gain);
+        }
+        assert(matches == found.count && matches == (std::min)(MaxSteps,eligible));
+    }
+}
+
 void CheckValidationAndBounds() {
     const Body point = {0,0,0};
     for (int size : {-1,128,(std::numeric_limits<int32_t>::min)(),(std::numeric_limits<int32_t>::max)()}) {
@@ -150,5 +241,6 @@ int main() {
     CheckTableAndSizes();
     CheckNativeExamples();
     CheckRandomReference();
+    CheckSteps();
     CheckValidationAndBounds();
 }

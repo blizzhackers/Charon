@@ -49,10 +49,22 @@ end
 -- too many (see EMERGENCY_LIMIT).
 function emergency_again(m, me, boss_fight)
   local spot = m.data.emergency
-  if spot and spot.area == me.area and world.distance(me, spot) <= EMERGENCY_REACH then
+  -- A kill between visits can reduce the pack blocking the route. Ordinary
+  -- farming earns XP by design and cannot extend its own retry allowance.
+  local same = spot and spot.area == me.area and world.distance(me, spot) <= EMERGENCY_REACH
+  local crossing = build.credit_route_kills and not boss_fight and m:is('farm')
+    and m.data.farm_area and me.area ~= m.data.farm_area and not m.data.boss_supply_stage
+  local landing = build.credit_landing_kills and boss_fight and me.area == CATACOMBS_4
+  local xp = (crossing or landing) and me.experience
+  local advanced = same and xp and spot.experience and xp > spot.experience
+  if same and not advanced then
     spot.count = spot.count + 1
   else
-    spot = { area = me.area, x = me.x, y = me.y, count = 1 }
+    if advanced then
+      print(crossing and 'rescue: experience gained between emergencies on the route'
+        or 'rescue: experience gained between boss room emergencies')
+    end
+    spot = { area = me.area, x = me.x, y = me.y, count = 1, experience = xp or nil }
     m.data.emergency = spot
   end
   local encounter = PORTAL.recovery_encounter(m, me, boss_fight)
@@ -79,15 +91,16 @@ end
 -- and until the Den is done (a new game undoes the clear). Anywhere else a
 -- new game heals her as well, restocks her beside the vendors and puts
 -- other monsters where the ones that hurt her stood.
-function bot.town_heals(boss_fight)
-  return (boss_fight or flag('progress') or not quest_done(QUEST_DEN) or bot:is('raven')) and true or false
+function bot.town_heals(boss_fight, me)
+  if boss_fight or flag('progress') or not quest_done(QUEST_DEN) or bot:is('raven') then return true end
+  local goal = bot.data.objective
+  -- Restarting before an anchor is active loses the forward route as well as the fight.
+  return build.heal_during_boss_route and me and not me.in_town and goal and goal.boss_route
+    and bot.data.farm_area == goal.area and not bot.data.boss_supply_stage and not known_waypoints()[me.area] or false
 end
 
-function bot.observe_andariel_damage(m, boss)
-  if boss.class_id == ANDARIEL_CLASS and (boss.alive == false or (boss.alive and boss.life_percent and boss.life_percent < 100)) then
-    m.data.andariel_supply_damaged = true
-  end
-end
+local andariel = require('lib.andariel')
+bot.observe_andariel_damage = andariel.observe_damage
 
 function bot.check_recovery_encounter(me)
   local encounter, hop = bot.data.recovery_encounter, trip.hop
@@ -112,6 +125,28 @@ function bot.abort(me, why)
   bot:go('save_exit', 'abort: ' .. why)
 end
 
+local function boss_route_setback(me, why)
+  local goal = bot.data.objective
+  if not goal or not goal.boss_route or bot.data.farm_area ~= goal.area or bot.data.boss_supply_stage
+    or me.in_town or me.area == DEN or me.area == goal.area then return end
+  -- A failed high-count crossing still leaves the ordinary P1 route untested.
+  if build.adjust_fixed_players and why == 'chicken' and flag('boss_route_p1') ~= me.level
+    and game.players().configured > 1 then
+    set_flag('boss_route_p1', me.level)
+    print(string.format('objective: retry the level %d crossing at P1 after a chicken in %s',
+      me.level, game.level_name(me.area)))
+    return
+  end
+  set_flag('boss_route_setback_level', me.level)
+  print(string.format('objective: defer Catacombs 2 route after %s in %s at level %d',
+    why, game.level_name(me.area), me.level))
+end
+
+local function early_reserve_attempt(me)
+  return build.reserve_progress_gate and flag('reserve_progress') and not bot.data.boss_supply_stage
+    and require('lib.progression').short(me, build)
+end
+
 -- No way to town where the game must not be left (the Den before its
 -- credit, a boss, progression): until 2026-11-22 the run was given up here.
 -- A new game is what a player does: it puts her beside Akara, who heals her
@@ -124,6 +159,15 @@ end
 function bot.dead_end(me, why)
   local DEAD_ENDS = 4
   if bot:is('save_exit') then return end
+  if store.get('pilot.autonomous') == true and build.andy_finish and flag('progress')
+    and not bot.data.boss_supply_stage and PROGRESS.supply_deficit(true) > stock.gold(me) then
+    -- A reset restores the pools. The empty reserve and the unaffordable refill survive it.
+    set_flag('progress_supply_recovery', true)
+  end
+  local stage = bot.data.boss_supply_stage
+  if build.check_boss_departure and stage and stage.recover and stage.farm and me.area == stage.farm.area then
+    set_flag('recovery_failed_area', me.area)
+  end
   local since = flag('dead_end.level')
   local count = since == me.level and (flag('dead_end.count') or 0) + 1 or 1
   set_flag('dead_end.level', me.level)
@@ -134,6 +178,7 @@ function bot.dead_end(me, why)
   print(string.format('act1: dead end in %s at level %d (%d at this level): %s. Life %d/%d, mana %d/%d, potions hp %d mp %d, gold %d+%d, among %s; a new game',
     game.level_name(me.area), me.level, count, why, me.life or 0, me.max_life or 0, me.mana or 0, me.max_mana or 0,
     stock.healing(), stock.mana(), me.gold or 0, me.stash_gold or 0, crowd(me)))
+  boss_route_setback(me, why)
   bot:go('save_exit', 'dead end: ' .. why .. '; a new game')
 end
 
@@ -151,9 +196,15 @@ end
 ------------------------------------------------------------------------------
 SUPERVISOR = {}
 
+local function owns_open_waypoint_ride()
+  -- The native ride closes the panel before the client confirms arrival.
+  return bot.data.wp_open_ride and bot:is('take_waypoint')
+    and (bot.data.wp_ride ~= nil or game.ui('waypoint'))
+end
+
 -- C9 (act1 5858-5859): who owns movement, before anything else this tick.
 function SUPERVISOR.owner()
-  local owner = MOVEMENT.pending(bot)
+  local owner = MOVEMENT.pending(bot) or (owns_open_waypoint_ride() and 'wp_ride')
   local protected = owner and owner ~= 'portal_read' and owner ~= 'portal_out'
   return owner, protected
 end
@@ -195,7 +246,14 @@ end
 -- C14 (act1 5890-5893): dead. True when the tick is the `dead` state's.
 function SUPERVISOR.dead(me)
   if me.alive then return false end
-  if not bot:is('dead') then bot:go('dead', 'died') end
+  if not bot:is('dead') then
+    -- A recorded corpse survives a Lua reload, so that death has already been counted.
+    if not flag('corpse_area') and early_reserve_attempt(me) then
+      bot.progress_failed(me)
+    end
+    boss_route_setback(me, 'death')
+    bot:go('dead', 'died')
+  end
   return true
 end
 
@@ -252,6 +310,7 @@ function SUPERVISOR.stalled(me, owner)
     end
     if stall.count >= 3 and not bot:is('save_exit') then
       stall.count = 0
+      boss_route_setback(me, 'stalled three times')
       bot:go('save_exit', 'stalled three times')
       return true
     end
@@ -272,21 +331,66 @@ function SUPERVISOR.no_gain(me)
   elseif now() - stall.gain_at > NO_GAIN_MS and not bot:is('save_exit') then
     stall.gain_at = now()
     print(string.format('no gain for %d s in state %s (%s)', NO_GAIN_MS / 1000, bot.state, game.level_name(me.area)))
+    boss_route_setback(me, 'no gain')
     bot:go('save_exit', 'no experience, gold or new ground for four minutes')
     return true
   end
   return false
 end
 
+local boss_seen, boss_death, credit_owner
+
+local function observe_andariel_death(me, boss, game_id)
+  local seen = boss_seen
+  boss_seen, boss_death = nil, nil
+  if not game_id or game_id <= 0 or type(me.id) ~= 'number' or not me.alive or me.in_town or me.area ~= andariel.AREA
+    or bot.data.andariel_credit_refresh or not boss
+    or boss.id ~= bot.data.boss_id or boss.class_id ~= andariel.CLASS or boss.area ~= me.area then return false end
+  local frame = charon.frame()
+  if boss.alive == true then
+    boss_seen = { frame = frame, game_id = game_id, player = me.id, boss = boss.id }
+  elseif boss.alive == false and boss.life_percent == 0 and seen and seen.frame + 1 == frame
+    and seen.game_id == game_id and seen.player == me.id and seen.boss == boss.id then
+    seen.frame = frame
+    boss_death = seen
+    return true
+  end
+  return false
+end
+
+function SUPERVISOR.claim_andariel_credit(m, from)
+  local death = boss_death
+  boss_death = nil
+  if from == 'andariel' and death and death.boss == m.data.andariel_credit_refresh
+    and death.frame == charon.frame() then
+    death.sync = m.data.quest_sync
+    credit_owner = death
+  end
+end
+
+local function owns_andariel_credit(me, game_id)
+  if credit_owner and bot:is('sync_quests') and bot.data.quest_sync == credit_owner.sync
+    and bot.data.andariel_credit_refresh == credit_owner.boss and bot.data.boss_id == credit_owner.boss
+    and me.alive and not me.in_town and me.area == andariel.AREA
+    and me.id == credit_owner.player and game_id == credit_owner.game_id then return true end
+  credit_owner = nil
+  return false
+end
+
 -- C28-C34 (act1 6020-6192): hurt, dry and stuck; the chicken; the emergency portal;
 -- the dry/hurt resets; the urgent-portal and walk-home clocks. A transition here runs
--- the new state's tick in this same frame (C35, or C42). True only on the third
--- emergency from one place, which ends the tick (act1 6122).
+-- the new state's tick in this same frame (C35, or C42). The third emergency
+-- from one place and the postkill handoff end the tick here. The second result
+-- carries an opt-in kite recovery only to the farm tick on this frame.
 function SUPERVISOR.recover(me, broke_mode)
   local life = me.max_life > 0 and me.life / me.max_life or 1
-  local boss_fight = bot:is('andariel') or bot:is('countess') or (bot:is('portal_heal') and bot.data.portal_boss) or false
+  local andariel_fight = bot:is('andariel')
+  local boss_fight = andariel_fight or bot:is('countess') or (bot:is('portal_heal') and bot.data.portal_boss) or false
   local boss = bot.data.boss_id and boss_fight and game.unit('monster', bot.data.boss_id)
-  if boss and bot:is('andariel') then bot.observe_andariel_damage(bot, boss) end
+  if boss and andariel_fight then bot.observe_andariel_damage(bot, boss) end
+  local game_id = (andariel_fight or credit_owner and bot:is('sync_quests')) and charon.game_id and charon.game_id()
+  local boss_died = observe_andariel_death(me, andariel_fight and boss, game_id)
+  local syncing_credit = owns_andariel_credit(me, game_id)
   local boss_left = boss and boss.alive and (boss.life_percent or 100) / 100 or nil
   local hurt = life < RETREAT_LIFE and stock.healing() == 0
   local in_transit = bot:is('travel') or bot:is('activate_waypoint') or bot:is('take_waypoint')
@@ -327,14 +431,30 @@ function SUPERVISOR.recover(me, broke_mode)
       if unit.ranged then near = 1; break end
     end
   end
+  if combat.neural and combat.neural.delivery then
+    local active = me.life < me.max_life and game.state('player', me.id, 100)
+    combat.neural.delivery:observe(charon.frame(), me, active, close >= 2 and CHICKEN_CROWDED or CHICKEN_LOW,
+      near > 0, burning or #(combat.missile_lanes or {}) > 0)
+  end
+  local kite_recovered
+  if POTION_KITE then
+    -- One more loss like the recent net decline, while the earlier peak is
+    -- still in the burst window. HP is observed; a repeated burst is a scenario.
+    local repeated = 2 * life - peak
+    local pressure = repeated < (close >= 2 and CHICKEN_CROWDED or CHICKEN_LOW) or repeated <= peak / 2
+    kite_recovered = POTION_KITE:observe(combat, me, charon.frame(), bot:is('farm') and me.area == bot.data.farm_area,
+      bot.travel_deadline, pressure)
+  end
   local chicken
   if life < CHICKEN_CROWDED and close >= 2 then
     chicken = string.format('%d%% life with %d monsters close', math.floor(life * 100), close)
   elseif life < CHICKEN_LOW and near >= 1 then
     chicken = string.format('%d%% life with %s', math.floor(life * 100), burning and 'ground fire' or 'monsters near')
-  elseif peak - life >= life and (not boss_fight or life < BURST_BELOW) and near >= 1
+  elseif peak - life >= life and near >= 1
+    and (not boss_fight or life < BURST_BELOW or PORTAL.just_crossed(me))
     and not combat:winning(COMMIT_OUTLAST) then
-    -- Another two seconds like the last two would kill her (see BURST_BELOW).
+    -- Another burst like this would kill her. Reading a new scroll cannot
+    -- bypass the client's crossing lockout, even if a portal already stands.
     chicken = string.format('%d%% life after losing %d%% in %d s', math.floor(life * 100),
       math.floor((peak - life) * 100), math.floor(BURST_MS / 1000))
   end
@@ -357,12 +477,13 @@ function SUPERVISOR.recover(me, broke_mode)
     bot.progress_failed(me)
     if bot:is('raven') then set_flag('raven_fails.' .. me.level, (flag('raven_fails.' .. me.level) or 0) + 1) end
     print(string.format('act1: chicken in %s at level %d among %s', game.level_name(me.area), me.level, crowd(me)))
+    boss_route_setback(me, 'chicken')
     bot:go('save_exit', 'chicken: ' .. chicken)
   -- (Only where a town heal is worth it: bot.town_heals. Levelling, she
   -- fights on with her potions and the chicken rules above decide when to
   -- leave: leaving the game takes no cast, so nothing has to be done early.)
   elseif life < PORTAL_DANGER_LIFE and peak_hp - me.life >= me.max_life * PORTAL_DANGER_LOSS and near >= 1
-    and (bot.town_heals(boss_fight) or bot:is('portal_heal'))
+    and (bot.town_heals(boss_fight, me) or bot:is('portal_heal'))
     and not me.in_town and not bot:is('save_exit') and not combat:winning(COMMIT_OUTLAST)
     and (not bot:is('portal_heal') or not bot.data.visit_done)
     and ((bot:is('portal_heal') and not bot.data.visit_done) or emergency_scrolls() > 0 or world.nearest(game.units('object'), me, function(o)
@@ -377,10 +498,14 @@ function SUPERVISOR.recover(me, broke_mode)
       -- (A boss already hurt is worth more trips: a new game gives her life back.
       -- One still whole is not: seven trips went to an elite pack at her stairs.)
       if again and (not boss_fight or (boss_left or 1) >= 1) then
+        local confirming = boss_died or (bot:is('sync_quests') and bot.data.andariel_credit_refresh)
+        local failed_early = not confirming and early_reserve_attempt(me)
+        boss_route_setback(me, 'repeated emergency')
         bot:go('save_exit', encounter
           and string.format('emergency %d on the same warp hop %d -> %d toward %d; superunique id %d observed',
             again, encounter.from, encounter.to, encounter.target, encounter.id)
           or string.format('emergency %d in the same place; a new game has other monsters there', again))
+        if failed_early and bot:is('save_exit') then bot.progress_failed(me) end
         return true
       end
       bot:go('portal_heal', 'rapid life loss; portal before chicken')
@@ -394,9 +519,16 @@ function SUPERVISOR.recover(me, broke_mode)
     print(string.format('act1: losing slowly in %s at level %d among %s', game.level_name(me.area), me.level, crowd(me)))
     bot:go('portal_heal', 'boss fight going down slowly; heal in town before it is a chicken')
     bot.data.portal_urgent_at = bot.data.portal_urgent_at or t
-  elseif (hurt or dry) and not me.in_town and not bot:is('retreat') and not bot:is('portal_heal')
-    and not bot:is('save_exit') then
-    local leveling_reset = hurt and not bot.town_heals(boss_fight)
+  elseif hurt and not dry and (boss_died or syncing_credit) then
+    -- The existing quest sync settles before an elective recovery trip.
+    if boss_died then
+      local state, why = andariel.refresh_credit(bot, boss)
+      bot:go(state, why)
+      return true -- Start polling on the next tick, as on a normal boss-state transition.
+    end
+  elseif (hurt or dry) and not owns_open_waypoint_ride() and not me.in_town
+    and not bot:is('retreat') and not bot:is('portal_heal') and not bot:is('save_exit') then
+    local leveling_reset = hurt and not bot.town_heals(boss_fight, me)
     -- The last dose can leave the belt before its healing reaches the pool.
     if not leveling_reset or dry or (combat:projected_health_percent(me, life) or 0) < RETREAT_LIFE * 100 then
       local why = hurt and 'low life and no potions' or 'out of mana and mana potions'
@@ -409,7 +541,12 @@ function SUPERVISOR.recover(me, broke_mode)
         after = 'portal_heal'
       elseif marker_stands() and me.area == COLD_PLAINS then
         -- The opening's own way to town is the waypoint ahead, and its portal the way back.
-        if known_waypoints()[COLD_PLAINS] and not bot:is('take_waypoint') and not bot:is('decide') then
+        if not wp_refused[TOWN] and known_waypoints()[COLD_PLAINS] then
+          -- A request for recovery also ends the optional search for supplies.
+          if build.fund_at_waypoint then bot.data.plains_searched = true end
+          -- Let decide select the ride and let the ride approach the waypoint.
+          -- Opening a second portal would erase the one waiting at the Den.
+          if bot:is('decide') or bot:is('take_waypoint') and bot.data.waypoint_to == TOWN then return false end
           after, why = 'decide', why .. '; by the waypoint, with the portal to the Den standing'
         end
       elseif hurt and bot.near_town(me) then
@@ -419,7 +556,9 @@ function SUPERVISOR.recover(me, broke_mode)
       -- For mana she goes by scroll or not at all, and for her life by scroll or
       -- from the doorstep. With neither the run has failed, and says so.
       if hurt and not after then
-        bot.dead_end(me, 'hurt with nothing to drink, no scroll, and town out of reach')
+        if not (combat.boss_delivery and combat.boss_delivery:allow(me,bot,boss,life,dry,stuck,RETREAT_LIFE)) then
+          bot.dead_end(me, 'hurt with nothing to drink, no scroll, and town out of reach')
+        end
       elseif stuck and not after then
         bot.dead_end(me, 'out of mana, no blow she will strike, and no scroll to town')
       -- Out of mana and poor, the staff comes before a trip.
@@ -431,6 +570,7 @@ function SUPERVISOR.recover(me, broke_mode)
         bot.data.after, bot.data.after_why = after, why
         bot:go('collect', why .. '; collecting loot first')
       elseif not bot:is('collect') then
+        if after == 'save_exit' then boss_route_setback(me, why) end
         bot:go(after, why)
       end
     end
@@ -440,28 +580,32 @@ function SUPERVISOR.recover(me, broke_mode)
     if me.in_town then bot.data.portal_urgent_at = nil end
     if not me.in_town and not bot.data.visit_done and bot.data.portal_urgent_at
       and now() - bot.data.portal_urgent_at >= PORTAL_ESCAPE_MS then
+      boss_route_setback(me, 'urgent town portal timeout')
       bot:go('save_exit', 'urgent town portal timed out')
     end
   end
   if bot:is('retreat') and not me.in_town and bot.data.retreat_started
     and now() - bot.data.retreat_started >= (bot.data.retreat_den and DEN_RETREAT_MS or RETREAT_MS) then
+    boss_route_setback(me, 'walk to town timeout')
     bot:go('save_exit', 'walk to town timed out')
   end
+  if kite_recovered and build.post_kite_reset and bot:is('farm') then return false, true end
   return false
 end
 
 -- C35-C37 (act1 6193-6202): a state whose own request or clock must be settled
 -- before loot, dodge or buff can replace it. True when the tick is the state's.
 function SUPERVISOR.owned(me)
-  if MOVEMENT.pending(bot) or (bot:is('portal_heal') and not me.in_town and not bot.data.visit_done) then
+  if MOVEMENT.pending(bot) or owns_open_waypoint_ride()
+    or (bot:is('portal_heal') and not me.in_town and not bot.data.visit_done) then
     return true -- reconcile owned movement before loot, dodge or buff can replace it
   end
   if bot:is('activate_waypoint') and bot.data.wp_since
     and now() - bot.data.wp_since > (bot.data.wp_timeout or OPTIONAL_WAYPOINT_MS) then
     return true -- settle the expired attempt or its open panel before another dodge
   end
-  if bot:is('sync_quests') and bot:elapsed() > QUEST_SYNC_MS then
-    return true -- post-kill synchronization also runs outside town
+  if bot:is('sync_quests') and (bot.data.andariel_credit_refresh or bot:elapsed() > QUEST_SYNC_MS) then
+    return true -- Post-kill synchronization owns its request even outside town.
   end
   return false
 end

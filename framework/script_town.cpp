@@ -10,6 +10,7 @@
 #include "headers/common.h"
 #include "headers/script_game.h"
 #include "headers/script_host.h"
+#include "headers/script_inventory.h"
 #include "headers/mercenary_equip_send.h"
 #include <cmath>
 
@@ -246,6 +247,24 @@ int TownSell(lua_State* L) {
     SendTransaction(0x33, npc->guid, item->guid, item->mode, (uint32_t)price);
     lua_pushinteger(L, price);
     return 1;
+}
+
+// town.repair_quote() -> Charsi's repair-all price, damaged equipment by GUID.
+// 0x62FE60 takes the NPC class, so the client need not have loaded her room.
+// A null callback selects the same price-only path as TownRepairAll.
+int TownRepairQuote(lua_State* L) {
+    if (lua_gettop(L) != 0) throw Script::Error("repair_quote takes no arguments");
+    Unit* player = RequirePlayer();
+    void* quests = QuestRecord();
+    if (!quests) {
+        lua_pushnil(L);
+        lua_pushliteral(L, "quests_unavailable");
+        return 2;
+    }
+    constexpr int Charsi = 154;
+    return ReadAndPushRepairQuote(L, player->inventory, [=] {
+        return RepairAllPrice(nullptr, player, Charsi, Difficulty(), quests, nullptr);
+    }, CanRepairItem, ItemHasDurability, ItemMaxDurability, GetUnitStat);
 }
 
 // town.repair_all(npc) -> price
@@ -734,6 +753,7 @@ const bool registered = (Script::RegisterModule(Script::InGame, [](lua_State* L)
         { "sell_value", Script::Bind<TownSellValue> },
         { "buy", Script::Bind<TownBuy> },
         { "sell", Script::Bind<TownSell> },
+        { "repair_quote", Script::Bind<TownRepairQuote> },
         { "repair_all", Script::Bind<TownRepairAll> },
         { "hire_offers", Script::Bind<TownHireOffers> },
         { "hire", Script::Bind<TownHire> },

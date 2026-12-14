@@ -260,6 +260,7 @@ end
 -- lowest monster level worth the stop (ignored when nothing reaches it);
 -- options.cast: the damage of one cast of her attack, so that overkill counts.
 -- options.context: measurement namespace when its actual power differs from the prior's cast assumption.
+-- options.xp_horizon: experience needed and fraction of the current level remaining.
 -- Also returns every candidate's score, best first, for the log, and the
 -- best score.
 function leveling.choose(me, build, options, evaluation)
@@ -295,12 +296,20 @@ function leveling.rank(me, build, options, floor, evaluation)
       end
     end
   end
+  local horizon = options.xp_horizon
   for _, entry in ipairs(open) do
-    local around, stay = leveling.hops_from(entry.level, evaluation, options.layout_unavailable), CLEAR_SECONDS
-    for _, other in ipairs(open) do
-      if other ~= entry and (around[other.level] or math.huge) <= NEAR and other.worth >= entry.worth * NEAR_SHARE then
-        stay = stay + CLEAR_SECONDS
+    local stay = CLEAR_SECONDS
+    if horizon and entry.kind == 'estimated' then
+      -- Price only this stop when there is no XP rate to estimate what remains.
+      stay = stay * horizon.fraction
+    else
+      local around = leveling.hops_from(entry.level, evaluation, options.layout_unavailable)
+      for _, other in ipairs(open) do
+        if other ~= entry and (around[other.level] or math.huge) <= NEAR and other.worth >= entry.worth * NEAR_SHARE then
+          stay = stay + CLEAR_SECONDS
+        end
       end
+      if horizon and entry.worth > 0 then stay = math.min(stay, horizon.needed * 60 / entry.worth) end
     end
     local level = entry.level
     local gain = entry.worth * stay
@@ -326,7 +335,7 @@ function leveling.rank(me, build, options, floor, evaluation)
     ranking[#ranking + 1] = { score = score, text = string.format('%s %.1f', game.level_name(level), score) }
     if not best_score or score > best_score then
       best, best_score = level, score
-      best_reason = string.format('%s: %s %.1f, %d hops for a stay of %d s, monster level %d', game.level_name(level),
+      best_reason = string.format('%s: %s %.1f, %d hops for a stay of %g s, monster level %d', game.level_name(level),
         entry.kind, entry.worth, hops[level], stay, entry.area.monster_level)
     end
   end

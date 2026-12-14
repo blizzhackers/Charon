@@ -77,7 +77,7 @@ function known_waypoints()
 end
 
 function portal_scroll()
-  for _, item in ipairs(game.items()) do
+  for _, item in ipairs((game.inventory_slots or game.items)()) do
     if item.location == 'container' and item.page == 0 and item.code == 'tsc' then return item end
   end
 end
@@ -132,8 +132,12 @@ end
 -- read a scroll 4 to 56 frames later, asked twice to cross within the 75 frames, and the policy
 -- ended the game ("her town portal would not take her"). The state is the client's
 -- (game.state); the request waits until it ends.
+function PORTAL.just_crossed(me)
+  return game.state('player', me.id, 102)
+end
+
 function PORTAL.held(me, portal)
-  if portal and portal.class_id == 59 and game.state('player', me.id, 102) then
+  if portal and portal.class_id == 59 and PORTAL.just_crossed(me) then
     return 'she has just come through a portal (state 102): the client will not use a town portal until it ends'
   end
 end
@@ -184,7 +188,7 @@ function PORTAL.through(portal, destination)
       local motion = game.motion and game.motion() or nil
       return string.format('portal %s at (%d,%d) mode %s, she at (%.1f,%.1f) in %s, mode %s, %.1f away, just portaled %s, walk %s',
         tostring(portal.id), portal.x, portal.y, tostring(unit and unit.mode), me.x, me.y, game.level_name(me.area),
-        tostring(me.mode), world.distance(me, portal), tostring(game.state('player', me.id, 102)),
+        tostring(me.mode), world.distance(me, portal), tostring(PORTAL.just_crossed(me)),
         motion and string.format('active=%s goal=%s,%s end=%s,%s', tostring(motion.active), tostring(motion.goal_x),
           tostring(motion.goal_y), tostring(motion.end_x), tostring(motion.end_y)) or 'none')
     end,
@@ -239,8 +243,28 @@ function MOVEMENT.retire(m, from, to)
 end
 
 function PORTAL.reconcile_back(m, me)
-  local status, why = m.data.portal_back:tick()
-  if status == 'done' then return 'decide', 'back from town' end -- PORTAL.through proved the destination
+  local back = m.data.portal_back
+  local status, why = back:tick()
+  if status == 'done' then -- PORTAL.through proved the destination
+    if build.prefer_boss_contact_reentry and back.sends > 0 and m.data.portal_boss
+      and m.data.from_area == CATACOMBS_4 and me.area == CATACOMBS_4 and m.data.boss_id then
+      m.data.boss_return_landing = {boss = m.data.boss_id, player = me.id,
+        game = charon.game_id(), frame = charon.frame()}
+    end
+    if back.landing and back.sends > 0 and me.area == CATACOMBS_4 and back.landing.player == me.id
+      and back.landing.game == charon.game_id() and back.landing.boss == m.data.boss_id then
+      m.data.last_boss_landing = back.landing
+      m.data.short_boss_return_used = true
+    end
+    local boss_return = back.boss_return
+    if boss_return and back.sends > 0 then
+      m.data.short_boss_return_used = true
+      m.data.short_boss_return_damage = boss_return.damage
+      print(boss_return.progressed and 'portal_heal: clear landing and boss lost life, repeated the direct boss return'
+        or 'portal_heal: clear landing on departure, completed the direct boss return')
+    end
+    return 'decide', 'back from town'
+  end
   if status ~= 'failed' then return end
   m.data.portal_back = nil
   if not me.in_town then return 'decide', 'return portal failed in the field (' .. tostring(why) .. ')' end

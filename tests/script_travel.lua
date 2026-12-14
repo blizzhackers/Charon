@@ -41,6 +41,28 @@ trip.hop.kind='border'
 assert(trip:dodge_heading(me).x==1,'border bias uses the same live leg without a topology query')
 frame=101; motion.frame=frame
 assert(trip:dodge_heading(me),'the previously ticked mover can provide the next frame bias')
+do
+  local saved_clock=charon.client_frame
+  local native=1018
+  charon.client_frame=function() return native end
+  motion.frame=native
+  motion.game_id,motion.area,motion.target_token_present=game_id,me.area,false
+  assert(trip:dodge_heading(me),'the live waypoint uses the native observation clock')
+  motion.target_token_present=true
+  assert(not trip:dodge_heading(me),'an unresolved unit target can retain the same goal')
+  motion.target_token_present=false
+  motion.area=me.area+1
+  assert(not trip:dodge_heading(me),'a different area invalidates the movement sample')
+  motion.area=me.area
+  motion.game_id=game_id+1
+  assert(not trip:dodge_heading(me),'a new game can reuse both the player ID and the waypoint')
+  motion.game_id=game_id
+  motion.frame=frame
+  assert(not trip:dodge_heading(me),'a stale motion matching only the script tick cannot authorize a heading')
+  native=nil
+  assert(not trip:dodge_heading(me),'an unavailable native clock cannot authorize a heading')
+  charon.client_frame=saved_clock
+end
 for _,change in ipairs({
   function() trip.status='failed' end, function() trip.status='idle' end,
   function() trip.hop=nil end, function() trip.hop.from=4 end, function() trip.target=me.area end,

@@ -23,6 +23,7 @@
 #include "headers/safe_spot_job.h"
 #include "headers/script_explore_job.h"
 #include "headers/script_collision.h"
+#include "headers/script_detour_job.h"
 #include "headers/script_map_cache.h"
 #include "headers/script_map_exits.h"
 #include "headers/script_missile_line.h"
@@ -321,9 +322,14 @@ void RefreshNear(Unit* player) {
     }
 }
 
-Unit* RequirePlayer(bool refreshCollision = true) {
+Unit* LivePlayer() {
     Unit* player = Player();
     if (!player || !UnitLevelId(player)) throw Script::Error("not in game");
+    return player;
+}
+
+Unit* RequirePlayer(bool refreshCollision = true) {
+    Unit* player = LivePlayer();
     if (refreshCollision) RefreshNear(player);
     else ResetIfContextChanged(player);
     return player;
@@ -382,6 +388,10 @@ std::vector<Pathing::Zone> OptionAvoid(lua_State* L, int index) {
                 Script::RawField(L, -1, "x"); zone.x = lua_tonumber(L, -1); lua_pop(L, 1);
                 Script::RawField(L, -1, "y"); zone.y = lua_tonumber(L, -1); lua_pop(L, 1);
                 Script::RawField(L, -1, "radius"); zone.radius = std::min(40.0, lua_tonumber(L, -1)); lua_pop(L, 1);
+                ReadZoneExposure(L, zone);
+                for (double point : {zone.x, zone.y})
+                    if (!std::isfinite(point) || point < double(INT32_MIN)+40 || point >= double(INT32_MAX)-40)
+                        throw Script::Error("path avoid center is outside coordinate bounds");
                 if (zone.radius > 0) zones.push_back(zone);
             }
             lua_pop(L, 1);
@@ -478,6 +488,12 @@ void PrepareRouteExact(Unit* player, const GridSnapshot& exact, Pathing::Point s
 int SynchronousPath(lua_State* L, RouteGoal target, int optionsIndex) {
     RejectSyncGoalReuse(L,optionsIndex);
     const int step = std::max(2, OptionInt(L, optionsIndex, "step", DefaultStep));
+    int avoidCost = 0;
+    if (lua_istable(L,optionsIndex)) {
+        Script::RawField(L,optionsIndex,"avoid_cost");
+        if (!lua_isnil(L,-1)) avoidCost = ReadAvoidCost(L);
+        lua_pop(L,1);
+    }
     Pathing::Point actual;
     std::vector<Pathing::Point> waypoints;
     RouteValues values;
@@ -486,11 +502,14 @@ int SynchronousPath(lua_State* L, RouteGoal target, int optionsIndex) {
     {
         auto levels = target.level ? std::vector<int>{} : OptionLevels(L,optionsIndex);
         auto avoid = OptionAvoid(L,optionsIndex);
+        if (!avoidCost)
+            for (const auto& zone : avoid)
+                if (zone.exposure) throw Script::Error("path zone exposure requires avoid_cost");
         auto* host = Script::HostFor(L);
         Unit* player = RequirePlayer();
         const auto padded = GridSnapshotFor(player,CaptureRouteLevels(player,UnitLevelId(player),target,std::move(levels)));
         actual = PlayerCell(player);
-        LevelRoute route(padded->grid,actual,target,std::move(avoid));
+        LevelRoute route(padded->grid,actual,target,std::move(avoid),RouteExpansions,DetourExpansions,{},avoidCost);
         while (route.State() == LevelRouteStatus::Running) {
             if (route.NextPhase() == LevelRoutePhase::PrepareExact) {
                 const auto exact = GridSnapshotFor(player,padded->levels,true);
@@ -562,7 +581,72 @@ int MapHazardClear(lua_State* L) {
     return 1;
 }
 
-void CaptureSafeSpot(const SafeSpotInput& input, FrozenSafeSpot& output, FrozenSafeSpot* aimed = nullptr) {
+bool ReadActorFootprint(Unit* unit, ActorFootprint& footprint);
+bool OverlappingActors(Unit* player, Pathing::Point center, std::vector<ActorFootprint>& actors);
+
+struct CoordinateFootprintCapture {
+    Room1* room;
+    ActorFootprint own;
+    uint16_t sharedCenter;
+};
+
+std::optional<CoordinateFootprintCapture> CaptureCoordinateFootprint(Unit* player, Room1* room, Pathing::Point center) {
+    // Default player path at 0x649E70..81 and 0x648E07. Only the ordinary
+    // sorceress move with that owned path, mask and small-presence shape is covered.
+    if (!room || room->nearCount < 0 || (room->nearCount && !room->nearRooms) ||
+        !MapPlayerActor(player) || player->classId != 1 || player->mode < 1 || player->mode > 3 ||
+        (player->flags & 0x10000) || (player->flagsEx & 8)) return {};
+    const auto* path = static_cast<const DynamicPath*>(player->path);
+    ActorFootprint own;
+    if (path->room != room || path->pathType != 7 || !(path->flags & 0x1000) ||
+        path->moveCollisionMask != BlockMask || !ReadActorFootprint(player,own) ||
+        own.pattern != 1 || own.flags != 0x80 || own.x != center.x || own.y != center.y) return {};
+    const uint16_t ownCenter = ActorCollisionAt(own,own.x,own.y);
+    if (CheckCollision(room,own.x,own.y,ownCenter) != ownCenter) return {};
+    std::vector<ActorFootprint> others;
+    if (!OverlappingActors(player,center,others)) return {};
+    uint16_t sharedCenter = 0;
+    for (const auto& actor : others) sharedCenter |= ActorCollisionAt(actor,own.x,own.y);
+    return CoordinateFootprintCapture{room,own,sharedCenter};
+}
+
+std::optional<bool> CoordinateBlocked(const CoordinateFootprintCapture& capture, int x, int y) {
+    // 0x64D4E0 uses the destination's collision grid directly for cells it
+    // contains, resolving adjacent rooms at the edges. Read the loaded cells
+    // explicitly because the native missing-grid sentinel is also blocking.
+    const auto* at = FindNearbyRoom(capture.room,x,y);
+    if (!at || at->nearCount < 0 || (at->nearCount && !at->nearRooms)) return {};
+    const auto contains = [](const CollisionGrid* grid, int cx, int cy) {
+        return grid && grid->cells && cx >= grid->x && cy >= grid->y &&
+            int64_t(cx)-grid->x < grid->width && int64_t(cy)-grid->y < grid->height;
+    };
+    if (!contains(at->collision,x,y)) return {};
+    return KnownCoordinateFootprintBlocked(x,y,capture.own,capture.sharedCenter,[&](int cx, int cy) -> std::optional<uint16_t> {
+        const auto* grid = at->collision;
+        if (!contains(grid,cx,cy)) {
+            const auto* room = FindNearbyRoom(at,cx,cy);
+            grid = room ? room->collision : nullptr;
+            if (!contains(grid,cx,cy)) return {};
+        }
+        return grid->cells[size_t(cy-grid->y)*grid->width + size_t(cx-grid->x)];
+    });
+}
+
+bool UseCoordinateFootprint(Unit* player, Room1* room, Pathing::Point center, Pathing::SafeSpotOptions& options) {
+    const auto capture = CaptureCoordinateFootprint(player,room,center);
+    if (!capture) return false;
+    options.liveBlocked = [capture = *capture](int x, int y) {
+        const auto* at = FindNearbyRoom(capture.room,x,y);
+        if (!at || at->nearCount < 0 || (at->nearCount && !at->nearRooms)) return true;
+        return CoordinateFootprintBlocked(x,y,capture.own,capture.sharedCenter,[at](int cx,int cy) {
+            return uint16_t(CheckCollision(const_cast<Room1*>(at),cx,cy,BlockMask));
+        });
+    };
+    return true;
+}
+
+const char* CaptureSafeSpot(const SafeSpotInput& input, FrozenSafeSpot& output, FrozenSafeSpot* aimed = nullptr) {
+    if (input.coordinateFootprint && input.radius > 12) return "footprint_unavailable";
     Unit* player = RequirePlayer();
     Room1* room = UnitRoom(player);
     const auto& grid = GridFor(player,{UnitLevelId(player)});
@@ -584,6 +668,8 @@ void CaptureSafeSpot(const SafeSpotInput& input, FrozenSafeSpot& output, FrozenS
             };
         }
     }
+    if (input.coordinateFootprint && !UseCoordinateFootprint(player,room,center,options))
+        return "footprint_unavailable";
     const auto threats = MakeSafeSpotThreats(input);
     if (aimed) {
         const auto spots = Pathing::FindSafeSpotPair(grid,center,threats,options);
@@ -593,11 +679,12 @@ void CaptureSafeSpot(const SafeSpotInput& input, FrozenSafeSpot& output, FrozenS
         const auto spot = Pathing::FindSafeSpot(grid,center,threats,options);
         FreezeSafeSpot(spot,center,options.radius,options.risk,output);
     }
+    return nullptr;
 }
 
 // map.safe_spot{ threats = { {x=, y=, weight=}, ... } [, target = {x=, y=}] [, range=7]
 //                [, range_weight=0.15] [, radius=14] [, occupied=2.5] [, reach=9] [, heading={x=,y=}]
-//                [, heading_weight=0] }
+//                [, progress_goal={x=,y=}] [, heading_weight=0] }
 // Optional missiles = { {x, y, to_x, to_y}, ... } adds imminent flight lanes.
 // Optional hazards = { {x, y, size}, ... } adds confirmed ground-fire footprints.
 // -> { found, x, y, danger_here, danger_there, missile_here, missile_there,
@@ -618,7 +705,11 @@ void CaptureSafeSpot(const SafeSpotInput& input, FrozenSafeSpot& output, FrozenS
 int MapSafeSpot(lua_State* L) {
     const auto options = ReadSafeSpotInput(L);
     FrozenSafeSpot result;
-    CaptureSafeSpot(options,result);
+    if (const char* reason = CaptureSafeSpot(options,result)) {
+        lua_pushnil(L);
+        lua_pushstring(L,reason);
+        return 2;
+    }
     return PushSafeSpot(L,result);
 }
 
@@ -627,13 +718,50 @@ int MapSafeSpotPair(lua_State* L) {
     if (!options.hasTarget || (options.risk && options.volley.damage > 0 && options.targetCount != 0))
         throw Script::Error("safe spot pair requires a single aim without volley scoring");
     FrozenSafeSpot escape, aimed;
-    CaptureSafeSpot(options,escape,&aimed);
+    if (const char* reason = CaptureSafeSpot(options,escape,&aimed)) {
+        lua_pushnil(L);
+        lua_pushstring(L,reason);
+        return 2;
+    }
     PushSafeSpot(L,escape);
     PushSafeSpot(L,aimed);
     return 2;
 }
 
 struct NativeSafeSpotSource {
+    static const char* CapturePassage(SafeSpotProvenance& capture, Pathing::PassageOptions& input,
+        Pathing::GoalTest& blocked) {
+        const auto gameId = Scripting::CurrentGameId();
+        if (!gameId || LeavingGame()) return "not_in_game";
+        Unit* player = Player();
+        if (!MapPlayerActor(player) || !UnitLevelId(player) || !Position(player,input.startX,input.startY))
+            return "identity_unavailable";
+        capture = {{gameId,mapRevision,player->guid,*ClientFrame,UnitLevelId(player)},PlayerCell(player)};
+        const auto feet = CaptureCoordinateFootprint(player,UnitRoom(player),capture.anchor);
+        if (!feet) return "footprint_unavailable";
+        blocked = [feet = *feet](int x,int y) { return CoordinateBlocked(feet,x,y).value_or(true); };
+        return nullptr;
+    }
+
+    static bool PassageCurrent(const SafeSpotProvenance& capture, const Pathing::PassageOptions& input) {
+        Unit* player = CurrentActor(capture.context);
+        double x, y;
+        return player && *ClientFrame == capture.context.frame && mapRevision == capture.context.revision &&
+            Position(player,x,y) && x == input.startX && y == input.startY;
+    }
+
+    static CoordinateEndpointResult CoordinateEndpoint(Pathing::Point goal, bool wantPrefix) {
+        if (!Scripting::CurrentGameId() || LeavingGame()) return {};
+        Unit* player = Player();
+        if (!MapPlayerActor(player) || !UnitLevelId(player)) return {};
+        const auto start = PlayerCell(player);
+        const auto capture = CaptureCoordinateFootprint(player,UnitRoom(player),start);
+        if (!capture) return {};
+        return InspectCoordinateEndpoint(start,goal,wantPrefix,[&](int x, int y) {
+            return CoordinateBlocked(*capture,x,y);
+        });
+    }
+
     static std::shared_ptr<const Pathing::Grid> CaptureWarm(SafeSpotProvenance& capture,
         Pathing::SafeSpotOptions& options, Unit* player, uint64_t gameId) {
         capture.context = {gameId,mapRevision,player->guid,*ClientFrame,UnitLevelId(player)};
@@ -661,10 +789,14 @@ struct NativeSafeSpotSource {
         if (!gameId || LeavingGame()) return "not_in_game";
         Unit* player = Player();
         if (!MapPlayerActor(player) || !UnitLevelId(player)) return "identity_unavailable";
+        if (options.coordinateFootprint && !UnitRoom(player)) return "footprint_unavailable";
         // A short validation never scans or refreshes whole rooms.
         if (cache.gameId != gameId || cache.act != PlayerAct(player)) return "grid_cold";
         grid = CaptureWarm(capture,options,player,gameId);
-        return grid ? nullptr : "grid_cold";
+        if (!grid) return "grid_cold";
+        if (options.coordinateFootprint && !UseCoordinateFootprint(player,UnitRoom(player),capture.anchor,options))
+            return "footprint_unavailable";
+        return nullptr;
     }
 
     static Unit* CurrentActor(const SafeSpotContext& captured) {
@@ -695,7 +827,9 @@ using NativeSafeSpotJobs = SafeSpotJobs<NativeSafeSpotSource>;
 // and unloaded space block). The cells the two units stand on are not checked,
 // unlike map.line_clear, which tests walkability with a safety margin.
 int MapLineOfSight(lua_State* L) {
-    Unit* player = RequirePlayer();
+    // The ray only reads live rooms. A sight probe must not advance the
+    // object refresh clock or invalidate a route held by another caller.
+    Unit* player = LivePlayer();
     const Pathing::Point a = { (int)std::floor(Script::ArgNumber(L, 1)), (int)std::floor(Script::ArgNumber(L, 2)) };
     const Pathing::Point b = { (int)std::floor(Script::ArgNumber(L, 3)), (int)std::floor(Script::ArgNumber(L, 4)) };
     Room1* room = UnitRoom(player);
@@ -1130,6 +1264,36 @@ struct NativeExploreSource {
 
 using NativeExploreJobs = ExploreJobs<NativeExploreSource>;
 
+struct NativeDetourSource {
+    static const char* Capture(DetourCapture& capture) {
+        const uint64_t gameId = Scripting::CurrentGameId();
+        if (!gameId || LeavingGame()) return "not_in_game";
+        Unit* player = Player();
+        if (!MapPlayerActor(player) || !UnitLevelId(player)) return "identity_unavailable";
+        const int area = UnitLevelId(player);
+        LoadLevel(player,area);
+        RefreshNear(player);
+        capture = {{{gameId,mapRevision,player->guid,area,PlayerCell(player)},*ClientFrame},
+            cache.CachedGrid({area},true,mapRevision)};
+        return nullptr;
+    }
+
+    static DetourContext Current(const LevelPathAnchor& anchor) {
+        Unit* player = NativeSafeSpotSource::CurrentActor({anchor.gameId,anchor.revision,anchor.playerId,0,anchor.area});
+        if (!player) return {};
+        RefreshNear(player);
+        return {{anchor.gameId,mapRevision,player->guid,anchor.area,PlayerCell(player)},*ClientFrame};
+    }
+
+    static const Pathing::Grid* Raw(const LevelPathAnchor& anchor) {
+        if (anchor.revision != mapRevision) return nullptr;
+        const auto found = cache.levels.find(anchor.area);
+        return found == cache.levels.end() ? nullptr : &found->second->raw;
+    }
+};
+
+using NativeDetourJobs = DetourJobs<NativeDetourSource>;
+
 // map.explore_plan([cell]) -> { {x, y}, ... }, milliseconds: a sweep of the
 // player's level from where the player stands (Pathing::PlanCoverage with
 // blocks of `cell` subtiles, default 12), in walking order.
@@ -1179,11 +1343,14 @@ const char* ArrivalMetatable = "charon.map.arrival_field";
 struct ArrivalSnapshot : ArrivalSearches {
     std::vector<ArrivalSourceDetails> sourceDetails;
     uint64_t gameId = 0, revision = 0;
-    bool assumedPace = false;
+    bool recoveryRequested = false;
+    int assumedSources = 0, recoverySources = 0;
     uint32_t frame = 0, playerId = 0;
     int level = 0;
     LARGE_INTEGER frequency = {};
     double constructionMs = 0, captureMs = 0, lastStepMs = 0, totalStepMs = 0;
+
+    const char* Scope() const { return ArrivalScope(contactRequested,assumedSources != 0,recoverySources != 0); }
 };
 
 struct ArrivalHandle {
@@ -1228,13 +1395,21 @@ ArrivalSnapshot& RequireArrival(lua_State* L) {
 }
 
 struct NativeArrivalRetreatSource {
+    static ArrivalRetreatLegView LegField(lua_State* L) {
+        const auto& field = RequireArrival(L);
+        return {field,field.sourceDetails,{{field.gameId,field.revision,field.playerId,field.frame,field.level},field.center},
+            field.assumedSources,field.recoverySources};
+    }
+
+    static bool LegCurrent(const SafeSpotProvenance& capture) { return NativeSafeSpotSource::LegCurrent(capture); }
+
     static ArrivalRetreatView Field(lua_State* L) {
         const auto& field = RequireArrival(L);
         if (field.failed) throw Script::Error("arrival field search failed");
         if (!field.Complete()) throw Script::Error("arrival field is not complete");
         return {field.capture.collision,field.capture.occupied,field.Deadlines(),
             {{field.gameId,field.revision,field.playerId,field.frame,field.level},field.center},
-            field.playerSpeed,ArrivalScope(field.contactRequested,field.assumedPace)};
+            field.playerSpeed,field.Scope()};
     }
 
     static SafeSpotContext Current(const SafeSpotContext& saved) { return NativeSafeSpotSource::Current(saved); }
@@ -1263,7 +1438,8 @@ struct LevelPathJob {
     std::optional<LevelRoute> route;
     LevelPathAnchor anchor;
     uint32_t captureFrame;
-    int spacing, avoidCount;
+    int spacing, avoidCount, avoidCost, followSteps;
+    size_t offset = 0; // exact current cell within the finished path
     bool reuseGoal, reverseSelected = false, goalReused = false;
     bool stale = false, failed = false;
     const char* staleWhy = nullptr; // the anchor component that changed first
@@ -1272,8 +1448,8 @@ struct LevelPathJob {
     LevelPathJob(std::vector<int> levels, LevelPathAnchor anchor, uint32_t frame, RouteGoal target,
         const LevelPathOptions& options)
         : levels(std::move(levels)), target(target), avoid(options.zones.begin(),options.zones.begin()+options.count),
-          anchor(anchor), captureFrame(frame), spacing(options.spacing), avoidCount(options.avoidCount),
-          reuseGoal(options.reuseGoal), owner(options.owner.data()) {
+          anchor(anchor), captureFrame(frame), spacing(options.spacing), avoidCount(options.avoidCount), avoidCost(options.avoidCost),
+          followSteps(options.followSteps), reuseGoal(options.reuseGoal), owner(options.owner.data()) {
         auto padded = reuseGoal ? cache.PinnedGoalGrid(anchor,this->levels,target.hint) : nullptr;
         if (!padded) padded = cache.BeginGridMerge(this->levels,false,anchor.revision);
         if (padded) StartRoute(padded);
@@ -1281,11 +1457,26 @@ struct LevelPathJob {
 
     LevelRouteStatus State() const { return route ? route->State() : LevelRouteStatus::Running; }
 
+    bool Follow(Pathing::Point cell) {
+        offset = 0;
+        if (cell == anchor.start) return true;
+        if (!followSteps) return false;
+        // An exact-grid departure can require the live player's footprint at
+        // the captured start. Never make that check from a different cell.
+        if (State() == LevelRouteStatus::Running)
+            return !route || route->NextPhase() != LevelRoutePhase::PrepareExact;
+        if (State() != LevelRouteStatus::Found || route->BlockedStart()) return false;
+        const auto suffix = LevelPathSuffix(route->Cells(), cell, followSteps);
+        if (!suffix) return false;
+        offset = *suffix;
+        return true;
+    }
+
     void StartRoute(const std::shared_ptr<const GridSnapshot>& padded) {
         auto reverse = reuseGoal && !target.level && avoid.empty()
             ? cache.BorrowGoalSearch(anchor,padded,target.hint,goalReused) : nullptr;
         reverseSelected = bool(reverse);
-        route.emplace(padded->grid,anchor.start,target,std::move(avoid),RouteExpansions,DetourExpansions,std::move(reverse));
+        route.emplace(padded->grid,anchor.start,target,std::move(avoid),RouteExpansions,DetourExpansions,std::move(reverse),avoidCost);
     }
 
     std::shared_ptr<const GridSnapshot> MergeGrid(bool raw, size_t budget, WorkDeadline::Token deadline, int& spent) {
@@ -1349,7 +1540,7 @@ const char* LevelPathProblem(LevelPathJob* job, Unit** current = nullptr) {
         if (area == job->anchor.area && player->guid == job->anchor.playerId) {
             RefreshNear(player);
             const LevelPathAnchor now = {gameId,mapRevision,player->guid,area,PlayerCell(player)};
-            if (CheckLevelPathAnchor(job->anchor,now,job->stale)) {
+            if (CheckLevelPathAnchor(job->anchor,now,job->stale,job->followSteps) && job->Follow(now.start)) {
                 if (current) *current = player;
                 return nullptr;
             }
@@ -1420,7 +1611,7 @@ int MapRouteJobHolder(lua_State* L) {
 
 int MapBeginLevelPath(lua_State* L) {
     const int target = Script::ArgInt(L,1);
-    const auto options = ReadLevelPathOptions(L,DefaultStep);
+    const auto options = ReadLevelPathOptions(L,DefaultStep,RouteOptionsKind::AsyncLevel);
     return BeginPathJob(L,{{},target},options);
 }
 
@@ -1448,6 +1639,13 @@ int LevelPathStep(lua_State* L) {
                 }
             }
             status = LevelPathStatus(job->State());
+            // A terminal answer from the old start must never escape as a
+            // failure to route from the new cell. Retry from there instead.
+            if (job->followSteps && job->State() != LevelRouteStatus::Running && !job->Follow(PlayerCell(player))) {
+                job->stale = true;
+                job->staleWhy = "moved";
+                status = "stale";
+            }
         }
     }
     const char* staleWhy = nullptr;
@@ -1492,7 +1690,7 @@ int LevelPathResult(lua_State* L) {
         problem = LevelPathResultProblem(job);
         if (!problem) {
             const auto& route = *job->route;
-            values = FreezeLevelRoute(route.ResultGrid(),route.Cells(),job->spacing,points,capacity,route.SqueezeMargin());
+            values = FreezeLevelRoute(route.ResultGrid(),route.Cells(),job->spacing,points,capacity,route.SqueezeMargin(),job->offset);
             detour = route.Detour();
         }
     }
@@ -1503,7 +1701,13 @@ int LevelPathResult(lua_State* L) {
     const double serializeMs = ArrivalElapsed(before,frequency);
     // Allocating the result table can itself run a finalizer that resets the
     // map or closes this job. Check again before handing Lua the route.
-    problem = LevelPathResultProblem(RequireLevelPathHandle(L).job);
+    auto* finished = RequireLevelPathHandle(L).job;
+    problem = LevelPathResultProblem(finished);
+    if (!problem && finished->followSteps && !(values.first == finished->route->Cells()[finished->offset])) {
+        finished->stale = true;
+        finished->staleWhy = "moved";
+        problem = "stale";
+    }
     if (problem) {
         lua_pop(L,1);
         return PushLevelPathUnavailable(L,problem);
@@ -1576,6 +1780,15 @@ bool OverlappingActors(Unit* player, Pathing::Point center, std::vector<ActorFoo
     return true;
 }
 
+bool CaptureGetHitRecovery(Unit* unit, int baseClass, ArrivalSourceDetails& details) {
+    const auto* table = *reinterpret_cast<const uint8_t* const*>(0x96C8A4); // TXT_AnimTbls_Get 0x611D20
+    if (!table || !MonStatsRow(baseClass)) return false;
+    // Match the exact non-default record SetAnimData stores at 0x620F40.
+    const auto* record = GetAnimationRecord(unit,details.classId,MonsterGetHitMode,UnitType::Monster,unit->inventory);
+    if (reinterpret_cast<const uint8_t*>(record) == table + 0x404) return false; // fallback at 0x66AA02
+    return CaptureRecoveryTiming(*unit,record,baseClass,GetUnitState(unit,1) != 0,details);
+}
+
 // No Lua calls here: a finalizer can invalidate layouts or close other fields.
 const char* InitializeArrival(ArrivalSnapshot& snapshot, int radius, double speed, ArrivalRejection& rejection) {
     Unit* player = Player();
@@ -1617,17 +1830,22 @@ const char* InitializeArrival(ArrivalSnapshot& snapshot, int radius, double spee
             sourceReason = CaptureOrdinaryIdentity(unit,player->act,level,sourceArea,details,
                 [unit](int& type,int& classId,int& mode) {
                     ResolveAnimationTransform(unit,&type,&classId,&mode,__FILE__,__LINE__);
-                });
+                },snapshot.recoveryRequested);
             if (!sourceReason) {
                 const uint8_t* row = MonStatsRow(details.classId);
                 if (!row) sourceReason = "monster_class_unavailable";
                 else if (!details.assumedPace) {
-                    details.baseVelocity = reinterpret_cast<const MonStatsMovement*>(row)->velocity;
+                    const auto& movement = *reinterpret_cast<const MonStatsMovement*>(row);
+                    details.baseVelocity = movement.velocity;
                     details.raw96 = GetUnitStatRaw(unit,96,0);
                     details.current67 = GetUnitStat(unit,67,0);
                     // GetStepsOfMissileMovement 0x44DB10: MOV EAX,[0x7A04C4]; RET.
                     details.stepScale = *reinterpret_cast<const int32_t*>(0x7A04C4);
                     sourceReason = CalculateOrdinaryPace(details);
+                    if (!sourceReason && details.mode == MonsterGetHitMode) {
+                        if (CaptureGetHitRecovery(unit,movement.baseClass,details)) ++snapshot.recoverySources;
+                        else sourceReason = "ordinary_recovery_unavailable";
+                    }
                 }
             }
             if (!sourceReason && snapshot.contactRequested)
@@ -1660,7 +1878,8 @@ const char* InitializeArrival(ArrivalSnapshot& snapshot, int radius, double spee
     if (snapshot.contactRequested) {
         snapshot.contactSources.reserve(snapshot.sourceDetails.size());
         for (const auto& details : snapshot.sourceDetails)
-            snapshot.contactSources.push_back({details.source.x,details.source.y,details.source.speed,details.sizeX,details.resolvedRange});
+            snapshot.contactSources.push_back({details.source.x,details.source.y,details.source.speed,details.sizeX,
+                details.resolvedRange,details.recoveryPasses/25.0});
     }
     snapshot.ValidateInputs();
     return nullptr;
@@ -1714,6 +1933,9 @@ int MapArrivalField(lua_State* L) {
     const int radius = int(ArrivalNumber(L,1,"radius",true));
     const double speed = ArrivalNumber(L,1,"speed");
     const bool contact = ReadArrivalContact(L,1);
+    const bool recovery = ReadArrivalFlag(L,1,"recovery");
+    const bool allowHypothetical = ReadArrivalFlag(L,1,"allow_hypothetical");
+    if (recovery && !contact) throw Script::Error("arrival recovery requires contact=true");
     if (radius < 1 || radius > 40 || speed <= 0) throw Script::Error("arrival_field requires radius 1..40 and speed > 0");
     // Anchor ownership before parsing; acquire native/cache references afterwards.
     auto* handle = static_cast<ArrivalHandle*>(lua_newuserdata(L,sizeof(ArrivalHandle)));
@@ -1723,13 +1945,16 @@ int MapArrivalField(lua_State* L) {
     lua_setmetatable(L,-2);
     handle->snapshot = new ArrivalSnapshot;
     handle->snapshot->contactRequested = contact;
+    handle->snapshot->recoveryRequested = recovery;
     QueryPerformanceFrequency(&handle->snapshot->frequency);
     Script::RawField(L,1,"monsters");
     const int count = ArrivalSourceCount(L,-1);
     for (int i = 1; i <= count; ++i) {
         lua_rawgeti(L,-1,i);
         const auto source = ReadArrivalSource(L,-1,contact);
-        handle->snapshot->assumedPace |= source.assumedPace;
+        if (recovery && source.assumedPace && !allowHypothetical)
+            throw Script::Error("arrival recovery with assumed_speed requires allow_hypothetical=true");
+        handle->snapshot->assumedSources += source.assumedPace;
         handle->snapshot->sourceDetails.push_back(source);
         lua_pop(L,1);
     }
@@ -1763,7 +1988,8 @@ int ArrivalRetreat(lua_State* L) {
         if (snapshot.failed) throw Script::Error("arrival field search failed");
         if (!snapshot.Complete()) throw Script::Error("arrival field is not complete");
         ComputeArrivalRetreat(snapshot.capture.collision,snapshot.capture.occupied,
-            snapshot.Deadlines(),snapshot.playerSpeed,snapshot.center,*input,*output,snapshot.contactRequested,snapshot.assumedPace);
+            snapshot.Deadlines(),snapshot.playerSpeed,snapshot.center,*input,*output,snapshot.contactRequested,
+            snapshot.assumedSources != 0,snapshot.recoverySources != 0);
         output->frame = snapshot.frame;
         output->playerId = snapshot.playerId;
         output->level = snapshot.level;
@@ -1812,7 +2038,7 @@ int ArrivalSample(lua_State* L) {
         const auto& fields = snapshot.geometry->Result();
         values = {snapshot.player->Result()[i],snapshot.monsters->Result()[i],fields.wallClearance[i],fields.component[i],
             snapshot.contactRequested,snapshot.contactRequested ? snapshot.contacts->Result()[i] : 0,
-            ArrivalScope(snapshot.contactRequested,snapshot.assumedPace)};
+            snapshot.Scope()};
     }
     // Lua allocation may collect another finalizer that closes this field.
     lua_createtable(L,0,8);
@@ -1833,7 +2059,7 @@ int ArrivalInfo(lua_State* L) {
         int level, centerX, centerY, originX, originY, width, height, count;
         bool complete, failed, contactRequested;
         const char* scope;
-        int playerSizeX;
+        int playerSizeX, assumedSources, recoverySources;
         Pathing::ContactArrivalWork contactWork;
         double construction, capture, lastStep, totalStep;
     } values;
@@ -1843,7 +2069,7 @@ int ArrivalInfo(lua_State* L) {
         const auto& grid = snapshot.capture.collision;
         values = {snapshot.frame,snapshot.playerId,snapshot.level,snapshot.center.x,snapshot.center.y,
             grid.originX,grid.originY,grid.width,grid.height,int(snapshot.sources.size()),snapshot.Complete(),snapshot.failed,
-            snapshot.contactRequested,ArrivalScope(snapshot.contactRequested,snapshot.assumedPace),snapshot.playerSizeX,
+            snapshot.contactRequested,snapshot.Scope(),snapshot.playerSizeX,snapshot.assumedSources,snapshot.recoverySources,
             snapshot.ContactWork(),
             snapshot.constructionMs,snapshot.captureMs,snapshot.lastStepMs,snapshot.totalStepMs};
         std::copy(snapshot.sourceDetails.begin(),snapshot.sourceDetails.end(),sources);
@@ -1865,6 +2091,8 @@ int ArrivalInfo(lua_State* L) {
     Script::SetField(L,"scope",values.scope);
     if (values.contactRequested) {
         Script::SetField(L,"player_size_x",values.playerSizeX);
+        Script::SetField(L,"assumed_sources",values.assumedSources);
+        Script::SetField(L,"recovery_sources",values.recoverySources);
         PushContactWork(L,values.contactWork);
         lua_setfield(L,-2,"contact_work");
     }
@@ -1941,6 +2169,7 @@ const bool registered = (Script::RegisterModule(Script::InGame, [](lua_State* L)
     cache.Reset(mapRevision);
     coverage = ExploreCoverage();
     NativeExploreJobs::Register(L);
+    NativeDetourJobs::Register(L);
     NativeRetreatJobs::Register(L);
     luaL_newmetatable(L,ArrivalMetatable);
     lua_pushliteral(L,"immutable local arrival snapshot");
@@ -1952,6 +2181,8 @@ const bool registered = (Script::RegisterModule(Script::InGame, [](lua_State* L)
         { "step", Script::Bind<ArrivalStep> },
         { "sample", Script::Bind<ArrivalSample> },
         { "retreat", Script::Bind<ArrivalRetreat> },
+        { "retreat_leg", Script::Bind<QueryArrivalRetreatLeg<NativeArrivalRetreatSource>> },
+        { "contact_legs", Script::Bind<QueryArrivalContactLegs<NativeArrivalRetreatSource>> },
         { "begin_retreat", Script::Bind<NativeRetreatJobs::Begin> },
         { "info", Script::Bind<ArrivalInfo> },
         { "project", Script::Bind<ArrivalProject> },
@@ -1984,13 +2215,19 @@ const bool registered = (Script::RegisterModule(Script::InGame, [](lua_State* L)
         { "path_to_level", Script::Bind<MapPathToLevel> },
         { "begin_path", Script::Bind<MapBeginPath> },
         { "begin_level_path", Script::Bind<MapBeginLevelPath> },
+        { "begin_detour", Script::Bind<NativeDetourJobs::Begin> },
         { "route_job_holder", Script::Bind<MapRouteJobHolder> },
         { "walkable", Script::Bind<MapWalkable> },
         { "line_clear", Script::Bind<MapLineClear> },
         { "safe_spot", Script::Bind<MapSafeSpot> },
         { "safe_spot_pair", Script::Bind<MapSafeSpotPair> },
         { "begin_safe_spot", Script::Bind<NativeSafeSpotJobs::Begin> },
+        { "passage", Script::Bind<NativeSafeSpotJobs::Passage> },
         { "evaluate_safe_leg", Script::Bind<NativeSafeSpotJobs::EvaluateLeg> },
+        { "coordinate_endpoint_clear", Script::Bind<NativeSafeSpotJobs::CoordinateEndpoint> },
+        { "missile_exposure", Script::Bind<MapMissileExposure> },
+        { "missile_loss", Script::Bind<MapMissileLoss> },
+        { "missile_losses", Script::Bind<MapMissileLosses> },
         { "hazard_clear", Script::Bind<MapHazardClear> },
         { "line_of_sight", Script::Bind<MapLineOfSight> },
         { "rooms", Script::Bind<MapRooms> },

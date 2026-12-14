@@ -6,10 +6,11 @@
 -- of act1 is a field of that table, shared by every pilot module.
 return function(P)
 setfenv(1, P)
-TOWN, DEN, CATACOMBS_4 = 1, 8, 37
+local andariel = require 'lib.andariel'
+TOWN, DEN, CATACOMBS_4 = 1, 8, andariel.AREA
 COLD_PLAINS = 3 -- earn early recovery supplies on the main route after the Den
-ANDARIEL_CLASS = 156
-QUEST_DEN, QUEST_ANDARIEL = 1, 6
+ANDARIEL_CLASS = andariel.CLASS
+QUEST_DEN, QUEST_ANDARIEL = 1, andariel.QUEST
 QUEST_TOWER, COUNTESS_CELLAR = 5, 25 -- Forgotten Tower; Tower Cellar Level 5
 TOWER_PREP_START, TOWER_MAX_LEVEL = 5, 11 -- optional preparation starts at five; eleven is a hard ceiling
 TOWER_FAILURE_LIMIT = 3 -- a missing Countess must not restart preparation forever
@@ -117,8 +118,8 @@ CHICKEN_CROWDED, CHICKEN_LOW = 0.25, 0.15 -- with 2+ monsters close / any monste
 -- of those the same again would have left her alive. With potions in her
 -- belt, a chill to cast and a step away to take, half her life is not
 -- where a fight is lost.
---   BURST_BELOW  in a boss fight, only under this much life (a new game
---                gives a boss her life back)
+--   BURST_BELOW  in a boss fight, prefer a portal above this fraction
+--                of life if the client allows crossing (a reset heals the boss)
 BURST_BELOW = 0.40
 BURST_MS = 2000
 PORTAL_DANGER_LIFE, PORTAL_DANGER_LOSS = 0.60, 0.20 -- portal before damage reaches chicken thresholds
@@ -206,10 +207,6 @@ DEEP_POTIONS = { hp = 8, mp = 10, vps = 0, yps = 2, tsc = 1 }
 CATACOMBS_1 = 34
 BOSS_HEALING = 3 -- healing doses to walk up to a boss with
 ADDS_SIGHT = 16 -- a boss's company this close is fought before the boss is singled out
--- Andariel is met back along the way in, not in her hall: she outruns her
--- company, which then arrives through the door a few at a time.
-LURE_BACK, LURE_MIN, LURE_MS = 30, 12, 6000 -- subtiles walked back; least worth walking; give up after
-TRAIL_STEP, TRAIL_POINTS = 4, 60 -- breadcrumbs of the approach
 -- Progression (see `objective`): the act boss is what she is after. It is
 -- put off, at her present level, once the way to the boss has ended in
 -- PROGRESS.tries chickens: she levels where it pays until the next level and

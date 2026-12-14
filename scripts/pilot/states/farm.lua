@@ -8,16 +8,23 @@ return function(P)
 setfenv(1, P)
 return {
     exit = function(m, to)
+      if build.price_catacombs_walk then PROGRESS.cancel_catacombs_quote(m) end
+      if POTION_KITE then POTION_KITE:reset('farm_exit') end
+      if build.retreat_owner then combat.ordinary_retreat = nil end
       local staging = m.data.boss_supply_stage
       trip:release_plan(true, to == 'gear' and m.data.gear_change and (staging and staging.farm or m.data.objective))
       bot.farm_attempt_trace.exit(m, to)
     end,
-    enter = function(m)
+    enter = function(m, from)
+      if build.retreat_owner then combat.ordinary_retreat = nil end
       players(m, 1)
       local me = game.me()
       m.data.spent = m.data.spent or {}
       local hops = leveling.hops_from(me.area)
       local staging = m.data.boss_supply_stage
+      if build.defer_catacombs_waypoint and (me.in_town or staging) then m.data.cat_waypoint_deferred = nil end
+      if build.value_catacombs_detour and (me.in_town or staging or from == 'take_waypoint'
+        or (from == 'portal_heal' and m.data.visit_done)) then m.data.cat_waypoint_entry = nil end
       local goal = staging and staging.farm or build.follow_pay and quest_done(QUEST_DEN) and objective(m, me)
       if goal then
         -- The objective is decided; this state only carries it out.
@@ -173,7 +180,7 @@ return {
       end
       if CIRCUIT then CIRCUIT.entered(m) end -- (arm tower1011: pilot/circuit_driver.lua)
     end,
-    tick = function(m)
+    tick = function(m, kite_recovered)
       if CIRCUIT then -- (arm tower1011: pilot/circuit_driver.lua)
         local to, why = CIRCUIT.farm_tick(m)
         if to then return to, why end
@@ -191,14 +198,30 @@ return {
       if me.area == area and not returning then trip:release_plan(true) end
       -- A boss is always fought: on her level the choice of area is over.
       if me.area == CATACOMBS_4 and not quest_done(QUEST_ANDARIEL) then return 'decide', 'on the level of Andariel' end
-      if not flag('gold_farm') and select_waypoint(m, me, 'farm') then
+      if build.refill_during_farm_transit and not staging and area and area ~= me.area then
+        local hop, mover = trip.hop, trip.mover
+        local crossing = hop and hop.from == me.area and hop.interacted_at
+        if not crossing and not (mover and mover.owns_object and mover:owns_object()) and combat:ground_clear(me) then
+          local restock, why = travel_restock(m, me)
+          if restock then return restock, why end
+        end
+      end
+      local cat_waypoint, cat_nearby
+      if build.defer_catacombs_waypoint then cat_waypoint, cat_nearby = PROGRESS.catacombs_waypoint(m, me) end
+      if build.price_catacombs_walk and cat_waypoint ~= 'quote' then PROGRESS.cancel_catacombs_quote(m) end
+      if cat_waypoint ~= 'quote' and not flag('gold_farm') and select_waypoint(m, me, 'farm', cat_waypoint, cat_nearby) then
         return 'activate_waypoint', 'a waypoint close by that she does not have'
       end
       -- The objective is the planner's to change, not this state's to keep:
       -- when it is another area now (she has become poor, or rich again), go back and ask.
       if not staging and build.follow_pay and quest_done(QUEST_DEN) and area then
+        local previous = m.data.objective
         local goal = objective(m, me)
         if goal and goal.area ~= area then return 'decide', 'the objective is now ' .. game.level_name(goal.area) end
+        if build.xp_horizon and previous and previous.xp_origin
+          and (not goal or goal.refresh or goal.via ~= previous.via) then
+          return 'decide', 'the farm quote changed'
+        end
         -- Asked here, answered by the planner: a second asking there finds the same.
         local left = m.data.cash_left
         local sell = cash_in(m, me)
@@ -267,19 +290,33 @@ return {
       -- she walked down the stairs of the Underground Passage into seven
       -- archers and an elite pack, twice through her own portal as well.
       if me.area ~= area then replan_around(me) else note_packs(me) end
-      if reflexes(me, me.area == area and CLEAR_SIGHT or TRAVEL_SIGHT, true) then return end
+      -- Once a recovery can pay for the reserve, stop pursuing distant
+      -- packs. The trip home still has to deal with nearby threats.
+      local funded = build.check_boss_departure and me.area == area and staging and staging.recover
+        and (stock.gold(me) >= cost or stock.gold(me) + PROGRESS.sale_value(m, me) >= cost)
+      local busy = reflexes(me, me.area == area and not funded and CLEAR_SIGHT or TRAVEL_SIGHT, true)
+      local retreat
+      if build.retreat_owner then
+        if me.area == area then retreat = combat:holds_ordinary_retreat(me)
+        elseif not combat.transit_escape then combat.ordinary_retreat = nil end
+      end
+      if busy then return end
+      -- Run strategic search only after every immediate combat response.
+      if cat_waypoint == 'quote' then PROGRESS.price_catacombs(m); return end
       if staging then
         local state, why, moving = PROGRESS.stage_refill(m, me, staging, cost, scrolls)
         if state or moving then return state, why end
       end
       -- A native route may briefly cross a neighboring level before reaching its target.
-      if me.area ~= area and explorer and explorer:tick(me, bot.explore_deadline) == 'moving' then
+      if cat_waypoint ~= 'owned' and me.area ~= area and explorer and explorer:tick(me, bot.explore_deadline) == 'moving' then
         trip:release_plan(true)
         return
       end
       -- From town, or from a waypoint on the way, a far farm is reached by
       -- its waypoint.
       local via = m.data.farm_via and m.data.farm_via[area]
+      local goal = m.data.objective
+      if cat_waypoint and goal and via == goal.via then via = nil end -- keep it for town or an unsafe fallback
       if via and me.area ~= area and not known_waypoints()[via] then
         if staging then return 'decide', 'Andariel supply farm waypoint no longer known' end
         -- The waypoint the area hangs on is not hers yet: she goes and gets it.
@@ -340,7 +377,7 @@ return {
         return
       end
       if me.area ~= area then
-        if trip.status ~= 'moving' or trip.target ~= area then trip:to(area) end
+        if cat_waypoint ~= 'owned' and (trip.status ~= 'moving' or trip.target ~= area) then trip:to(area) end
         if AVOID.tick_trip(m, 'farm') == 'failed' then
           m.data.spent[area] = true
           return 'decide', 'cannot reach ' .. game.level_name(area)
@@ -349,7 +386,16 @@ return {
       end
       local goal = not staging and level_ready(me)
       if not staging and flag('gold_farm') then goal = supplies(me, true) >= recovery_target(me) end
-      local exhausted = explorer:tick(me, bot.explore_deadline) == 'done'
+      if retreat and not goal then return end -- defer only farm coverage after reflexes
+      if kite_recovered and not goal and not staging and not flag('gold_farm') and not bot.town_heals(false, me)
+        and stock.gold(me) >= HEALING_POTION_GOLD and stock.healing() == 0 then
+        local mover = explorer.mover
+        if not mover or not (mover.door or mover.door_mover or (mover.owns_object and mover:owns_object())) then
+          return 'save_exit', 'restock healing after potion kite recovery'
+        end
+      end
+      if POTION_KITE and not goal and POTION_KITE:walk(combat, me, explorer, bot.travel_deadline) then return end
+      local exhausted = not retreat and explorer:tick(me, bot.explore_deadline) == 'done'
       if goal or exhausted then
         if exhausted then m.data.spent[area] = true end
         m.data.farm_commit = nil

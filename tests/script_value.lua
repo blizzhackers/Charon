@@ -137,6 +137,36 @@ do
   leveling.hops_from, map, store = old_hops, old_map, previous_store
   package.loaded['lib.leveling'] = previous_leveling
 end
+do -- The last few kills should pay for their actual approach, not a whole clearing.
+  local leveling = require('lib.leveling')
+  local saved = { prior = leveling.prior, measured_rate = leveling.measured_rate, hops_from = leveling.hops_from }
+  local rates = { [4] = 300, [22] = 600 }
+  leveling.prior = function(area)
+    if area == 4 or area == 22 then return area == 4 and 2 or 4, { monster_level = 6 } end
+  end
+  leveling.measured_rate = function(area) return rates[area] end
+  leveling.hops_from = function(area) return { [area] = 0 } end
+  local me, build = { area = 4, level = 6 }, {}
+  local options = { candidates = { 4, 22 }, hops = { [4] = 0, [22] = 3 }, context = {},
+    time_quotes = { [4] = { seconds = 0 }, [22] = { seconds = 120 } } }
+  assert(leveling.choose(me, build, options) == 22, 'the longstanding score favors the distant high-rate farm')
+  options.xp_horizon = { needed = 60, fraction = 0.01 }
+  local area, _, _, _, timing = leveling.choose(me, build, options)
+  assert(area == 4 and timing.best == 4 and timing.rows[22].stay == 6, '60 XP takes six seconds at 600 XP per minute')
+  rates[22] = nil
+  area, _, _, _, timing = leveling.choose(me, build, options)
+  assert(area == 4 and timing.rows[22].kind == 'calibrated' and timing.rows[22].stay == 6)
+  rates[4] = nil
+  leveling.prior = function(level)
+    return level == 4 and 2 or 4, {monster_level = 6}
+  end
+  leveling.hops_from = function(level) return {[level] = 0, [23] = 1} end
+  options.candidates[#options.candidates + 1], options.hops[23] = 23, 4
+  area, _, _, _, timing = leveling.choose(me, build, options)
+  assert(area == 4 and timing.rows[22].kind == 'estimated' and timing.rows[22].stay == 180 * 0.01,
+    'without XP per minute, scale a single stop by the remaining level fraction')
+  for name, original in pairs(saved) do leveling[name] = original end
+end
 do -- what a monster is expected to take from her uses the game's own chance that its blow lands
   local kept_now = charon and charon.now
   charon = charon or {}
@@ -152,6 +182,47 @@ do -- what a monster is expected to take from her uses the game's own chance tha
   assert(math.abs(value.dps(unit) - table_rate * 0.4 * 0.75) < 1e-9, 'the figure is kept a moment')
   t = t + 3000
   assert(math.abs(value.dps(unit) - table_rate * 0.95) < 1e-9, 'and asked again: her defence changes with her gear')
+  -- A Bone Mage fire bolt and a physical arrow use different rolls. Keep
+  -- the raw class data independent of which attack has been selected.
+  local kept_missile, kept_chance = game.missile_info, game.attack_chance
+  local calls = 0
+  game.hit_chance = function() calls = calls + 1; return 5, 20 end
+  game.missile_info = function(id)
+    return { min = 0, max = 0, source_damage = 128, checks_to_hit = ({ [9701] = false, [9702] = true })[id] }
+  end
+  for id = 9701, 9704 do
+    rows[id] = { name = 'Shooter', attack_min = 0, attack_max = 0, attack2_min = 0,
+      attack2_max = id == 9704 and 20 or 0, missiles = { { mode = 4, id = id == 9704 and 9701 or id } },
+      additions = { { mode = 4, type = 1, chance = 100, min = 4, max = 8 } } }
+    local shooter = { class_id = id }
+    local hit = value.hits(id)
+    local rate = value.table_dps(shooter)
+    assert(rate == (id == 9704 and 10 or 6))
+    local expected = ({ 1, 0.05, 0.04, 0.04 })[id - 9700]
+    assert(math.abs(value.dps(shooter) - rate * expected) < 1e-9,
+      'ToHit governs the defence roll and physical damage governs the block roll')
+    assert(hit == value.hits(id) and math.abs(hit - 0.04) < 1e-9 and calls == id - 9700,
+      'the same cached rolls still price a melee attack')
+  end
+  rows[9705] = { name = 'Hybrid', attack_min = 4, attack_max = 6, attack2_min = 0, attack2_max = 0,
+    missiles = { { mode = 4, id = 9702 }, { mode = 5, id = 9701 } },
+    additions = { { mode = 5, type = 1, chance = 100, min = 4, max = 8 } },
+    swings = { { mode = 4, speed = 256, frames = 50 }, { mode = 5, speed = 256, frames = 25 } } }
+  local hybrid = { class_id = 9705 }
+  local rolls = 0
+  game.attack_chance = function(id, mode, kind)
+    assert(id == hybrid.class_id and mode == 4 and kind == 'ar_missile')
+    rolls = rolls + 1
+    return { to_hit = 60, block = 25 }
+  end
+  assert(value.dps(hybrid) == 6, 'the stronger attack is a purely elemental missile')
+  assert(math.abs(value.incoming(hybrid, 9702) - 2.25) < 1e-9 and rolls == 1,
+    'one physical arrow uses its own damage and attack roll, independent of attack speed')
+  assert(value.incoming(hybrid, 9701) == 6 and rolls == 1, 'the other projectile bypasses both rolls')
+  rows[9706] = { name = 'Physical', attack_min = 4, attack_max = 6, missiles = { { mode = 4, id = 9701 } } }
+  game.attack_chance = nil
+  assert(value.incoming({ class_id = 9706 }, 9701) == 4, 'physical missiles can be blocked without rolling to hit')
+  game.missile_info, game.attack_chance = kept_missile, kept_chance
   game.hit_chance = nil
   charon.now = kept_now
 end

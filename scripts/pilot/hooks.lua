@@ -409,13 +409,16 @@ services.upgrade = function(me, vendor)
   if not want or not build.attacks then return nil end
   local spare = me.gold + (me.stash_gold or 0) - restock_gold()
   if spare <= 0 then return nil end
+  -- An early rank can be worth buying while she has no boost to her main spell.
+  -- The gear comparison, a full restock, and room in her pack are still required.
+  local levels = build.buy_first_staff_rank and RAVEN.attack_levels(me) == 0 and 1 or want.levels
   outfit = outfit or gear_lib.new(build, {
     power = function(name, id, level) return combat.neural.power_at(name, id, level) end,
     class_id = CLASS_ID[me.class] })
   local base, id = outfit:sheet(me).base, build.attacks[1].id
   for _, item in ipairs(game.items()) do
     if item.location == 'container' and item.page == 0 and item.identified ~= false
-      and (outfit:read(item, base).skill[id] or 0) >= want.levels then
+      and (outfit:read(item, base).skill[id] or 0) >= levels then
       return nil
     end
   end
@@ -427,7 +430,7 @@ services.upgrade = function(me, vendor)
   for _, item in ipairs(game.items(vendor)) do
     local adds = outfit:read(item, base).skill[id] or 0
     most = math.max(most, adds)
-    if adds >= want.levels then
+    if adds >= levels then
       local price = town.price(item, vendor, 'buy')
       if price > spare then
         dearest = string.format('%s +%d for %d', tostring(item.name), adds, price)
@@ -522,31 +525,13 @@ end
 --             free for potions, and one more
 --   least     what a full pack's sellables must fetch for the trip: a scroll
 --             and four mana potions
-CASH = { check_ms = 2000, room = 5, least = 340 }
-cash = { at = 0, value = 0,
-  wearable = function(item) return item.identified ~= false and candidate(item) end }
-function pack_value()
-  local t = now()
-  if t - cash.at >= CASH.check_ms or t < cash.at then
-    cash.at, cash.value = t, 0
-    for _, item in ipairs(game.items()) do
-      -- Not what she would put on: that is not going to be sold. (A rare
-      -- armour counted at its price sent her to town from the Crypt, where
-      -- she wore it, sold a javelin, and was as poor as before.)
-      if item.location == 'container' and item.page == 0 and loot_lib.sellable(item)
-        and not (cash.wearable and cash.wearable(item)) then
-        cash.value = cash.value + (loot_lib.sell_value(item) or 0)
-      end
-    end
-  end
-  return cash.value
-end
--- Mana doses within her means: in hand, within her gold, and within what
--- her pack sells for, once the scroll that comes before any potion is paid
--- for (see SCROLL_GOLD) if she has none.
-function means(me)
-  local scroll = quest_done(QUEST_DEN) and services.portal_scrolls() == 0 and SCROLL_GOLD or 0
-  return stock.mana() + math.max(0, math.floor((stock.gold(me) + pack_value() - scroll) / MANA_POTION_GOLD))
+CASH = { check_ms = 2000, room = services.CASH_IN_FREE_CELLS or 5, least = 340 }
+-- Akara buys the actual stack and sells the first portal scroll before mana,
+-- including on the trip back through the Den marker.
+function means(m, me)
+  local scroll = services.portal_scrolls() == 0 and SCROLL_GOLD or 0
+  local sales = PROGRESS.sale_value(m, me)
+  return stock.mana() + math.max(0, math.floor((stock.gold(me) + sales - scroll) / MANA_POTION_GOLD)), sales
 end
 
 -- What is better goes on as soon as there is a quiet moment, hers and her

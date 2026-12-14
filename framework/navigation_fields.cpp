@@ -37,6 +37,11 @@ void ValidateSpeed(double speed) {
         throw std::invalid_argument("navigation field: speed must be finite and positive");
 }
 
+void ValidateDelay(double delay) {
+    if (!std::isfinite(delay) || delay < 0)
+        throw std::invalid_argument("navigation field: source delay must be finite and nonnegative");
+}
+
 size_t SourceIndex(const Grid& grid, int x, int y) {
     if (!grid.Contains(x, y))
         throw std::invalid_argument("navigation field: source outside grid");
@@ -77,6 +82,13 @@ double Seconds(double distance, double speed) {
     if (!std::isfinite(seconds))
         throw std::overflow_error("navigation field: travel time cannot be represented");
     return seconds;
+}
+
+double DepartureBeforeStep(double nextDeparture, double fromDeadline, double toDeadline, double duration) {
+    const double departure = (std::min)(nextDeparture-duration,(std::min)(fromDeadline,toDeadline)-duration);
+    if (!std::isfinite(departure))
+        throw std::overflow_error("retreat field: departure time cannot be represented");
+    return departure;
 }
 
 }
@@ -310,10 +322,7 @@ struct RetreatSearch::Impl {
         Neighbors(grid, occupied, entry.cell, [&](size_t next, double distance) {
             if (IsSettled(next)) return;
             const double duration = Seconds(distance, speed);
-            const double candidate = (std::min)(entry.time - duration,
-                (std::min)(deadlines[next], deadlines[entry.cell]) - duration);
-            if (!std::isfinite(candidate))
-                throw std::overflow_error("retreat field: departure time cannot be represented");
+            const double candidate = DepartureBeforeStep(entry.time,deadlines[next],deadlines[entry.cell],duration);
             if (candidate <= Label(next).latestDeparture) return;
             Offer(next,candidate,int32_t(entry.cell));
         });
@@ -415,7 +424,7 @@ struct MonsterArrivalSearch::Impl {
         labels.resize(grid.blocked.size());
         for (const auto& source : sources) {
             const size_t cell = grid.Index(source.x, source.y);
-            if (!grid.blocked[cell]) Offer(cell, 0, source.speed);
+            if (!grid.blocked[cell]) Offer(cell, source.delay, source.speed);
         }
         complete = queue.empty();
     }
@@ -464,6 +473,7 @@ void MonsterArrivalSearch::ValidateInputs(const Grid& grid, const ArrivalSource*
     for (size_t i = 0; i < count; ++i) {
         const auto& source = sources[i];
         ValidateSpeed(source.speed);
+        ValidateDelay(source.delay);
         SourceIndex(grid, source.x, source.y);
     }
 }
@@ -526,7 +536,7 @@ struct ContactArrivalSearch::Impl {
             if (inserted.second) profiles.push_back({source.sizeX,source.resolvedRange,{}});
             const auto group = groupIndices.emplace(std::make_tuple(source.sizeX,source.resolvedRange,source.speed),groups.size());
             if (group.second) groups.push_back({inserted.first->second,{}});
-            groups[group.first->second].sources.push_back({source.x,source.y,source.speed});
+            groups[group.first->second].sources.push_back({source.x,source.y,source.speed,source.delay});
         }
         if (groups.empty()) phase = Done;
     }
@@ -628,6 +638,7 @@ void ContactArrivalSearch::ValidateInputs(const Grid& grid,
         throw std::invalid_argument("contact arrival: player sizeX must be 0..127");
     for (const auto& source : sources) {
         ValidateSpeed(source.speed);
+        ValidateDelay(source.delay);
         SourceIndex(grid,source.x,source.y);
         if (source.sizeX < 0 || source.sizeX > 127 || source.resolvedRange < 0 || source.resolvedRange > 254)
             throw std::invalid_argument("contact arrival: invalid ordinary melee size/range");
@@ -656,5 +667,184 @@ const std::vector<double>& ContactArrivalSearch::Result() const {
 }
 const ContactArrivalWork& ContactArrivalSearch::Work() const { return impl->work; }
 
+namespace {
+
+bool FinishLocalContacts(ContactArrivalSearch& contact, size_t& work, WorkDeadline::Token deadline) {
+    constexpr size_t Quantum = 128;
+    while (work && !deadline.Expired()) {
+        const auto before = contact.Work().total;
+        const bool done = contact.Step((std::min)(work,Quantum));
+        work -= size_t(contact.Work().total-before);
+        if (done) break;
+    }
+    return work && !deadline.Expired();
+}
+
+}
+
+ContactRetreatStatus EvaluateContactRetreatLeg(const Grid& grid, const std::vector<uint8_t>& occupied,
+    const std::vector<ContactArrivalSource>& sources, int playerSizeX, Point anchor, double speed,
+    const Point* leg, size_t count, double horizon, size_t maxWork, WorkDeadline::Token deadline,
+    ContactRetreatLegResult& result) {
+    using Status = ContactRetreatStatus;
+    if (!maxWork || deadline.Expired()) return Status::Budget;
+    const auto cells = ValidateGrid(grid);
+    ValidateSpeed(speed);
+    if (grid.width > 25 || grid.height > 25 || sources.size() > 8 || occupied.size() != cells ||
+        !leg || !count || count > MaxSafeLegCells || !std::isfinite(horizon) || horizon <= 0)
+        throw std::invalid_argument("contact retreat leg: invalid local bounds");
+    if (sources.empty()) return Status::NoRefuge;
+    auto previous = anchor;
+    if (!grid.Passable(anchor.x,anchor.y) || occupied[grid.Index(anchor.x,anchor.y)]) return Status::DifferentLeg;
+    double travel = 0;
+    std::array<double,MaxSafeLegCells> durations{};
+    std::array<size_t,MaxSafeLegCells+1> route{};
+    ContactRetreatLegResult solved{};
+    route[0] = grid.Index(anchor.x,anchor.y);
+    solved.contactProfile[0].cell = anchor;
+    for (size_t i = 0; i < count; ++i) {
+        const auto at = leg[i];
+        const auto dx = std::abs(int64_t(at.x)-previous.x), dy = std::abs(int64_t(at.y)-previous.y);
+        if (at == anchor || dx > 1 || dy > 1 || (!dx && !dy) || !grid.Contains(at.x,at.y))
+            return Status::DifferentLeg;
+        route[i+1] = grid.Index(at.x,at.y);
+        if (std::find(route.begin(),route.begin()+i+1,route[i+1]) != route.begin()+i+1)
+            return Status::DifferentLeg;
+        Neighbors(grid,occupied,route[i],[&](size_t next, double distance) {
+            if (next == route[i+1]) durations[i] = Seconds(distance,speed);
+        });
+        if (durations[i] <= 0) return Status::DifferentLeg;
+        travel += durations[i];
+        solved.contactProfile[i+1] = {at,travel,0};
+        previous = at;
+    }
+
+    ContactArrivalSearch contact(grid,sources,playerSizeX);
+    if (!FinishLocalContacts(contact,maxWork,deadline)) return Status::Budget;
+    const auto& arrivals = contact.Result();
+    const auto refuge = leg[count-1];
+    const size_t start = grid.Index(anchor.x,anchor.y), end = grid.Index(refuge.x,refuge.y);
+    if ((std::min)(arrivals[end],horizon) <= (std::min)(arrivals[start],horizon)+travel)
+        return Status::NoRefuge;
+
+    if (maxWork < count) return Status::Budget;
+    double latest = (std::min)(arrivals[end],horizon);
+    for (size_t i=count; i>0; --i)
+        latest = DepartureBeforeStep(latest,arrivals[route[i-1]],arrivals[route[i]],durations[i-1]);
+    solved.latestDeparture = latest;
+    solved.pointCount = count+1;
+    for (size_t i = 0; i < solved.pointCount; ++i)
+        solved.contactProfile[i].contactSeconds = (std::min)(arrivals[route[i]],horizon);
+    if (deadline.Expired()) return Status::Budget;
+    result = solved;
+    return Status::Complete;
+}
+
+namespace {
+
+void ValidateContactLegQuery(const ContactLegQuery& query, Point anchor, size_t maxWork) {
+    if (!(std::abs(query.startX) <= 65535 && std::abs(query.startY) <= 65535 &&
+        std::isfinite(query.horizonSeconds) && query.horizonSeconds > 0 &&
+        query.lockSeconds >= 0 && query.lockSeconds <= query.horizonSeconds &&
+        query.count && query.count <= MaxContactLegs && maxWork <= 65536))
+        throw std::invalid_argument("contact legs: invalid start, time, work or endpoint count");
+    if (std::floor(query.startX) != anchor.x || std::floor(query.startY) != anchor.y)
+        throw std::invalid_argument("contact legs: start must be in the captured anchor cell");
+    constexpr int Radius = int(MaxSafeLegCells), Side = 2*Radius+1;
+    std::array<bool,Side*Side> seen{};
+    for (size_t i = 0; i < query.count; ++i) {
+        const Point at = query.endpoints[i];
+        const int64_t dx = int64_t(at.x)-anchor.x, dy = int64_t(at.y)-anchor.y;
+        if (!(at.x >= -65535 && at.x <= 65535 && at.y >= -65535 && at.y <= 65535) ||
+            std::abs(dx) > Radius || std::abs(dy) > Radius || (!dx && !dy) ||
+            (dx && dy && std::abs(dx) != std::abs(dy)))
+            throw std::invalid_argument("contact legs: endpoint must be 1..4 cardinal or diagonal coordinate steps");
+        auto& used = seen[size_t((dy+Radius)*Side+dx+Radius)];
+        if (used) throw std::invalid_argument("contact legs: duplicate endpoint");
+        used = true;
+    }
+}
+
+double NextRayCrossing(int cell, int goal, double start, double delta, int step) {
+    return cell == goal ? Infinity : (double(cell)+(step > 0 ? 1 : 0)-start)/delta;
+}
+
+ContactLeg SweepContactLeg(const Grid& grid, const std::vector<uint8_t>& occupied,
+    const std::vector<double>& contact, const ContactLegQuery& query, Point anchor,
+    Point endpoint, double arrival, size_t& work) {
+    const double dx = (endpoint.x+0.5)-query.startX, dy = (endpoint.y+0.5)-query.startY;
+    const int stepX = dx > 0 ? 1 : -1, stepY = dy > 0 ? 1 : -1;
+    const auto open = [&](Point cell) {
+        if (!work) throw WorkDeadline::Exhausted{};
+        --work;
+        return grid.Passable(cell.x,cell.y) && !occupied[grid.Index(cell.x,cell.y)];
+    };
+    Point cell = anchor;
+    double enter = 0, exposed = 0;
+    // Each iteration crosses a grid line toward the endpoint. Positive-length
+    // intervals use the actual crossing order, even near a collision tie.
+    while (!(cell == endpoint)) {
+        const double tx = NextRayCrossing(cell.x,endpoint.x,query.startX,dx,stepX);
+        const double ty = NextRayCrossing(cell.y,endpoint.y,query.startY,dy,stepY);
+        const double leave = (std::min)(tx,ty)*arrival;
+        const double deadline = contact[grid.Index(cell.x,cell.y)];
+        exposed += (std::max)(0.0,(std::min)(leave,query.lockSeconds)-(std::max)(enter,deadline));
+        enter = leave;
+        // Treat crossings within a few rounding units as tied for collision.
+        // A true tie has no dwell time in either orthogonal side cell.
+        constexpr double TieTolerance = 4*std::numeric_limits<double>::epsilon();
+        if (std::abs(tx-ty) <= TieTolerance &&
+            (!open({cell.x+stepX,cell.y}) || !open({cell.x,cell.y+stepY}))) return {};
+        if (tx <= ty) cell.x += stepX;
+        if (ty <= tx) cell.y += stepY;
+        if (!open(cell)) return {};
+    }
+    const double deadline = (std::min)(contact[grid.Index(endpoint.x,endpoint.y)],query.horizonSeconds);
+    // Occupancy of the final cell starts before reaching its center and
+    // continues through the modeled hold.
+    exposed += (std::max)(0.0,query.lockSeconds-(std::max)(enter,deadline));
+    return {true,arrival,(std::min)(exposed,query.lockSeconds),deadline};
+}
+
+}
+
+ContactLegStatus EvaluateContactLegs(const Grid& grid, const std::vector<uint8_t>& occupied,
+    const std::vector<ContactArrivalSource>& sources, int playerSizeX, Point anchor, double speed,
+    const ContactLegQuery& query, size_t maxWork, WorkDeadline::Token deadline, ContactLegBatch& result) {
+    using Status = ContactLegStatus;
+    ValidateContactLegQuery(query,anchor,maxWork);
+    if (!maxWork || deadline.Expired()) return Status::Budget;
+    const auto cells = ValidateGrid(grid);
+    if (grid.width > 25 || grid.height > 25 || sources.size() > 8 || occupied.size() != cells ||
+        !grid.Passable(anchor.x,anchor.y) || occupied[grid.Index(anchor.x,anchor.y)])
+        return Status::Unsupported;
+    if (sources.empty()) return Status::NoSources;
+    for (const auto& source : sources)
+        if (!grid.Passable(source.x,source.y)) return Status::Unsupported;
+    ValidateSpeed(speed);
+    ContactArrivalSearch search(grid,sources,playerSizeX);
+    size_t work = maxWork;
+    if (!FinishLocalContacts(search,work,deadline)) return Status::Budget;
+    const auto& contact = search.Result();
+    ContactLegBatch solved{};
+    --work; // Anchor observation shared by holding and every ray.
+    solved.heldContactSeconds = (std::max)(0.0,query.lockSeconds-contact[grid.Index(anchor.x,anchor.y)]);
+    try {
+        for (size_t i = 0; i < query.count; ++i) {
+            deadline.Check();
+            const Point endpoint = query.endpoints[i];
+            const double length = std::hypot(endpoint.x+0.5-query.startX,endpoint.y+0.5-query.startY);
+            const double arrival = length/speed;
+            if (!std::isfinite(arrival)) return Status::Unsupported;
+            solved.legs[i] = SweepContactLeg(grid,occupied,contact,query,anchor,endpoint,arrival,work);
+        }
+        deadline.Check();
+    } catch (const WorkDeadline::Exhausted&) {
+        return Status::Budget;
+    }
+    solved.workUsed = maxWork-work;
+    result = solved;
+    return Status::Complete;
+}
 
 }

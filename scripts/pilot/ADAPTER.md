@@ -18,9 +18,16 @@ at level 8 and the Rogue (`hire`, `revive`, `rogue_shop`), recovery (potions, th
 reset, the portal trip, the chicken, save and exit, death to a new game and the corpse), and
 the next game. Every state of act1 is ported but five.
 
-**Out:** Andariel, the Countess, Blood Raven as a quest, the respec, and progression past
+**Out by default:** Andariel, the Countess, Blood Raven as a quest, the respec, and progression past
 level 12 (the `respec`, `raven`, `raven_reward`, `countess` and `andariel` states, Andariel's
 boss supply staging, and the objective's progression branches).
+
+**Act I completion:** `act1.build = 'level12+andyfinish'` enables Andariel in the pilot.
+The existing objective and farm route lead to Catacombs Level 4. Supply staging after
+an urgent portal still requires `bench.boss_supply_recovery`.
+The pilot and incumbent share the fight state in `lib/andariel.lua`. When the pilot sees
+her die, it refreshes the quest record and publishes `act1.finished = 'done'` once the
+client records the reward as pending or collected.
 
 **Preconditions for a run:** `act1.build` names the variant (the harness's `-Build`;
 `level12` is the default of the level-12 work); the character is on the build order
@@ -34,10 +41,10 @@ publishes a typed terminal result, and unwinds the tick (a Lua error carrying `S
 
 | intent | where | act1 |
 |---|---|---|
-| `andariel` | `decide` on Catacombs Level 4 (the machine's `go`); the objective's progression branch and its next-act switch, before `set_flag('progress')` | 3250, 3301, 2496, 2604 |
+| `andariel` | Without `andyfinish`: `decide` on Catacombs Level 4 (the machine's `go`); the objective's progression branch and its next-act switch, before `set_flag('progress')` | 3250, 3301, 2496, 2604 |
 | `raven` | `decide`, `RAVEN.due` (before `trip:to` or a waypoint is chosen) | 3229 |
 | `countess` | `decide`'s Countess goal; `go('countess')` | 3339, 3333 |
-| `boss_supply_stage` | `decide`'s staging branch; `PORTAL.stage_boss_supplies` before it writes the stage | 3216, 2209 |
+| `boss_supply_stage` | Without `andyfinish`: `decide`'s staging branch; `PORTAL.stage_boss_supplies` before it writes the stage | 3216, 2209 |
 | `respec`, `raven_reward` | the machine's `go`, before the old state's `exit` (nothing leads to either for `level12`) | |
 
 The result, in the store: `pilot.out_of_scope` (the intent; the harness's key), and
@@ -62,7 +69,7 @@ Wrapper, before the control tick (6290-6300):
 | # | lines | what |
 |---|---|---|
 | W1 | 6292-6293 | `deadline = charon.wall() + 8` (wall time; under `CHARON_DETERMINISTIC` it is the script clock) |
-| W2 | 6294 | `bot.explore_deadline = deadline` only when store `bench.async_explore == true`, else nil |
+| W2 | 6294 | While farming for boss supplies or with `bench.explore_frame`, share a fresh per-frame planning context across exploration, point routes and door approaches when both native jobs are available. Otherwise `bench.async_explore` sets a numeric deadline for exploration alone. |
 | W3 | 6295-6296 | `neural.deferred_forecast, neural.forecast_deadline = true, deadline`; `neural.pending_forecast = nil` |
 | W4 | 6299-6300 | `bot.travel_deadline = deadline`; `trip.mover.route_deadline = deadline` |
 | W5 | 6301 | remember `explorer` and `bot.state` |

@@ -31,10 +31,14 @@ local KEEP_FREE = 4        -- leave room for potions bought later
 -- out naturally"). Until then nothing under 120 gold was picked up to sell, whatever its size.
 local MIN_SALE, GOLD_PER_CELL = 60, 60
 local OPENING_SALE, OPENING_PER_CELL = 60, 20 -- modest drops can fund the first mana reserve
+local FIRST_SALE, FIRST_PER_CELL = 30, 5 -- one minor heal from up to six empty cells
 local VALUABLE_SALE = 600  -- ten minor mana potions justify a wider pickup radius
 local QUOTE_MS = 1000      -- stacks and quest discounts can change while an item stays loaded
 local GRAB_RANGE = 3       -- margin inside the native pickup distance while the player moves
-local PICKUP_MS = 500      -- share pacing across normal, gather and opportunistic pickups
+loot.GRAB_RANGE = GRAB_RANGE
+local CHECKED_GRAB_RANGE = 4 -- opt-in outer bound, subject to the live nearby pickup gate
+local MAX_CHECKED_GRABS = 8 -- bound optional work before the pilot's reactive dodge
+local PICKUP_MS = 500      -- shared guard until the last pickup is proved
 local RETRY_MS = 1500      -- let another drop win while a request is pending or refused
 local APPROACH_MS = 160    -- short safe approaches use the movement driver's normal cadence
 local APPROACH_STEP = 2.5  -- commit only half a tile before the next threat check
@@ -50,6 +54,19 @@ local terms = {}
 local function carried(item)
   return item and (item.location == 'belt' or item.location == 'equipped'
     or (item.location == 'container' and item.page == 0))
+end
+
+-- The opening sale may trade a small mana bonus for actual potions.
+-- Only consider jewelry this script proved it picked up in this game.
+local finds = {}
+function loot.found_here(item)
+  local seen = finds[item.id]
+  return seen and seen.code == item.code and seen.class_id == item.class_id
+end
+
+local function first_trip(me)
+  return loot.fund_den and me and me.class == 'sorceress' and (me.level or 99) <= 3
+    and (me.area == 2 or me.area == 3 or me.in_town)
 end
 
 local function pickup_log(event, id, request, me)
@@ -70,15 +87,21 @@ local function observe_pickups(me)
     if now >= request.expires then
       retry_after[id] = nil
     elseif request.pending then
-      inventory = inventory or (game.inventory_slots or game.items)()
       local owned
-      for _, item in ipairs(inventory) do
-        if item.id == id then owned = item; break end
+      if request.code ~= 'gld' then
+        inventory = inventory or (game.inventory_slots or game.items)()
+        for _, item in ipairs(inventory) do
+          if item.id == id then owned = item; break end
+        end
       end
       if carried(owned) and owned.code == request.code
         and (not request.class_id or owned.class_id == request.class_id) then
         pickup_log('ack carried', id, request, me)
+        if first_trip(me) and request.class_id and (owned.code == 'rin' or owned.code == 'amu') then
+          finds[id] = {code=owned.code, class_id=owned.class_id}
+        end
         if loot.trace then loot.trace('picked', owned, true, 'carried', nil, nil) end
+        if request.at == last_pickup and now > last_pickup then last_pickup = -math.huge end
         retry_after[id] = nil
       else
         if request.code == 'gld' and not request.suppressed then gold_pending = gold_pending + 1 end
@@ -104,13 +127,13 @@ local function observe_pickups(me)
   end
 end
 
-local function tracking_slot()
+local function tracking_slot(items, spent)
   local count = 0
   for _ in pairs(retry_after) do count = count + 1 end
-  if count < MAX_PENDING then return true end
+  if count < MAX_PENDING then return not spent or not spent() end
   -- Unconfirmed history for unloaded drops must not disable new pickups.
   local ground, oldest, oldest_at = {}, nil, math.huge
-  for _, item in ipairs(game.units('item')) do
+  for _, item in ipairs(items or game.units('item')) do
     if item.location == 'ground' then ground[item.id] = true end
   end
   for id, request in pairs(retry_after) do
@@ -118,7 +141,7 @@ local function tracking_slot()
       oldest, oldest_at = id, request.at
     end
   end
-  if oldest then retry_after[oldest] = nil; return true end
+  if oldest and (not spent or not spent()) then retry_after[oldest] = nil; return true end
   return false
 end
 local POTION_CAPS = { hp = 4, mp = 10, rv = 4 } -- keep campaign reserves without crowding vendor loot
@@ -199,6 +222,9 @@ function loot.sellable(item)
     -- for the defaults: see builds.lua, loot_sale.)
     local minimum = opening and OPENING_SALE or loot.min_sale or MIN_SALE
     local per_cell = opening and OPENING_PER_CELL or loot.gold_per_cell or GOLD_PER_CELL
+    if opening and first_trip(me) then
+      minimum, per_cell = FIRST_SALE, FIRST_PER_CELL
+    end
     terms.opening, terms.min_sale, terms.per_cell = opening and true or false, minimum, per_cell
     if value < minimum then return false, 'under the minimum sale' end
     if value < per_cell * (item.width or 1) * (item.height or 1) then return false, 'under the per-cell price' end
@@ -230,13 +256,14 @@ function loot:wanted(item, free)
   end
   if item.code == 'tsc' then
     if free < 1 then return false, 'no room' end
-    if loot.supply_count('tsc') >= 1 then return false, 'supply cap reached' end
+    if loot.supply_count('tsc') >= (self.reserve and self.reserve.tsc or 1) then return false, 'supply cap reached' end
     return true, 'supply'
   end
   if item.code == 'gld' then return true, 'gold' end
   if loot.POTIONS_AND_GOLD[item.code] then
     local kind = item.code:sub(1, 2)
-    if supplies.carried()[kind] >= POTION_CAPS[kind] then return false, 'potion cap reached' end
+    local cap = self.reserve and self.reserve[kind] or POTION_CAPS[kind]
+    if supplies.carried()[kind] >= cap then return false, 'potion cap reached' end
     if free < 1 and world.starter_belt_full() then return false, 'no room' end
     return true, 'potion'
   end
@@ -255,10 +282,24 @@ function loot:wanted(item, free)
   return true, why
 end
 
-function loot:nearby(me, maximum, accept, ready_only)
+function loot:nearby(me, maximum, accept, ready_only, reach, deadline)
   observe_pickups(me)
-  local free
-  return world.nearest(game.units('item'), me, function(item)
+  local free, outside
+  local function wanted_at_range(item, distance)
+    if distance > self.radius then
+      if not self.valuable_radius or distance > self.valuable_radius or loot.SUPPLIES[item.code] then return false end
+      local value = loot.sell_value(item)
+      local minimum = first_trip(me) and OPENING_SALE or VALUABLE_SALE
+      if not value or value < minimum or not loot.sellable(item)
+        or not map.line_of_sight(me.x, me.y, item.x, item.y) then return false end
+    end
+    free = free or INVENTORY_CELLS - loot.used_cells()
+    local wanted, why = self:wanted(item, free)
+    if loot.trace then loot.trace('judged', item, wanted, why, terms, self) end
+    return wanted and (not accept or accept(item))
+  end
+  local items = game.units('item')
+  local nearest, distance = world.nearest(items, me, function(item)
     local request = retry_after[item.id]
     if request and (request.code ~= item.code or (request.class_id and request.class_id ~= item.class_id)) then
       retry_after[item.id], request = nil, nil
@@ -274,18 +315,39 @@ function loot:nearby(me, maximum, accept, ready_only)
     end
     if request and ready_only and request.after > charon.now() then return false end
     local distance = world.distance(me, item)
-    if maximum and distance > maximum then return false end
-    if distance > self.radius then
-      if not self.valuable_radius or distance > self.valuable_radius or loot.SUPPLIES[item.code] then return false end
-      local value = loot.sell_value(item)
-      if not value or value < VALUABLE_SALE or not loot.sellable(item)
-        or not map.line_of_sight(me.x, me.y, item.x, item.y) then return false end
+    if maximum and distance > maximum then
+      if reach and distance <= CHECKED_GRAB_RANGE then
+        outside = outside or {}
+        if #outside == MAX_CHECKED_GRABS then
+          outside, reach = nil, nil -- dense piles keep only the incumbent pass
+        else
+          outside[#outside+1] = {item=item, distance=distance, request=request, order=#outside+1}
+        end
+      end
+      return false
     end
-    free = free or INVENTORY_CELLS - loot.used_cells()
-    local wanted, why = self:wanted(item, free)
-    if loot.trace then loot.trace('judged', item, wanted, why, terms, self) end
-    return wanted and (not accept or accept(item)) and (request ~= nil or tracking_slot())
+    return wanted_at_range(item, distance) and (request ~= nil or tracking_slot())
   end)
+  if nearest or not outside then return nearest, distance end
+  local function spent() return deadline and charon.wall() >= deadline end
+  if spent() then return end
+  -- The incumbent radius wins without any reach queries. Check farther drops
+  -- in nearest-first order, preserving the original item order for ties.
+  table.sort(outside, function(a, b)
+    if a.distance == b.distance then return a.order < b.order end
+    return a.distance < b.distance
+  end)
+  local no_slot
+  for _, candidate in ipairs(outside) do
+    if spent() then return end
+    local item = candidate.item
+    if (candidate.request or not no_slot) and wanted_at_range(item, candidate.distance)
+      and not spent() and reach(item) == true then
+      if spent() then return end
+      if candidate.request or tracking_slot(items, spent) then return item, candidate.distance end
+      no_slot = true -- another new item cannot fit, but an existing retry can
+    end
+  end
 end
 
 function loot:pickup(item, nearby_only)
@@ -315,11 +377,13 @@ function loot:pickup(item, nearby_only)
 end
 
 -- Pickup packets can accompany a cast or movement; never ask the mover to stop.
-function loot:grab(me)
+function loot:grab(me, deadline, accept)
   observe_pickups(me)
   if me.in_town or me.alive == false or me.cursor_item or supplies.cursor_owned(me)
     or charon.now() - last_pickup < PICKUP_MS then return false end
-  local item = self:nearby(me, GRAB_RANGE, nil, true)
+  local reach = self.reach_pickup and act.pickup_in_reach
+  if reach and deadline and charon.wall() >= deadline then reach = nil end
+  local item = self:nearby(me, GRAB_RANGE, accept, true, reach, deadline)
   return item and self:pickup(item, true) or false
 end
 

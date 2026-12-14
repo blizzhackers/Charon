@@ -7,10 +7,18 @@
 return function(P)
 setfenv(1, P)
 return {
-    enter = RAVEN.start_sync,
+    enter = function(m, from)
+      RAVEN.start_sync(m)
+      SUPERVISOR.claim_andariel_credit(m, from)
+    end,
     tick = function(m)
       local state, why = RAVEN.sync(m)
-      return state == 'done' and 'decide' or state, why
+      if state ~= 'done' then return state, why end
+      if build.andy_finish and m.data.andariel_credit_refresh then
+        if quest_done(QUEST_ANDARIEL) then return 'done', 'Andariel quest credited' end
+        return 'save_exit', 'Andariel remains uncredited after a refresh attempt'
+      end
+      return 'decide', why
     end,
 }
 end

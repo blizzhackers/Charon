@@ -8,10 +8,12 @@
 #include "headers/common.h"
 #include "headers/script_game.h"
 #include "headers/script_missile_collision.h"
+#include "headers/script_bolt_arrivals.h"
 #include "headers/script_missile_scan_trace.h"
 #include "headers/script_map_cache.h"
 #include "headers/script_motion.h"
 #include "headers/script_player_path.h"
+#include "headers/script_monster_motion.h"
 #include "headers/script_host.h"
 #include "headers/script_command_trace.h"
 #include "headers/script_inventory.h"
@@ -592,11 +594,7 @@ int GameCastAnimation(lua_State* L) {
     if (type != 0 || classId != 1 || mode != 10)
         return CastAnimationUnavailable(L, "transformed");
     Inventory* inventory = player->inventory;
-    // ReinitializeInventoryGrid (0x63ADD0) returns the existing body grid for
-    // exactly these conditions; otherwise lookup could allocate client memory.
-    if (!inventory || inventory->signature != 0x01020304 || !inventory->grids ||
-        inventory->gridCount <= 0 || inventory->grids[0].width != 13 ||
-        inventory->grids[0].height != 1 || !inventory->grids[0].cells)
+    if (!ExistingBodySlots(inventory))
         return CastAnimationUnavailable(L, "inventory_unavailable");
     const auto* root = static_cast<const uint8_t*>(*AnimationTable);
     if (!root) return CastAnimationUnavailable(L, "animation_unavailable");
@@ -653,6 +651,20 @@ int GameMotion(lua_State* L) {
 int32_t ClientMovementStepScale() {
     // 0x44DB10 loads this signed scale for native movement advances.
     return *reinterpret_cast<const int32_t*>(0x7A04C4);
+}
+
+int GameMonsterMotion(lua_State* L) {
+    return ReadAndPushMonsterMotion(L,[](uint32_t id, int limit, MonsterMotionSnapshot& snapshot) -> const char* {
+        if (LeavingGame()) return "leaving_game";
+        Unit* player = Player();
+        const uint64_t gameId = Scripting::CurrentGameId();
+        if (!player || !gameId) return "not_in_game";
+        Unit* unit = FindUnit(UnitType::Monster,id);
+        return CaptureMonsterMotion(unit,id,gameId,*ClientFrame,player->act,UnitLevelId(player),ClientMovementStepScale(),limit,
+            [unit](int& type,int& classId,int& mode) {
+                ResolveAnimationTransform(unit,&type,&classId,&mode,__FILE__,__LINE__);
+            },snapshot);
+    });
 }
 
 int GamePlayerPath(lua_State* L) {
@@ -726,7 +738,9 @@ void PushObjectTxt(lua_State* L, const uint8_t* txt) {
 void PushObject(lua_State* L, Unit* unit) {
     const uint8_t* data = static_cast<const uint8_t*>(unit->data);
     const uint8_t* txt = data ? *reinterpret_cast<uint8_t* const*>(data) : nullptr;
+    const int shrine = ShrineCode(unit);
     if (txt) PushObjectTxt(L, txt);
+    if (shrine >= 0) Script::SetField(L, "shrine_code", shrine);
     // Town portals (class 59 blue, 60 red): destination level and owner name.
     if (data && (unit->classId == 59 || unit->classId == 60)) {
         Script::SetField(L, "portal", true);
@@ -1374,6 +1388,18 @@ const char* CaptureCurrentMissilePath(uint32_t id, MissilePathSnapshot& snapshot
     return nullptr;
 }
 
+int GameBoltArrivals(lua_State* L) {
+    return BoltArrivals::ReadAndPush(L, [](const BoltArrivals::Request& request, BoltArrivals::Capture& out) -> const char* {
+        auto* player = Player();
+        if (!player || LeavingGame() || !(out.game = Scripting::CurrentGameId())) return "not_in_game";
+        out.frame = *ClientFrame;
+        out.player = player->guid;
+        out.area = UnitLevelId(player);
+        if (out.area <= 0) return "area_unavailable";
+        return BoltArrivals::Scan(LocalUnits[UnitType::Missile], ClientMovementStepScale(), request, out);
+    });
+}
+
 int GameMissilePath(lua_State* L) {
     return ReadAndPushMissilePath(L, [](uint32_t id, MissilePathSnapshot& snapshot) {
         return CaptureCurrentMissilePath(id,snapshot,nullptr);
@@ -1547,6 +1573,7 @@ int GameMonsterInfo(lua_State* L) {
         *reinterpret_cast<const MonStatsAttacks*>(row), difficulty, geometry);
     lua_newtable(L);
     Script::SetField(L, "mode_chart", attackFacts.modeChart);
+    Script::SetField(L, "target_scan", attackFacts.targetScan);
     Script::SetField(L, "attack_missile", attackFacts.missile[0]);
     Script::SetField(L, "attack2_missile", attackFacts.missile[1]);
     Script::SetField(L, "attack_has_additions", attackFacts.hasAdditions[0]);
@@ -1956,6 +1983,7 @@ const bool registered = (Script::RegisterModule(Script::InGame, [](lua_State* L)
         { "animation", Script::Bind<GameAnimation> },
         { "cast_animation", Script::Bind<GameCastAnimation> },
         { "motion", Script::Bind<GameMotion> },
+        { "monster_motion", Script::Bind<GameMonsterMotion> },
         { "player_path", Script::Bind<GamePlayerPath> },
         { "net_trace", Script::Bind<GameNetTrace> },
         { "trade_trace", Script::Bind<GameTradeTrace> },
@@ -1989,6 +2017,7 @@ const bool registered = (Script::RegisterModule(Script::InGame, [](lua_State* L)
         { "difficulty_info", Script::Bind<GameDifficultyInfo> },
         { "missile_info", Script::Bind<GameMissileInfo> },
         { "missile_path", Script::Bind<GameMissilePath> },
+        { "bolt_arrivals", Script::Bind<GameBoltArrivals> },
         { "missile_collision", Script::Bind<GameMissileCollision> },
         { "begin_missile_scan_trace", Script::Bind<Game::ClientMissileScanTrace::Begin> },
         { "begin_send_trace", Script::Bind<Game::ClientSendTrace::Begin> },

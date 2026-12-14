@@ -3,19 +3,25 @@
 -- everything game/act1.lua did around them ported into scripts/pilot/ and run in the
 -- incumbent's order. This file is the frame pipeline and nothing else.
 --
---   Game.exe -oogscript scripts\oog\campaign.lua -gamescript scripts\game\pilot.lua
+--   Game.exe -oogscript scripts\oog\autopilot.lua -gamescript scripts\game\pilot.lua
 --
 -- The scope (scripts/pilot/ADAPTER.md section 0): everything the `level12` build plays on the
 -- way to level 12, from a fresh character's opening to the level. An intent the incumbent
 -- would act on outside it (Andariel, the Countess, Blood Raven, the respec, progression past
 -- level 12) stops the run before anything of it is sent (pilot/scope.lua): the tick unwinds
 -- from the branch, and the guarded save and exit is the only thing the pilot does after.
+-- The standalone autopilot selects level12+andyfinish and saves after quest credit.
 --
 -- Each step names its row of ADAPTER.md section 1.1 (C1-C42, W1-W12). The order is the
 -- incumbent's and is part of its behaviour: upkeep reads last tick's campaign flags; a
 -- transition in the recovery block runs the new state's tick in the same frame; who owns
 -- movement is asked before anything else and again after the recovery block.
 
+local session = store.get('pilot.autonomous') == true and require('pilot.session').new()
+if session and (store.get('campaign.stop') or store.get('campaign.result') or not session:admit(game.me())) then
+  function tick() end
+  return
+end
 local P = require('pilot.state').new()
 for _, name in ipairs({ 'rules', 'scope', 'adapter', 'requests', 'hooks', 'objective', 'machine', 'supervisor', 'trail', 'upkeep' }) do
   require('pilot.' .. name)(P)
@@ -84,15 +90,27 @@ if P.build.close_step then
 end
 -- Eight players behind a funds floor (arm `p8floor`, field `rich_players`; pilot/p8floor.lua).
 if P.build.rich_players then require('pilot.p8floor').install(P) end
+local duel = P.build.time_boss_attacks and require('pilot.duel').new(P.combat, P.PORTAL_DANGER_LIFE)
 -- The pilot's own recorder is opt-in (store key `pilot.capture`): its wrappers cost about
 -- half a millisecond a tick, and the harness records requests from outside on its own.
 local capture = require('pilot.capture')
 capture = store.get('pilot.capture') and capture.install(P) or capture.off()
 local ADAPTER, SUPERVISOR, UPKEEP, SCOPE, bot = P.ADAPTER, P.SUPERVISOR, P.UPKEEP, P.SCOPE, P.bot
 local CIRCUIT = P.CIRCUIT
+local yield_trace
+if P.build.yield_trace then
+  yield_trace = require('pilot.yield_trace').new()
+  P.combat.neural.yield_trace = yield_trace
+end
 
 local function control(frame, ms)
   if not game.ready() then return ADAPTER.not_ready() end -- C1
+  if session then
+    if session.outcome then
+      if bot:is('save_exit') then return bot:tick() end
+      return
+    end
+  end
   local me = game.me()
   capture:epoch(me)
   ADAPTER.observe(me, frame, ms) -- C2-C4
@@ -116,13 +134,17 @@ local function control(frame, ms)
   if SUPERVISOR.no_gain(me) then return end -- C24
   UPKEEP.vitals(me) -- C25-C26
   local broke_mode = ADAPTER.flags(me) -- C27
-  if SUPERVISOR.recover(me, broke_mode) then return end -- C28-C34
+  local stop, kite_recovered = SUPERVISOR.recover(me, broke_mode) -- C28-C34
+  if stop then return end
   if SUPERVISOR.owned(me) then return bot:tick() end -- C35-C37
   if not bot:is('save_exit') then
+    if duel and not protected and bot:is('andariel')
+      and duel:step(me, bot.data.boss_id, bot.travel_deadline) then return end
     UPKEEP.loot(me) -- C38
     if ADAPTER.dodge_and_buff(me) then return end -- C39-C41
+    if not protected and UPKEEP.shrine(me) then return end
   end
-  bot:tick() -- C42
+  bot:tick(kite_recovered) -- C42
 end
 
 -- The stop rule's unwind (pilot/scope.lua) is caught here and nothing else is: any other
@@ -141,12 +163,17 @@ function tick(frame, ms)
     SCOPE.settle() -- the guarded save and exit, the only thing after the stop
     result = nil
   end
+  if session then session:settle(bot, SCOPE.refused) end
   ADAPTER.finish_frame(frame, deadline, previous_explorer, previous_state) -- W6-W12
+  if yield_trace then yield_trace:observe(deadline) end
   capture:end_tick()
   return result
 end
 
 -- The host calls this only on normal world teardown, never on reload or stop.
 function on_game_end()
+  if session then session:ended() end
+  if yield_trace then yield_trace:close('game_end') end
+  if P.build.flow_combat then require('pilot.flowcombat').report(P.combat.neural.flow_counts) end
   ADAPTER.game_end()
 end

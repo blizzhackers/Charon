@@ -37,8 +37,15 @@ do
   assert(stamina.upkeep(me) and uses==1,'use before walking threshold')
   t=t+1000; assert(not stamina.upkeep(me) and uses==1,'wait after a refused request')
   t=t+2000; assert(not stamina.upkeep(me) and uses==1,'an unanswered item stays reserved after the pacing gap')
-  items[#items+1]={id=81,code='vps',location='container',page=0}
+  game.inventory_slots=game.items
+  game.items=function() error('stamina should only need inventory slots') end
+  items[#items+1]={id=81,type_id=4,code='vps',location='container',page=0}
+  act.use_item=function(item)
+    assert(item.id==81 and item.type_id==4)
+    uses=uses+1
+  end
   assert(stamina.upkeep(me) and uses==2,'a different item remains available after an unanswered dose')
+  act.use_item=function() uses=uses+1 end
   table.remove(items,2); t=t+100; assert(not stamina.upkeep(me),'exact item disappearance acknowledges use')
   items[#items+1]={id=82,code='vps',location='container',page=0}
   t=t+3000; assert(not stamina.upkeep(me) and uses==2,'acknowledged use has a travel cooldown')
@@ -47,5 +54,6 @@ do
   me.stamina=30; t=t+3000
   assert(not stamina.upkeep(me) and uses==3 and not require('lib.supplies').available(items[2],me),
     'a natural stamina refill cannot acknowledge or release the pending item')
+  game.items,game.inventory_slots=game.inventory_slots,nil
 end
 print('stamina potion regressions passed')

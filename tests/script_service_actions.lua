@@ -5,7 +5,7 @@ local old_game, old_town, old_act, old_charon = game, town, act, charon
 local old_upgrade, old_liquid = services.upgrade, services.liquid
 local fixture_epoch=900
 local t, items, shelf, me, ui, sent
-local function reset()
+local function reset(repair_economy, lean_carry)
   fixture_epoch=fixture_epoch+1
   t, items, shelf, ui, sent = 10000, {}, {}, {}, {}
   me = {in_town=true,alive=true,gold=1000,stash_gold=0,life=40,max_life=40,mana=40,max_mana=40,x=0,y=0}
@@ -20,7 +20,7 @@ local function reset()
     key=function() error('panel closure must not post Escape') end,
     close_panel=function(panel) sent.key=(sent.key or 0)+1 end}
   services.upgrade, services.liquid = nil, nil
-  local v = services.new({}, {})
+  local v = services.new({}, {}, repair_economy, lean_carry)
   v.stasher = {wanted=function() return false end,settle=function() end,finish=function() return 'done' end}
   return v
 end
@@ -30,6 +30,88 @@ local function tick(v, frames)
 end
 local function owned(id, code)
   return {id=id,code=code,class_id=5,location='container',page=0,width=1,height=1}
+end
+
+-- Optional potions use only the cells left after the departure stock and loot room.
+do
+  local function shop()
+    local v=reset(false,true)
+    v.step,v.akara='buy',{id=90}
+    v.wanted,v.order={tsc=1,mp=3,hp=3,vps=1},{'mp','vps','hp'}
+    me.gold=5000
+    local purchases={}
+    town.buy=function(_,item)
+      purchases[#purchases+1]=item.code
+      items[#items+1]=owned(100+#purchases,item.code)
+      me.gold=me.gold-10
+      return 10
+    end
+    for i=1,16 do items[i]=owned(i,'box') end
+    return v,purchases
+  end
+  local function buy_until_closed(v)
+    for _=1,80 do
+      tick(v)
+      if v.closing then return end
+    end
+    error('the visit never finished its purchase stage')
+  end
+  local v,purchases=shop()
+  shelf={owned(40,'tsc'),owned(41,'mp1'),owned(42,'hp1'),owned(43,'vps')}
+  buy_until_closed(v)
+  assert(table.concat(purchases,',')=='tsc,mp1,mp1,hp1,hp1,mp1,hp1,vps,mp1,mp1',
+    'the portal, both base stocks and ordered supplies precede gold-funded extras')
+  local loot=require 'lib.loot'
+  assert(40-loot.used_cells()-8 > services.CASH_IN_FREE_CELLS, 'a two-by-four drop fits within the cell budget')
+  assert(40-loot.used_cells()-9==services.CASH_IN_FREE_CELLS and not v:short(),
+    'extras stop at one cell above the cutoff after the large drop')
+
+  v,purchases=shop()
+  shelf={owned(41,'mp1'),owned(42,'hp1'),owned(43,'vps')}
+  for i=17,31 do items[i]=owned(i,'box') end
+  buy_until_closed(v)
+  assert(table.concat(purchases,',')=='mp1,mp1,hp1,hp1,mp1,hp1',
+    'base potions can use the loot reserve, and an unavailable portal blocks optional buys')
+
+  v,purchases=shop()
+  v.wanted.tsc=2
+  shelf={owned(40,'tsc'),owned(41,'mp1'),owned(42,'hp1'),owned(43,'vps')}
+  buy_until_closed(v)
+  assert(table.concat(purchases,',',1,6)=='tsc,mp1,mp1,hp1,hp1,tsc',
+    'the spare portal comes after essentials and before elective potion purchases')
+end
+
+do -- A short boss sortie wallet buys missing healing before surplus mana.
+  local function purchase_order(balance, ordered)
+    local v = reset(false, true)
+    v.keep_purchase_order = ordered
+    v.step, v.akara = 'buy', { id = 90 }
+    v.wanted, v.order = { tsc = 1, hp = 8, mp = 10 }, { 'mp', 'hp' }
+    v.base_potion_prices = { hp = 30, mp = 60 }
+    me.gold, items = balance, { owned(1, 'tsc'), owned(2, 'hp1'), owned(3, 'hp1') }
+    for i = 4, 10 do items[i] = owned(i, 'mp1') end
+    shelf = { owned(40, 'hp1'), owned(41, 'mp1') }
+    shelf[1].price, shelf[2].price = 30, 60
+    local bought = {}
+    town.buy = function(_, item)
+      bought[#bought + 1] = item.code
+      items[#items + 1] = owned(100 + #bought, item.code)
+      me.gold = me.gold - item.price
+      return item.price
+    end
+    for _ = 1, ordered and 60 or 25 do
+      if v.step ~= 'buy' then break end
+      tick(v)
+    end
+    return table.concat(bought, ',')
+  end
+  assert(purchase_order(79) == 'hp1,hp1', 'the smaller base is funded when both cannot be bought')
+  assert(purchase_order(360) == 'mp1,hp1,mp1,hp1,mp1,hp1,hp1,hp1,hp1',
+    'a funded visit interleaves distinct requests and finishes the repeated tail within 25 frames')
+  assert(purchase_order(359):sub(1, 7) == 'hp1,hp1', 'fund a short wallet by the most depleted stock first')
+  assert(purchase_order(360, true) == 'mp1,mp1,mp1,hp1,hp1,hp1,hp1,hp1,hp1',
+    'ordered restocking finishes the preferred stock before spending on the other')
+  assert(purchase_order(79, true) == 'hp1,hp1', 'a short wallet still funds the more depleted stock')
 end
 
 -- Field financing quotes what the vendor would actually offer for the pack.
@@ -98,6 +180,161 @@ do
   assert(tick(v,1)=='busy' and sent.key==1)
   ui.inventory=false
   assert(tick(v,1)=='done' and sent.key==1)
+end
+
+-- The opt-in visit defers plain armor while protecting worn gear with other effects.
+do
+  local v=reset(true)
+  local slots=require('lib.gear').SLOT
+  local item={id=1,location='equipped',body_location=slots.gloves,quality=2,socketed=false,runeword=false}
+  items={item}
+  local left=3
+  game.stat=function(_,_,stat) return stat==73 and 12 or left end
+  assert(services.worn_out()==item and not v:needs(me), 'three of twelve defers only on the opt-in visit')
+  left=2
+  assert(services.worn_out(true)==item, 'plain armor at or below one fifth still needs repair')
+  left=3
+  for _,slot in ipairs({slots.belt,slots.right,slots.left}) do
+    item.body_location=slot
+    assert(services.worn_out(true)==item, 'belt and either hand retain the original repair threshold')
+  end
+  item.body_location,item.quality=slots.gloves,4
+  assert(services.worn_out(true)==item, 'magic armor retains the original threshold')
+  item.quality,item.socketed=2,true
+  assert(services.worn_out(true)==item, 'socketed armor retains the original threshold')
+  item.socketed=false
+  game.stat=function(_,_,stat) return stat==73 and 3 or 1 end
+  assert(services.worn_out(true)==item, 'a one-point warning does not get deferred')
+end
+
+-- The expected post-trade balance governs repair admission at both town boundaries.
+do
+  local v=reset(true)
+  local charsi={id=90,class_id=services.NPC_CLASS.Charsi,x=30,y=0}
+  items={{id=1,location='equipped'},{id=2,location='equipped'}}
+  game.stat=function(_,id,stat) return stat==73 and 12 or (id==1 and 3 or 10) end
+  game.units=function() return {charsi} end
+  town.price=function(item,npc,mode)
+    assert(npc==charsi and mode=='repair')
+    return item.id==1 and 2 or 4
+  end
+  v:answered({gold=1},2)
+  assert(not v:needs(me), 'all damaged equipment is quoted against receipt-owned carried and stash gold')
+  v.step='belt'
+  v.talk=function() error('an unaffordable repair must not approach Charsi') end
+  assert(v:tick(me)=='done' and not sent.repair and not sent.trade)
+
+  v=reset(true)
+  v.step,v.repair_since='repair',t
+  items={{id=1,location='equipped'}}
+  game.stat=function(_,_,stat) return stat==73 and 12 or 3 end
+  me.gold,me.stash_gold=1,2
+  town.price=function() return 6 end
+  v.talk=function() return charsi end
+  ui.npc_menu=true
+  assert(v:tick(me)=='busy' and sent.close==1 and not sent.trade and not sent.repair)
+  ui.npc_menu=false
+  assert(tick(v)=='done', 'a newly known counter quote closes the conversation without choosing Trade')
+end
+
+-- Ordinary repairs respect the answered balance without opting in to a
+-- lower durability trigger or setting aside gold for another scroll.
+do
+  local v=reset()
+  items={{id=79,location='equipped',body_location=3,quality=2,socketed=false,runeword=false}}
+  game.stat=function(_,_,stat) return stat==73 and 20 or 5 end
+  game.units=function() error('the preflight must not need Charsi') end
+  v.scroll_replacement_price=100
+  v:answered({gold=2},0)
+  assert(v:needs(me), 'older hosts can still visit the smith')
+  town.repair_quote=function() return nil,'quests_unavailable' end
+  assert(v:needs(me), 'lack of a quote is not evidence of an unaffordable repair')
+  local bill=2
+  town.repair_quote=function() return bill,{[79]=20} end
+  assert(v:needs(me), 'an exact fit at the ordinary wear threshold needs no reserve')
+  bill=3
+  assert(not v:needs(me), 'the latest receipt rules out the repair despite displayed gold')
+  v.step='belt'
+  v.talk=function() error('do not walk to Charsi for a bill she cannot pay') end
+  assert(v:tick(me)=='done' and not sent.repair and not sent.trade)
+end
+
+-- The client can price all equipment before loading the smith. A bow may
+-- have a durability stat even when the repair-all operation will ignore it.
+do
+  local v=reset(true)
+  local bill,left,other=37,3,10
+  items={{id=1,location='equipped'},{id=79,location='equipped'},{id=3,location='equipped'},owned(91,'tsc')}
+  game.stat=function(_,id,stat) return stat==73 and 20 or (id==1 and left or id==79 and 14 or other) end
+  game.units=function() error('pricing must not require finding Charsi') end
+  local targets={[1]=20,[3]=20}
+  town.repair_quote=function() return bill,targets end
+  v.scroll_replacement_price=100
+  me.gold=136
+  assert(not v:needs(me), 'one remaining portal requires gold for its replacement')
+  me.gold=137
+  assert(v:needs(me), 'the reserve can be met exactly')
+  me.gold=37
+  items[#items+1]=owned(92,'tsc')
+  assert(v:needs(me), 'a spare portal funds the next departure')
+  v.step,v.repair_since='repair',t
+  ui.npc_shop=true
+  v.talk=function() return {class_id=154,id=90} end
+  town.repair_all=function() sent.repair=(sent.repair or 0)+1; return bill end
+  assert(v:tick(me)=='busy' and sent.repair==1 and not v.repaired)
+  left,me.gold=20,0
+  assert(tick(v)=='busy' and not v.repaired,'all quoted durability targets still require proof')
+  other=20
+  assert(tick(v)=='busy' and v.repaired and sent.close==1 and sent.repair==1,
+    'the unchanged Short Bow does not block repair proof')
+
+  v=reset(true)
+  items={{id=79,location='equipped'},{id=3,location='equipped'}}
+  game.stat=function(_,id,stat) return stat==73 and 20 or (id==79 and 1 or 15) end
+  town.repair_quote=function() return 5,{[3]=20} end
+  assert(not v:needs(me), 'only worn items in the native repair list can trigger a trip')
+  town.repair_quote=function() return nil,'inventory_unavailable' end
+  assert(not v:needs(me), 'missing inventory evidence cannot authorize a repair')
+  town.repair_quote=function() return 14,{[79]=20} end
+  v:answered({gold=3},2)
+  assert(not v:needs(me), 'a stale displayed balance cannot pay the bill')
+  v.step='belt'
+  v.talk=function() error('an unaffordable repair must not approach Charsi') end
+  assert(v:tick(me)=='done' and not sent.repair)
+end
+
+-- A sale may be acknowledged while the character sheet still shows less
+-- than the price of the next repair. That stale figure cannot prove a debit.
+do
+  local function repair(display)
+    local v=reset(true)
+    v.step,v.repair_since='repair',t
+    v.talk=function() return {class_id=154,id=90} end
+    ui.npc_shop,me.gold=true,display
+    v:answered({gold=800},0)
+    items={{id=4,location='equipped'}}
+    local life,events=1,{}
+    game.stat=function(_,_,stat) return stat==73 and 20 or life end
+    game.trade_trace=function() return events,0,#events end
+    town.repair_quote=function() return 250,{[4]=20} end
+    town.repair_all=function() sent.repair=(sent.repair or 0)+1; return 250 end
+    assert(v:tick(me)=='busy' and sent.repair==1)
+    life=20
+    return v,events
+  end
+  local v=repair(100)
+  assert(tick(v)=='busy' and not v.repaired,'the pre-sale balance is below the target')
+  me.gold=550
+  assert(tick(v)=='busy' and v.repaired and v:funds(me)==550 and not v.ledger)
+  local events
+  v,events=repair(550)
+  assert(tick(v)=='busy' and not v.repaired,'a coincident old balance is still stale')
+  events[1]={sequence=1,direction='in',opcode=0x2A,operation=1,result=2,gold=550}
+  assert(tick(v)=='busy' and v.repaired and sent.repair==1)
+  v,events=repair(100)
+  events[1]={sequence=1,direction='in',opcode=0x2A,operation=0,result=12,gold=800}
+  me.gold=550
+  assert(tick(v)=='busy' and v.repair_failure and not v.repaired and sent.repair==1)
 end
 
 -- All worn repairable items and the vendor debit must be proved independently.
@@ -207,6 +444,32 @@ do
   v:tick(me); items={owned(13,'cap')}; me.gold=900
   t=t+401; v:tick(me)
   assert(sent.buy==1 and v.step=='belt' and not v.upgrade_pending,'unproved staff purchase is never repeated')
+end
+
+-- Speed visits only pay for items in hand. A visit may have been planned
+-- before she picked them up, and a tome can already hold enough readings.
+do
+  local function shop(needed)
+    local v=reset(false,true)
+    v.step,v.akara='buy',{id=90}
+    v.readings_needed=function(player) assert(player.gold==me.gold); return needed end
+    shelf={owned(20,'ibk'),owned(21,'isc')}
+    services.liquid=function() return me.gold end
+    return v
+  end
+  local v=shop(0)
+  v.wanted.isc=2
+  assert(v:tick(me)=='busy' and v.step=='belt' and not sent.buy,'no speculative tome or stale scroll order')
+  v=shop(1)
+  assert(v:tick(me)=='busy' and v.buy_pending.kind=='isc' and sent.buy==1)
+  me.gold=990
+  assert(tick(v,1)=='busy' and v.buy_pending and sent.buy==1,'a debit does not prove a reading')
+  items={owned(25,'isc')}
+  assert(tick(v,1)=='busy' and not v.buy_pending and v.step=='belt' and sent.buy==1,
+    'one unexamined find needs one scroll')
+  v=shop(2)
+  items={owned(23,'ibk')}; items[1].quantity=2
+  assert(v:tick(me)=='busy' and v.step=='belt' and not sent.buy,'use existing charges first')
 end
 
 -- Tome ownership and tome quantity are separate purchase acknowledgements.
@@ -378,6 +641,55 @@ do
     'another NPC menu is closed before interacting with the intended NPC')
 end
 
+-- Optional errands can recover from a lost menu response.
+do
+  local function missed_menu(repair)
+    local v=reset()
+    if repair then v.step,v.repair_since='repair',t end
+    local npc={id=90,class_id=repair and 154 or 148,x=3.6,y=0}
+    local dialog, ready, retained
+    game.units=function() return {npc} end
+    game.motion=function()
+      return {pending_action=retained and 1 or 0,queued_action=0x13,pending_type=1,pending_id=npc.id}
+    end
+    town.dialog=function(who) assert(who.id==npc.id); return dialog end
+    me.life, ready=25,true
+    act.ready=function() return ready end
+    act.interact=function(who) assert(who.id==npc.id); sent.talk=(sent.talk or 0)+1 end
+    assert(tick(v)=='busy' and sent.talk==1)
+    assert(tick(v,11)=='busy' and sent.talk==1 and not v.conversation)
+    return v, function(value) ready=value end, function(value) retained=value end, function()
+      dialog, ui.npc_menu, me.life='menu',true,me.max_life
+    end
+  end
+  local v, set_ready, set_retained, open_menu=missed_menu()
+  set_ready(false)
+  assert(tick(v)=='busy' and sent.talk==1)
+  set_ready(true)
+  set_retained(true)
+  assert(tick(v)=='busy' and sent.talk==1)
+  set_retained(false)
+  assert(tick(v)=='busy' and sent.talk==2)
+  open_menu()
+  assert(tick(v)=='busy' and sent.talk==2 and v.step=='belt' and sent.close==1)
+
+  v, set_ready, set_retained, open_menu=missed_menu()
+  open_menu()
+  assert(tick(v)=='busy' and sent.talk==1 and v.step=='belt' and sent.close==1,
+    'a late menu settles the original conversation before a second send')
+
+  v=missed_menu()
+  assert(tick(v)=='busy' and sent.talk==2)
+  assert(tick(v,11)=='busy' and sent.talk==2 and v.step=='belt' and not sent.trade)
+  tick(v)
+  assert(sent.talk==2 and me.life==25, 'an unanswered retry grants no menu or healing')
+
+  v=missed_menu(true)
+  assert(tick(v)=='busy' and sent.talk==2)
+  assert(tick(v,11)=='busy' and sent.talk==2 and v.step=='belt' and v.repair_failure
+    and v.repair_attempted and not v.repaired and not sent.repair)
+end
+
 -- The visit deadline drains already-sent operations before closing or completing.
 do
   local v=reset(); v.started=t-90001; v.step='stash'
@@ -446,6 +758,28 @@ do
   assert(sale.state=='done' and v:funds(me)==1507,'a sale pays what the answer says into carried gold; the stash stays')
   me.gold=1007
   assert(v:funds(me)==1507 and not v.ledger,'once the stats agree they are the gold again')
+
+  v=with_trace()
+  local ring,amulet=owned(61,'rin'),owned(62,'amu')
+  ring.location,amulet.location='equipped','equipped'
+  items={owned(60,'jav'),ring,amulet}
+  items[1].quality=2
+  me.gold=26
+  v.step,v.akara='sell',{id=90}
+  local sold={}
+  town.sell=function(_,item) sold[#sold+1]=item.id end
+  town.sell_value=function() return 1400 end
+  v.spare_jewelry=function(player,held)
+    if player.gold<1000 then return held[1] end
+  end
+  assert(v:tick(me)=='busy' and sold[1]==60,'ordinary sales come first')
+  items={ring,amulet}; answer(3,1,152)
+  tick(v,1)
+  assert(#sold==2 and sold[2]==61,'an unaffordable restock can use an eligible ring')
+  items={amulet}; answer(3,1,1552)
+  tick(v,1)
+  assert(#sold==2 and me.gold==26 and v:funds(me)==1552,'the sale receipt protects the remaining amulet')
+  assert(services.sale_value(me)==0,'the field quote never spends worn jewelry')
   game.trade_trace=nil
 end
 

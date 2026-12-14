@@ -54,10 +54,12 @@ static_assert(sizeof(MissilesTxt) == 0x1A4, "MissilesTxt stride");
 struct MissileFrameData {
     uint8_t pad00[8];
     int16_t activateFrame;  // 08 signed compare against current frame (0x64A656, 0x4D3151)
-    uint8_t pad0A[6];
+    uint8_t pad0A[4];
+    int16_t totalFrames;   // 0E total minus current at 0x64A3C6..0x64A3CE, tested at 0x4D3320
     int16_t currentFrame;   // 10 signed read from missile unit data at 0x64A396
 };
-static_assert(offsetof(MissileFrameData, activateFrame) == 0x08 && offsetof(MissileFrameData, currentFrame) == 0x10,
+static_assert(offsetof(MissileFrameData, activateFrame) == 0x08 && offsetof(MissileFrameData, totalFrames) == 0x0E &&
+    offsetof(MissileFrameData, currentFrame) == 0x10,
     "Missile frame counters");
 
 namespace UnitType {
@@ -154,6 +156,15 @@ struct Inventory {
 };
 static_assert(offsetof(Inventory, signature) == 0 && offsetof(Inventory, grids) == 0x14 && offsetof(Inventory, gridCount) == 0x18, "Inventory body grid");
 static_assert(offsetof(Inventory, cursorItem) == 0x20, "Inventory cursor");
+
+// GetItemByGridOffset (0x63BDE0) reads these 13 cells. ReinitializeInventoryGrid
+// (0x63ADD0) can allocate if the body grid does not already have this shape.
+inline Unit* const* ExistingBodySlots(const Inventory* inventory) {
+    if (!inventory || inventory->signature != 0x01020304 || !inventory->grids ||
+        inventory->gridCount <= 0 || inventory->grids[0].width != 13 ||
+        inventory->grids[0].height != 1) return nullptr;
+    return inventory->grids[0].cells;
+}
 
 struct SkillsTxt;
 struct Skill {
@@ -263,6 +274,24 @@ static_assert(offsetof(Unit, animationSequence) == 0x30 && offsetof(Unit, sequen
 static_assert(offsetof(Unit, sequencePhase) == 0x38 && offsetof(Unit, sequenceSpeed) == 0x3C && offsetof(Unit, sequenceMode) == 0x40, "Unit sequence phase");
 static_assert(offsetof(Unit, animationPhase) == 0x44 && offsetof(Unit, animationCycle) == 0x48, "Unit animation phase");
 static_assert(offsetof(Unit, animationSpeed) == 0x4C && offsetof(Unit, animationAction) == 0x4E && offsetof(Unit, animationData) == 0x50, "Unit animation data");
+
+struct ShrineTxtPrefix {
+    uint8_t code;                    // 00 effect (client 0x4BD679)
+};
+struct ShrineDataPrefix {
+    const uint8_t* objectTxt;        // 00 Objects.txt row
+    uint8_t pad04[4];                // 04 client interaction id and padding
+    const ShrineTxtPrefix* shrine;   // 08 cached Shrines.txt row (0x621BA1)
+};
+static_assert(offsetof(ShrineTxtPrefix, code) == 0 && offsetof(ShrineDataPrefix, shrine) == 8, "Client shrine effect");
+
+inline int ShrineCode(const Unit* object) {
+    if (!object || object->type != UnitType::Object || !object->data) return -1;
+    const auto* data = static_cast<const ShrineDataPrefix*>(object->data);
+    if (!data->objectTxt || !(data->objectTxt[0x167] & 1) || data->objectTxt[0x1B3] != 2 || !data->shrine)
+        return -1;
+    return data->shrine->code;
+}
 
 struct PlayerData {
     uint8_t pad00[0x150];
@@ -439,11 +468,13 @@ static_assert(offsetof(CharStatsInitial, dexterity) == 0x31, "CharStats dexterit
 static_assert(offsetof(CharStatsInitial, energy) == 0x32, "CharStats energy");
 static_assert(offsetof(CharStatsInitial, vitality) == 0x33, "CharStats vitality");
 
-// UNITS_GetBaseWalkVelocity 0x62138B sign-extends MonStats Velocity.
 struct MonStatsMovement {
-    uint8_t pad00[0x32];
+    uint8_t pad00[2];
+    int16_t baseClass; // 02 TXT_MonStats_GetBaseId, 0x463891
+    uint8_t pad04[0x32 - 0x04];
     int16_t velocity; // 32 native base velocity, before <<8 and percentage
 };
+static_assert(offsetof(MonStatsMovement, baseClass) == 0x02, "MonStats base class");
 static_assert(offsetof(MonStatsMovement, velocity) == 0x32, "MonStats base movement velocity");
 const uint8_t* MonStatsRow(int classId);
 
@@ -459,7 +490,9 @@ static_assert(offsetof(MonStatsCold, coldEffect) == 0x168, "MonStats cold effect
 struct MonStatsAttacks {
     uint8_t pad00[0x3A];   // 00
     int16_t missile[2];    // 3A A1/A2; negative absent, zero is valid
-    uint8_t pad3E[0xFE - 0x3E]; // 3E
+    uint8_t pad3E[0x52 - 0x3E]; // 3E
+    uint8_t aiDistance[3]; // 52 MonStats AiDist by difficulty (0x5DD8B0)
+    uint8_t pad55[0xFE - 0x55]; // 55
     uint8_t elementMode[3]; // FE
     uint8_t elementType[3]; // 101
     uint8_t elementChance[3][3]; // 104 slot, difficulty
@@ -468,6 +501,7 @@ struct MonStatsAttacks {
 };
 static_assert(offsetof(MonStatsAttacks, missile) == 0x3A, "MonStats attack missiles");
 static_assert(offsetof(MonStatsAttacks, missile) + sizeof(int16_t) == 0x3C, "MonStats A2 missile");
+static_assert(offsetof(MonStatsAttacks, aiDistance) == 0x52, "MonStats target scan distances");
 static_assert(offsetof(MonStatsAttacks, elementMode) == 0xFE, "MonStats element modes");
 static_assert(offsetof(MonStatsAttacks, elementType) == 0x101, "MonStats element types");
 static_assert(offsetof(MonStatsAttacks, elementChance) == 0x104, "MonStats element chances");
@@ -488,7 +522,7 @@ static_assert(offsetof(MonStats2Geometry, meleeRange) == 0x0E, "MonStats2 MeleeR
 static_assert(offsetof(MonStats2Geometry, movingModes) == 0x104, "MonStats2 moving attack modes");
 
 struct MonStatsAttackFacts {
-    int modeChart, missile[2];
+    int modeChart, missile[2], targetScan;
     bool hasAdditions[2], hasMovement, moves[2];
 };
 // Caller supplies a valid table difficulty (0..2); no Lua allocations or live refs.
@@ -496,6 +530,10 @@ inline MonStatsAttackFacts DecodeMonStatsAttacks(const MonStatsAttacks& row,
     int difficulty, const MonStats2Geometry* secondary) {
     MonStatsAttackFacts out = {};
     out.modeChart = row.modeChart;
+    // FindBestTarget starts at 35 (0x5DD88E) and substitutes the unsigned
+    // AiDist byte only if nonzero (0x5DD8AC..BB). Other targeting rules
+    // can still prevent detection or select a different target.
+    out.targetScan = row.aiDistance[difficulty] ? row.aiDistance[difficulty] : 35;
     out.hasMovement = secondary != nullptr;
     for (int attack = 0; attack < 2; ++attack) {
         out.missile[attack] = row.missile[attack];
@@ -959,6 +997,11 @@ inline auto const GetCoords = reinterpret_cast<void(__stdcall*)(Unit*, POINT*)>(
 // Client shop eligibility: rejects quest/hammer items and vendor-owned stock.
 // 0x62A130 reads one stack Unit* and returns with RET 4; no UI or server state.
 inline auto const CanSellItem = reinterpret_cast<BOOL(__stdcall*)(Unit*)>(0x62A130);
+// CalcRepairAllCost (0x62FE90..0x62FECF) checks durability in this order.
+// All three functions take one Unit* on the stack and return with RET 4.
+inline auto const CanRepairItem = reinterpret_cast<BOOL(__stdcall*)(Unit*)>(0x62E660);
+inline auto const ItemHasDurability = reinterpret_cast<BOOL(__stdcall*)(Unit*)>(0x629930);
+inline auto const ItemMaxDurability = reinterpret_cast<int(__stdcall*)(Unit*)>(0x625E00);
 inline auto const GetUnitStat = reinterpret_cast<int32_t(__stdcall*)(Unit*, int stat, uint32_t layer)>(0x625480);
 // Same raw accessor used by GetDiminishedStat (0x621740); stack args, RET 0xC.
 inline auto const GetUnitStatRaw = reinterpret_cast<int32_t(__stdcall*)(Unit*, int stat, uint32_t layer)>(0x625500);
@@ -1038,6 +1081,8 @@ inline auto const FindNearbyRoom = reinterpret_cast<const Room1*(__fastcall*)(co
 // Disassembly confirms stack arguments and RET 8 / RET 12, respectively.
 inline auto const UnitDistance = reinterpret_cast<int(__stdcall*)(Unit*, Unit*)>(0x641530);
 inline auto const InteractingCollision = reinterpret_cast<BOOL(__stdcall*)(Unit*, Unit*, int mask)>(0x622B50);
+// 0x461906 pushes object then player, callee returns BOOL in EAX and RET 8.
+inline auto const ObjectInInteractRange = reinterpret_cast<BOOL(__stdcall*)(Unit*, Unit*)>(0x623660);
 inline auto const CoordsMapToScreen = reinterpret_cast<void(__stdcall*)(int* x, int* y)>(0x643260);
 
 // Entry points with custom register contracts (assembly adapters in script_game.cpp).
@@ -1083,6 +1128,7 @@ void StopSendTrace();
 Unit* Player();
 Unit* FindUnit(uint32_t type, uint32_t guid);
 bool Position(Unit* unit, double& x, double& y);
+bool SaveAndExit();
 Room1* UnitRoom(Unit* unit);
 int UnitLevelId(Unit* unit);
 inline uint16_t SkillId(const Skill* skill) { return skill && skill->txt ? *reinterpret_cast<const uint16_t*>(skill->txt) : 0xFFFF; }

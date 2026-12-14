@@ -113,6 +113,36 @@ function gear:read(item, skills)
   return added
 end
 
+-- Jewelry picked up for sale can go straight into an empty body slot.
+-- Preserve attributes needed by other gear and defensive or sustain
+-- modifiers outside the normal comparison. ItemStatCost IDs in
+-- headers/ghidra/enums.h (UNITSTAT_*).
+local PROTECT = {
+  0, 2, 11, 26, 28,                 -- strength, dexterity, stamina, pool recovery
+  32, 33, 34, 35, 37, 38, 40, 42, 44, 46, -- defense, damage reduction, resistance caps
+  74, 80, 85, 86, 110, 114, 118,   -- regeneration, finds, experience, healing, poison, mana, freeze
+  142, 143, 144, 145, 146, 147, 148, 149, 153, 154, -- absorption, freeze, stamina drain
+}
+
+function gear:spare_jewelry(item, base, mana_budget)
+  if self.build.melee_skill or not item.id or item.location ~= 'equipped'
+    or item.identified ~= true or item.quality ~= 4 then return false end
+  local slot = item.body_location
+  if not (item.code == 'amu' and slot == gear.SLOT.amulet or item.code == 'rin'
+    and (slot == gear.SLOT.ring_right or slot == gear.SLOT.ring_left)) then return false end
+  local effect = self:read(item, base)
+  -- Includes mana from Energy. A tie or an absent quote keeps the bonus.
+  if mana_budget and effect.mana > 0 and effect.mana < mana_budget then effect.mana = 0 end
+  for _, levels in pairs(effect.skill) do if levels ~= 0 then return false end end
+  for name, amount in pairs(effect) do
+    if name ~= 'melee' and name ~= 'skill' and amount ~= 0 then return false end
+  end
+  for _, stat in ipairs(PROTECT) do
+    if game.stat('item', item.id, stat) ~= 0 then return false end
+  end
+  return true
+end
+
 -- The character as she stands: the figures the comparison is made on.
 function gear:sheet(me)
   local function stat(id, layer) return game.stat('player', me.id, id, layer) or 0 end

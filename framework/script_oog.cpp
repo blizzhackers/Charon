@@ -264,10 +264,13 @@ void PushControl(lua_State* L, Control* c, int index) {
     if (role == "character_slot" && CharSelNavigationIndex >= 0 && CharSelNavigationIndex < 256) {
         for (int slot = 0; slot < 8; ++slot) {
             if (CharSelSlots[slot] != c) continue;
+            const int characterIndex = CharSelNavigationIndex + slot;
             CharSelEntry* entry = CharSelFirst;
-            for (int i = 0; entry && i < CharSelNavigationIndex + slot; ++i) entry = entry->next;
-            if (entry && entry->entryType == 0)
+            for (int i = 0; entry && i < characterIndex; ++i) entry = entry->next;
+            if (entry && entry->entryType == 0) {
                 Script::SetField(L, "character_name", std::string(entry->name, strnlen(entry->name, 16)));
+                Script::SetField(L, "character_index", characterIndex);
+            }
             break;
         }
     }

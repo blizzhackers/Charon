@@ -1,12 +1,15 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "headers/script_host.h"
+#include "headers/script_log_pipe.h"
 #include "headers/script_game.h"
 #include "headers/script_collision.h"
 #include "headers/script_missile_collision.h"
+#include "headers/script_bolt_arrivals.h"
 #include "headers/script_missile_scan_trace.h"
 #include "headers/script_send_trace.h"
 #include "headers/script_player_path.h"
+#include "headers/script_monster_motion.h"
 #include "headers/script_motion.h"
 #include "headers/arrival_source.h"
 #include "headers/arrival_retreat.h"
@@ -17,6 +20,7 @@
 #include "headers/level_path_observation.h"
 #include "headers/safe_spot_job.h"
 #include "headers/script_map_cache.h"
+#include "headers/script_detour_job.h"
 #include "headers/script_explore_job.h"
 #include "headers/script_map_exits.h"
 #include "headers/script_command_trace.h"
@@ -395,7 +399,8 @@ int RouteFixtureBinding(lua_State* L) {
         };
         if (!PointGoal) assert(goal(110,203) && !goal(109,203) && !goal(110,202));
         const Pathing::Point start{101,203};
-        LevelRoute route(snapshot,start,target,{options.zones.begin(),options.zones.begin()+options.count});
+        LevelRoute route(snapshot,start,target,{options.zones.begin(),options.zones.begin()+options.count},
+            RouteExpansions,DetourExpansions,{},options.avoidCost);
         assert(route.Advance(1) == 1 && route.State() == LevelRouteStatus::Running);
         slot = std::make_shared<const Pathing::Grid>();
         slot.reset();
@@ -424,7 +429,8 @@ int GoalReuseOptionsFixtureBinding(lua_State* L) {
     const auto options = ScriptMap::ReadLevelPathOptions(L,15,Kind);
     lua_pushboolean(L,options.reuseGoal);
     lua_pushinteger(L,options.count);
-    return 2;
+    lua_pushinteger(L,options.followSteps);
+    return 3;
 }
 
 struct RouteObservationFixture {
@@ -582,6 +588,38 @@ struct SafeSpotFixtureSource {
     inline static int checksUntilInvalidated = 0;
     inline static std::shared_ptr<const ScriptMap::GridSnapshot> slot;
     inline static std::weak_ptr<const ScriptMap::GridSnapshot> lastGrid;
+
+    static const char* CapturePassage(ScriptMap::SafeSpotProvenance& capture, Pathing::PassageOptions& input,
+        Pathing::GoalTest& blocked) {
+        if (leaving || !live.gameId) return "not_in_game";
+        if (!live.area) return "identity_unavailable";
+        capture = {live,anchor};
+        input.startX = anchor.x + 0.75;
+        input.startY = anchor.y + 0.5;
+        blocked = [](int x,int y) { ++occupiedReads; return x == 12 && y == 11; };
+        return nullptr;
+    }
+
+    static bool PassageCurrent(const ScriptMap::SafeSpotProvenance& capture, const Pathing::PassageOptions&) {
+        return LegCurrent(capture);
+    }
+
+    static ScriptMap::CoordinateEndpointResult CoordinateEndpoint(Pathing::Point goal, bool wantPrefix) {
+        if (!live.gameId || !live.area || leaving) return {};
+        using Pathing::Point;
+        const bool original = anchor == Point{};
+        const Point start = original ? Point{7841,8040} : anchor;
+        const Point wall = original ? Point{7839,8040} : start.x == 7834 ? Point{7834,8175} : Point{4883,4997};
+        const ScriptMap::ActorFootprint own{start.x,start.y,1,0x80};
+        return ScriptMap::InspectCoordinateEndpoint(start,goal,wantPrefix,[&](int x, int y) {
+            return ScriptMap::KnownCoordinateFootprintBlocked(x,y,own,0,
+                [&](int cx, int cy) -> std::optional<uint16_t> {
+                    if (original ? cx < 7838 || cx > 7843 || cy < 8038 || cy > 8042
+                        : std::abs(cx-start.x) > 12 || std::abs(cy-start.y) > 12) return {};
+                    return uint16_t(ScriptMap::ActorCollisionAt(own,cx,cy) | (Point{cx,cy} == wall ? 1 : 0));
+                });
+        });
+    }
 
     static void ReadOccupancy(Pathing::SafeSpotOptions& options) {
         options.liveBlocked = [](int x, int y) { ++occupiedReads; return x == 1 && y == 0; };
@@ -875,14 +913,185 @@ void CheckExploreJobs() {
     assert(F::last.expired());
 }
 
+struct DetourFixture {
+    inline static ScriptMap::DetourContext live{{1,12,77,2,{0,0}},100};
+    inline static std::shared_ptr<Pathing::Grid> raw;
+    inline static std::shared_ptr<const ScriptMap::GridSnapshot> warm;
+    inline static std::weak_ptr<const ScriptMap::GridSnapshot> last;
+    inline static int staleOnCheck = 0;
+    inline static bool lowLimit = false;
+
+    static const char* Capture(ScriptMap::DetourCapture& capture) {
+        if (!live.anchor.gameId) return "not_in_game";
+        if (!live.anchor.area || (!warm && !raw)) return "identity_unavailable";
+        capture = {live,warm,lowLimit ? 1u : ScriptMap::RouteExpansions};
+        lowLimit = false;
+        return nullptr;
+    }
+
+    static ScriptMap::DetourContext Current(const ScriptMap::LevelPathAnchor&) {
+        SafeSpotFixtureClock::ticks += SafeSpotFixtureClock::validationDelay;
+        if (staleOnCheck && --staleOnCheck == 0) ++live.anchor.revision;
+        return live;
+    }
+
+    static const Pathing::Grid* Raw(const ScriptMap::LevelPathAnchor&) { return raw.get(); }
+};
+
+void CheckDetourJobs() {
+    using F = DetourFixture;
+    using Jobs = ScriptMap::DetourJobs<F,SafeSpotFixtureClock>;
+    lua_State* L = luaL_newstate();
+    luaL_openlibs(L);
+    Jobs::Register(L);
+    lua_register(L,"begin",Script::Bind<Jobs::Begin>);
+    lua_register(L,"limit_next",[](lua_State*) { F::lowLimit = true; return 0; });
+    lua_register(L,"clock",Script::Bind<SafeSpotFixtureSetClock>);
+    lua_register(L,"context",(+[](lua_State* state) {
+        const auto arg = [state](int i) { return Script::ArgInt(state,i); };
+        F::live = {{uint64_t(arg(1)),uint64_t(arg(2)),uint32_t(arg(3)),arg(4),{arg(5),arg(6)}},uint32_t(arg(7))};
+        return 0;
+    }));
+    lua_register(L,"frame",[](lua_State*) { ++F::live.frame; return 0; });
+    lua_register(L,"stale_on_result",[](lua_State*) { F::staleOnCheck = 2; return 0; });
+    lua_register(L,"held",[](lua_State* state) { lua_pushboolean(state,!F::last.expired()); return 1; });
+    lua_register(L,"grid",(+[](lua_State* state) {
+        using ScriptMap::GridSnapshot;
+        const auto kind = Script::ArgString(state,1);
+        F::warm.reset();
+        if (kind == "evict") {
+            F::raw.reset();
+            return 0;
+        }
+        F::raw = std::make_shared<Pathing::Grid>();
+        auto& grid = *F::raw;
+        grid.Reset(-12,-12,96,96);
+        std::fill(grid.level.begin(),grid.level.end(),uint16_t(F::live.anchor.area));
+        if (kind == "open") {
+            std::fill(grid.blocked.begin(),grid.blocked.end(),uint8_t(0));
+        } else if (kind != "blocked") {
+            for (int x = 0; x <= 12; ++x) grid.blocked[grid.Index(x,0)] = 0;
+            for (int y = 1; y <= 8; ++y) grid.blocked[grid.Index(6,y)] = 0;
+            grid.blocked[grid.Index(12,9)] = 0; // isolated even though it can be snapped
+        }
+        if (kind != "cold") {
+            F::warm = std::make_shared<const GridSnapshot>(GridSnapshot{
+                F::raw,{F::live.anchor.area},F::live.anchor.revision,true});
+            F::last = F::warm;
+        }
+        return 0;
+    }));
+    if (luaL_dostring(L,R"lua(
+        local function unavailable(reason, got, status)
+            assert(got==nil and status==reason, tostring(status))
+        end
+        local function finish(job, budget, expected)
+            local charged = 0
+            for _=1,1000 do
+                frame()
+                local status,n,ms=job:step(budget)
+                assert(n>=0 and n<=budget and ms>=0)
+                charged=charged+n
+                if status~='running' then
+                    assert(status==(expected or 'found'),status)
+                    return charged
+                end
+            end
+            error('detour job did not finish')
+        end
+        local function costs(result, a,b,c,extra)
+            assert(result.to_via==a and result.via_to_goal==b and result.direct==c and result.extra==extra)
+        end
+        context(0,12,77,2,0,0,100); unavailable('not_in_game',begin(0,0,0,0))
+        context(1,12,77,2,0,0,100); unavailable('identity_unavailable',begin(0,0,0,0))
+        assert(not pcall(begin,6,8.5,12,0) and not pcall(begin,6,8,12,0/0))
+        grid('cold')
+        local job,ms=begin(6,8,12,0)
+        assert(job and ms>=0)
+        unavailable('busy',begin(6,8,12,0))
+        unavailable('running',job:result())
+        assert(not pcall(job.step,job) and not pcall(job.step,job,65537) and
+            not pcall(job.step,job,1.5) and not pcall(job.step,job,1,16.1))
+        local s,n=job:step(0); assert(s=='running' and n==0)
+        s,n=job:step(100,0); assert(s=='running' and n==0)
+        clock(0,1000)
+        s,n=job:step(100,0.5); assert(s=='running' and n==0)
+        clock(0,0)
+        s,n=job:step(1); assert(s=='running' and n==1)
+        s,n=job:step(1); assert(s=='running' and n==0)
+        local tiny=1+finish(job,1)
+        local result=assert(job:result())
+        costs(result,14,14,12,16)
+        assert(result.game==1 and result.player==77 and result.area==2 and result.frame==100
+            and result.start_x==0 and result.start_y==0)
+        job:close(); job:close(); unavailable('closed',job:result())
+        job=assert(begin(6,8,12,0))
+        s,n=job:step(1); assert(s=='running' and n==0)
+        assert(finish(job,2048)==tiny)
+        costs(assert(job:result()),14,14,12,16)
+        stale_on_result(); unavailable('stale',job:result())
+        job:close()
+
+        grid('warm'); job=assert(begin(0,1,0,0))
+        grid('evict'); assert(held())
+        assert(finish(job,2048)==6) -- three snaps and three zero-distance pairs
+        costs(assert(job:result()),0,0,0,0)
+        job=nil; collectgarbage('collect'); assert(not held())
+        grid('warm'); job=assert(begin(12,9,12,0))
+        finish(job,2048,'unreachable'); unavailable('unreachable',job:result()); job:close()
+        grid('blocked'); job=assert(begin(0,0,0,0))
+        assert(finish(job,2048,'unreachable')==1); job:close()
+        grid('open'); job=assert(begin(1,1,2,2))
+        frame(); s,n=job:step(4); assert(s=='running' and n==4)
+        frame(); clock(1000,0)
+        s,n=job:step(2048,2.5); assert(s=='running' and n==32,n)
+        clock(0,0)
+        finish(job,2048); costs(assert(job:result()),1.4,1.4,2.8,0)
+        job:close()
+        limit_next(); job=assert(begin(1,1,2,2))
+        finish(job,2048,'limit'); unavailable('limit',job:result()); job:close()
+        for _,changed in ipairs{{2,13,77,2,0,0,500},{1,14,77,2,0,0,500},
+            {1,13,78,2,0,0,500},{1,13,77,3,0,0,500},{1,13,77,2,1,0,500}} do
+            context(1,13,77,2,0,0,499); grid('cold'); job=assert(begin(6,8,12,0))
+            job:step(1)
+            context(unpack(changed)); s,n=job:step(10); assert(s=='stale' and n==0)
+            context(1,13,77,2,0,0,500); unavailable('stale',job:result()); job:close()
+        end
+        assert(not pcall(begin,6,8,12,0,1))
+        context(1,13,77,2,0,0,510); grid('cold')
+        job=assert(begin(6,8,12,0,true))
+        job:step(1)
+        context(1,13,77,2,4,0,511)
+        finish(job,256)
+        context(1,13,77,2,6,6,520)
+        result=assert(job:result())
+        assert(result.frame==510 and result.start_x==0 and result.start_y==0)
+        costs(result,14,14,12,16)
+        context(1,14,77,2,6,6,521)
+        unavailable('stale',job:result()); job:close()
+        assert(begin(6,8,12,0)) -- lua_close releases the final process slot.
+    )lua")) {
+        std::fprintf(stderr,"%s\n",lua_tostring(L,-1));
+        assert(false && "detour Lua job contract");
+    }
+    lua_close(L);
+    F::warm.reset();
+    F::raw.reset();
+}
+
 void CheckSafeSpotJobs() {
     using Jobs = ScriptMap::SafeSpotJobs<SafeSpotFixtureSource,SafeSpotFixtureClock>;
     lua_State* L = luaL_newstate();
     luaL_openlibs(L);
     Jobs::Register(L);
     lua_register(L,"begin_safe_spot",Script::Bind<Jobs::Begin>);
+    lua_register(L,"coordinate_endpoint_clear",Script::Bind<Jobs::CoordinateEndpoint>);
+    lua_register(L,"passage",Script::Bind<Jobs::Passage>);
     lua_register(L,"evaluate_safe_leg",Script::Bind<Jobs::EvaluateLeg>);
     lua_register(L,"safe_spot",Script::Bind<SafeSpotFixtureSync>);
+    lua_register(L,"missile_exposure",Script::Bind<ScriptMap::MapMissileExposure>);
+    lua_register(L,"missile_loss",Script::Bind<ScriptMap::MapMissileLoss>);
+    lua_register(L,"missile_losses",Script::Bind<ScriptMap::MapMissileLosses>);
     lua_register(L,"set_context",Script::Bind<SafeSpotFixtureState>);
     lua_register(L,"set_grid",Script::Bind<SafeSpotFixtureGrid>);
     lua_register(L,"counts",Script::Bind<SafeSpotFixtureCounts>);
@@ -1058,6 +1267,238 @@ void CheckRetreatJobs() {
     }
     lua_close(L);
     assert(RetreatFixtureSource::liveFields == 0);
+}
+
+struct RetreatLegFixtureSource : SafeSpotFixtureSource {
+    inline static ScriptMap::ArrivalSearches field;
+    inline static ScriptMap::SafeSpotProvenance capture;
+    inline static std::vector<ScriptMap::ArrivalSourceDetails> sources;
+    inline static int assumed, recovery;
+
+    static int Set(lua_State* L) {
+        const int kind = Script::ArgInt(L,1);
+        assumed = kind >= 1 && kind <= 3;
+        recovery = kind == 2 || kind == 3 || kind == 4;
+        capture = {live,anchor};
+        field.capture.collision.Reset(88,188,25,25);
+        std::fill(field.capture.collision.blocked.begin(),field.capture.collision.blocked.end(),uint8_t{});
+        field.capture.occupied.assign(625,0);
+        field.capture.occupied[field.capture.collision.Index(100,201)] = 1;
+        field.center = anchor;
+        field.contactRequested = kind != 5;
+        field.failed = kind == 6;
+        field.playerSizeX = 2;
+        field.playerSpeed = 14.1;
+        field.contactSources = {{kind == 7 ? 96 : 93,200,assumed ? 8.0 : 6.0,2,0}};
+        if (kind == 8) field.contactSources = {{105,197,0.25,2,0}};
+        if (kind == 9) field.contactSources.clear();
+        sources.assign(1,{});
+        sources[0].id = 10;
+        if (recovery) {
+            field.contactSources.push_back({96,200,6.0,2,0,3.0/25});
+            sources.emplace_back().id = kind == 3 ? 10 : 11;
+        }
+        return 0;
+    }
+
+    static ScriptMap::ArrivalRetreatLegView LegField(lua_State*) {
+        return {field,sources,capture,assumed,recovery};
+    }
+};
+
+void CheckRetreatLeg() {
+    lua_State* L = luaL_newstate();
+    luaL_openlibs(L);
+    lua_register(L,"retreat_leg",(Script::Bind<ScriptMap::QueryArrivalRetreatLeg<RetreatLegFixtureSource,SafeSpotFixtureClock>>));
+    lua_register(L,"set_field",Script::Bind<RetreatLegFixtureSource::Set>);
+    lua_register(L,"set_context",Script::Bind<SafeSpotFixtureState>);
+    lua_register(L,"set_clock",Script::Bind<SafeSpotFixtureSetClock>);
+    lua_register(L,"invalidate",Script::Bind<SafeSpotFixtureInvalidateOnCheck>);
+    if (luaL_dostring(L,R"lua(
+        local path={{x=101,y=200},{x=102,y=200}}
+        local function query(...) return retreat_leg(nil,path,2,65536,16,...) end
+        local function unavailable(reason, ...)
+            local value, actual = ...
+            assert(select('#',...)==2 and value==nil and actual==reason, tostring(actual))
+        end
+        set_context(8,12,77,24,2,100,200)
+        set_clock(0,0)
+        set_field(0)
+        local strict=assert(query())
+        assert(strict.scope=='conditional_melee_contact' and strict.assumed_sources==0 and strict.recovery_sources==0)
+        assert(query(true).latest_departure==strict.latest_departure)
+        set_field(7)
+        local bend={{x=101,y=199},{x=102,y=199},{x=103,y=199}}
+        local witness=assert(retreat_leg(nil,bend,0.25,65536,16))
+        local profile=witness.contact_profile
+        local function near(a,b) return math.abs(a-b)<1e-10 end
+        assert(#profile==4 and profile[1].x==100 and profile[1].y==200)
+        assert(profile[1].arrival_s==0 and profile[1].contact_s==0)
+        local arrivals={math.sqrt(2)/14.1,(math.sqrt(2)+1)/14.1,(math.sqrt(2)+2)/14.1}
+        local contacts={0,1/6,0.25}
+        for i=1,#bend do
+            local point=profile[i+1]
+            assert(point.x==bend[i].x and point.y==bend[i].y)
+            assert(near(point.arrival_s,arrivals[i]) and near(point.contact_s,contacts[i]))
+        end
+        assert(near(witness.latest_departure,-arrivals[2]))
+        unavailable('no_refuge',retreat_leg(nil,{bend[1]},2,65536,16))
+        set_field(4)
+        local held=assert(query())
+        assert(held.scope=='conditional_melee_contact_with_recovery' and held.recovery_sources==1 and held.assumed_sources==0)
+        local assumed_departure
+        for kind=1,2 do
+            set_field(kind)
+            unavailable('unsupported',query())
+            unavailable('unsupported',query(false))
+            local h=assert(query(true))
+            assert(h.scope=='hypothetical_melee_contact' and h.assumed_sources==1 and h.recovery_sources==kind-1)
+            assert(h.latest_departure<strict.latest_departure and h.safe==nil)
+            if assumed_departure then assert(h.latest_departure<assumed_departure) end
+            assumed_departure=h.latest_departure
+            assert(h.game_id==8 and h.player_id==77 and h.area==2 and h.capture_frame==24
+                and h.map_revision==12 and h.anchor_x==100 and h.anchor_y==200)
+        end
+        for _,kind in ipairs{3,5,6} do set_field(kind); unavailable('unsupported',query(true)) end
+        set_field(2)
+        assert(not pcall(query,1) and not pcall(query,'true'))
+        for _,args in ipairs{{{},2,65536,16},{path,0/0,65536,16},{path,0,65536,16},
+            {path,2,65537,16},{path,2,1.5,16},{path,2,65536,16.1},{path,2,65536,0/0}} do
+            assert(not pcall(retreat_leg,nil,args[1],args[2],args[3],args[4],true))
+        end
+        unavailable('different_leg',retreat_leg(nil,{{x=101,y=201}},2,65536,16,true))
+        unavailable('budget',retreat_leg(nil,path,2,0,16,true))
+        unavailable('budget',retreat_leg(nil,path,2,1,16,true))
+        unavailable('budget',retreat_leg(nil,path,2,65536,0,true))
+        set_clock(0,9000)
+        unavailable('budget',query(true)) -- time expires after the witness is built
+        set_clock(0,0)
+        invalidate(2)
+        unavailable('stale',query(true)) -- map revision changes at publication
+        unavailable('stale',query(true)) -- the capture is stale before solving
+    )lua")) {
+        std::fprintf(stderr,"%s\n",lua_tostring(L,-1));
+        assert(false && "retreat leg contract");
+    }
+    lua_close(L);
+}
+
+struct ContactLegFixtureSource : RetreatLegFixtureSource {
+    struct Snapshot {
+        ScriptMap::ArrivalSearches field;
+        std::vector<ScriptMap::ArrivalSourceDetails> sources;
+        ScriptMap::SafeSpotProvenance capture;
+        int assumed, recovery;
+    };
+    static Snapshot*& Handle(lua_State* L) {
+        return *static_cast<Snapshot**>(luaL_checkudata(L,1,"contact_leg_fixture"));
+    }
+    static int New(lua_State* L) {
+        auto** handle = static_cast<Snapshot**>(lua_newuserdata(L,sizeof(Snapshot*)));
+        *handle = nullptr;
+        luaL_getmetatable(L,"contact_leg_fixture");
+        lua_setmetatable(L,-2);
+        Set(L);
+        *handle = new Snapshot{std::move(field),std::move(sources),capture,assumed,recovery};
+        return 1;
+    }
+    static int Close(lua_State* L) {
+        auto*& snapshot = Handle(L);
+        delete snapshot;
+        snapshot = nullptr;
+        return 0;
+    }
+    static ScriptMap::ArrivalRetreatLegView LegField(lua_State* L) {
+        const auto* snapshot = Handle(L);
+        if (!snapshot) throw Script::Error("contact leg fixture field is closed");
+        return {snapshot->field,snapshot->sources,snapshot->capture,snapshot->assumed,snapshot->recovery};
+    }
+};
+
+void CheckArrivalContactLegs() {
+    using Source = ContactLegFixtureSource;
+    lua_State* L = luaL_newstate();
+    luaL_openlibs(L);
+    luaL_newmetatable(L,"contact_leg_fixture");
+    lua_pushcfunction(L,Source::Close);
+    lua_setfield(L,-2,"__gc");
+    lua_newtable(L);
+    lua_pushcfunction(L,Source::Close);
+    lua_setfield(L,-2,"close");
+    lua_pushcfunction(L,(Script::Bind<ScriptMap::QueryArrivalContactLegs<Source,SafeSpotFixtureClock>>));
+    lua_setfield(L,-2,"contact_legs");
+    lua_setfield(L,-2,"__index");
+    lua_pop(L,1);
+    lua_register(L,"field",Script::Bind<Source::New>);
+    lua_register(L,"set_context",Script::Bind<SafeSpotFixtureState>);
+    lua_register(L,"set_clock",Script::Bind<SafeSpotFixtureSetClock>);
+    lua_register(L,"invalidate",Script::Bind<SafeSpotFixtureInvalidateOnCheck>);
+    if (luaL_dostring(L,R"lua(
+        local endpoints={{x=100,y=201},{x=101,y=201},{x=99,y=200}}
+        local function context(frame,game,revision,player,area,x)
+            set_context(game or 8,revision or 12,player or 77,frame,area or 2,x or 100,200)
+        end
+        local function unavailable(reason,...)
+            local result, actual = ...
+            assert(select('#',...)==2 and result==nil and actual==reason,tostring(actual))
+        end
+        local function near(a,b) return math.abs(a-b)<1e-10 end
+        context(24)
+        set_clock(0,0)
+        local f=field(8)
+        local function query(handle,points,x,y,lock,horizon,work,ms)
+            return handle:contact_legs(points or endpoints,x or 100.9,y or 200.1,lock or 2,horizon or 3,work or 65536,ms or 16)
+        end
+        local batch=assert(query(f))
+        assert(batch.frame==24 and batch.capture_frame==24 and batch.game_id==8 and batch.player_id==77 and batch.area==2)
+        assert(batch.anchor_x==100 and batch.anchor_y==200 and batch.map_revision==12)
+        assert(batch.start_x==100.9 and batch.start_y==200.1 and batch.lock_s==2 and batch.horizon_s==3)
+        assert(batch.scope=='conditional_melee_contact' and batch.held_contact_s==0 and batch.monster_count==1
+            and batch.assumed_sources==0 and batch.recovery_sources==0 and batch.work_used>0)
+        local legs=batch.legs
+        assert(#legs==3 and legs[1].legal==false and legs[2].legal and legs[3].legal)
+        for i=1,#endpoints do assert(legs[i].x==endpoints[i].x and legs[i].y==endpoints[i].y) end
+        assert(legs[1].arrival_s==nil and legs[1].exposed_s==nil and legs[1].contact_s==nil)
+        local arrival=math.sqrt(0.6^2+1.4^2)/14.1
+        assert(near(legs[2].arrival_s,arrival) and near(legs[2].exposed_s,arrival*(9/14-1/6)) and legs[2].contact_s==3)
+        assert(not query(f,endpoints,100.5,200.5).legs[2].legal)
+        unavailable('budget',query(f,nil,nil,nil,nil,nil,batch.work_used-1))
+        unavailable('budget',query(f,nil,nil,nil,nil,nil,0))
+        unavailable('budget',query(f,nil,nil,nil,nil,nil,nil,0))
+        for _,args in ipairs{{{},100.9,200.1,2,3},{endpoints,101,200.1,2,3},{endpoints,0/0,200.1,2,3},
+            {endpoints,100.9,200.1,4,3},{endpoints,100.9,200.1,2,math.huge},{endpoints,100.9,200.1,-1,3}} do
+            assert(not pcall(query,f,unpack(args)))
+        end
+        local too_many={}
+        for i=1,33 do too_many[i]=endpoints[2] end
+        for _,points in ipairs{too_many,{[2]=endpoints[2]},{endpoints[2],extra=true},
+            {endpoints[2],endpoints[2]},{{x=105,y=200}},{{x=102,y=201}},{{x=100,y=200}},
+            {{x=101.5,y=200}},{{x='101',y=200}}} do
+            assert(not pcall(query,f,points))
+        end
+        local held=assert(query(field(4)))
+        assert(held.scope=='conditional_melee_contact_with_recovery' and held.recovery_sources==1 and held.monster_count==2)
+        assert(query(field(7)).held_contact_s==2)
+        for _,kind in ipairs{1,5,6} do unavailable('unsupported',query(field(kind))) end
+        unavailable('no_sources',query(field(9)))
+        for _,args in ipairs{{25},{24,9},{24,8,19},{24,8,12,78},{24,8,12,77,3},{24,8,12,77,2,101}} do
+            context(unpack(args))
+            unavailable('stale',query(f))
+        end
+        context(24)
+        set_clock(0,9000)
+        unavailable('budget',query(f)) -- Deadline crosses during publication checks.
+        set_clock(0,0)
+        invalidate(2)
+        unavailable('stale',query(f)) -- Capture is invalidated during publication.
+        f:close(); assert(not pcall(query,f))
+        f=nil; collectgarbage('collect')
+        assert(near(legs[2].exposed_s,arrival*(9/14-1/6)) and batch.map_revision==12)
+    )lua")) {
+        std::fprintf(stderr,"%s\n",lua_tostring(L,-1));
+        assert(false && "arrival contact legs contract");
+    }
+    lua_close(L);
 }
 
 void CheckLevelExitCapture() {
@@ -1363,7 +1804,26 @@ void CheckLevelRoutePhases() {
     const auto acceptable = FindPath(around,start,goal(*open),hint);
     assert(!acceptable.empty() && acceptable != direct && WorthDetour(acceptable.size(),direct.size()));
     assert(WorthDetour(98,19) && !WorthDetour(99,19));
+    // An unavoidable first zone must not erase a useful detour around the next pack.
+    const std::vector<Zone> crossing{{2.5,6.5,2}, {12.5,6.5,2}, {20.5,6.5,2}};
+    Grid cost = *open;
+    assert(BlockZones(cost,crossing,start,&hint,false) == 3);
+    const auto weighted = FindPathSqueezing(*open,cost,start,goal(*open),hint,8);
+    assert(weighted != direct && !weighted.empty());
     for (size_t chunk : {size_t(1),size_t(7),size_t(4096)}) {
+        LevelRoute partial(open,start,levelGoal,crossing,RouteExpansions,DetourExpansions,{},8);
+        finish(partial,{},false,chunk);
+        assert(!partial.Detour() && partial.Cells()==weighted && &partial.ResultGrid()==open.get());
+        assert(partial.SqueezeMargin() && partial.SqueezeMargin()->blocked==cost.blocked);
+        LevelRoute safe(open,start,pointGoal,avoid,RouteExpansions,DetourExpansions,{},8);
+        finish(safe,{},false,chunk);
+        assert(safe.Detour() && safe.Cells().back()==hint);
+        LevelRoute sparse(open,start,levelGoal,{{12.5,6.5,1,0.1}},RouteExpansions,DetourExpansions,{},8);
+        finish(sparse,{},false,chunk);
+        assert(!sparse.Detour() && sparse.Cells() == direct);
+        LevelRoute dense(open,start,levelGoal,{{12.5,6.5,1,4}},RouteExpansions,DetourExpansions,{},8);
+        finish(dense,{},false,chunk);
+        assert(dense.Detour() && dense.Cells() != direct);
         LevelRoute detour(open,start,levelGoal,avoid);
         assert(finish(detour,{},false,chunk) == std::vector<Phase>({Phase::Direct,Phase::PrepareAvoid,Phase::Avoid}));
         assert(detour.State() == Status::Found && detour.Detour() && detour.Cells() == acceptable);
@@ -1610,6 +2070,58 @@ void CheckTimedLevelRouteWork() {
     assert(!gate.Take(1,1,0,available.Native()) && gate.Take(1,1,1024,available.Native()));
     assert(!gate.Take(1,1,1024,available.Native()));
     const LevelPathAnchor anchor{1,7,10,2,{6,20}};
+    {
+        // A moving search may finish only on an actual, bounded prefix cell.
+        // A lateral displacement in the same window still requires a new path.
+        const std::vector<Pathing::Point> cells{{6,20},{7,20},{8,21},{9,21},{10,21}};
+        auto moving=anchor;
+        moving.start=cells[2];
+        bool invalid=false;
+        assert(CheckLevelPathAnchor(anchor,moving,invalid,2));
+        assert(LevelPathSuffix(cells,moving.start,2)==2);
+        assert(!LevelPathSuffix(cells,moving.start,1));
+        assert(!LevelPathSuffix(cells,{7,21},2));
+        assert(!LevelPathSuffix({},moving.start,2));
+        assert(!LevelPathSuffix(cells,moving.start,-1));
+        assert(!LevelPathSuffix(cells,moving.start,MaxFollowSteps+1));
+        assert(LevelPathSuffix(cells,anchor.start,0)==0);
+        assert(LevelPathSuffix(cells,cells.back(),4)==4);
+        Pathing::Grid grid;
+        grid.originX=5; grid.originY=19; grid.width=7; grid.height=4;
+        grid.blocked.resize(28);
+        Pathing::Point points[5];
+        const auto suffix=FreezeLevelRoute(grid,cells,15,points,5,nullptr,2);
+        assert(suffix.length==3 && suffix.count==2 && suffix.distance==2);
+        assert(suffix.first==moving.start && suffix.last==cells.back());
+        const auto arrived=FreezeLevelRoute(grid,cells,15,points,5,nullptr,4);
+        assert(arrived.length==1 && arrived.count==1 && arrived.distance==0);
+        assert(arrived.first==cells.back() && arrived.last==cells.back());
+        // On the next bend the original route used a point we already passed.
+        // The new first segment must still respect both collision and margins.
+        const std::vector<Pathing::Point> elbow{{6,20},{7,20},{8,20},{9,20},{9,21},{9,22}};
+        auto wall=grid;
+        wall.blocked[grid.Index(8,21)]=1;
+        assert(!Pathing::LineClear(wall,elbow[1],elbow.back()));
+        const auto bend=FreezeLevelRoute(wall,elbow,15,points,5,nullptr,1);
+        assert(bend.first==elbow[1] && bend.last==elbow.back() && bend.count>2);
+        for (int i=1;i<bend.count;++i) assert(Pathing::LineClear(wall,points[i-1],points[i]));
+        const auto margin=FreezeLevelRoute(grid,elbow,15,points,5,&wall,1);
+        assert(margin.first==elbow[1] && margin.last==elbow.back() && margin.count>2);
+        for (int change=0;change<6;++change) {
+            auto other=moving;
+            switch (change) {
+            case 0: ++other.area; break;
+            case 1: ++other.revision; break;
+            case 2: ++other.playerId; break;
+            case 3: ++other.gameId; break;
+            case 4: other.start.x-=5; break;
+            case 5: other.start.y+=2; break;
+            }
+            invalid=false;
+            assert(!CheckLevelPathAnchor(anchor,other,invalid,2));
+            assert(invalid && !CheckLevelPathAnchor(anchor,anchor,invalid,2));
+        }
+    }
     auto changed = anchor;
     ++changed.revision;
     bool stale = false;
@@ -1734,6 +2246,104 @@ Script::ScriptHost MakeHost(const std::wstring& path) {
     });
 }
 
+}
+
+static void CheckBoltArrivals() {
+    using namespace Game;
+    namespace B = BoltArrivals;
+    Level level{};
+    level.id = 21;
+    Room2 room2{};
+    room2.level = &level;
+    Room1 room{};
+    room.room2 = &room2;
+    MissileFrameData data{};
+    data.currentFrame = 20;
+    data.totalFrames = 30;
+    Unit bolt{};
+    DynamicPath path{};
+    bolt.type = UnitType::Missile;
+    bolt.guid = UINT32_MAX;
+    bolt.classId = B::ClassId;
+    bolt.mode = 3;
+    bolt.data = &data;
+    bolt.path = &path;
+    bolt.flagsEx = 0x400;
+    bolt.ownerType = UnitType::Player;
+    bolt.ownerGuid = 1;
+    path.owner = &bolt;
+    path.room = &room;
+    path.flags = 0x60030;
+    path.pathType = 10;
+    path.x = path.y = (100u << 16) + 32768;
+    path.pointCount = 2;
+    path.points[0] = {102,100};
+    path.points[1] = {102,102};
+    path.directionX = 4096;
+    path.velocity = 2304;
+    struct Fixture {
+        Unit* buckets[128]{};
+        int captures = 0;
+        const char* failure = nullptr;
+    } fixture;
+    fixture.buckets[127] = &bolt;
+    lua_State* L = luaL_newstate();
+    luaL_openlibs(L);
+    lua_pushlightuserdata(L, &fixture);
+    lua_pushcclosure(L, +[](lua_State* L) {
+        static constexpr auto capture = +[](lua_State* L) {
+            auto* f = static_cast<Fixture*>(lua_touserdata(L,lua_upvalueindex(1)));
+            return B::ReadAndPush(L, [f](const B::Request& request, B::Capture& out) -> const char* {
+                ++f->captures;
+                out.area = 21; out.game = 19; out.player = 1; out.frame = 456;
+                return f->failure ? f->failure : B::Scan(f->buckets,1024,request,out);
+            });
+        };
+        return Script::Bind<capture>(L);
+    }, 1);
+    lua_setglobal(L,"arrive");
+    assert(!luaL_dostring(L,R"lua(
+        t = {x=102.5,y=102.5,size_x=2}
+        for _,r in ipairs{{}, {[2]=t}, {t,k=t}, {[17]=t}, {{x=1,y=1,size_x=1}},
+                            {{x=0/0,y=1,size_x=3}}, {{x=0,y=65536,size_x=2}}} do
+            assert(not pcall(arrive,r,7))
+        end
+        for _,n in ipairs{0,1.5,17} do assert(not pcall(arrive,{t},n)) end
+    )lua"));
+    assert(fixture.captures == 0);
+    assert(!luaL_dostring(L,R"lua(
+        saved = arrive({t,t},5)
+        assert(saved.game_id==19 and saved.frame==456 and saved.area==21 and saved.player_id==1)
+        assert(saved.seen==1 and saved.unsupported==0 and #saved==1)
+        assert(saved[1].target==1 and saved[1].offset==5 and saved[1].id==4294967295)
+        assert(#arrive({t},4)==0)
+        assert(#arrive({{x=99,y=100,size_x=2}},16)==0)
+        near = {x=102,y=101,size_x=2}
+        local a = arrive({t,near},16)
+        assert(a[1].offset==3 and a[1].target==2)
+        near.size_x=3
+        assert(arrive({near},1)[1].offset==1)
+    )lua"));
+    data.currentFrame = 4;
+    assert(!luaL_dostring(L,"assert(#arrive({t},7)==0)"));
+    data.currentFrame = data.totalFrames;
+    assert(!luaL_dostring(L,"assert(arrive({t},7).first_reason=='initial')"));
+    data.currentFrame = 20;
+    level.id = 1;
+    assert(!luaL_dostring(L,"assert(arrive({t},7).first_reason=='area')"));
+    level.id = 21;
+    path.pointCount = 0;
+    assert(!luaL_dostring(L,"assert(arrive({t},7).unsupported==1)"));
+    bolt.hashNext = &bolt;
+    assert(!luaL_dostring(L,"local a,b=arrive({t},7); assert(a==nil and b=='busy')"));
+    bolt.ownerGuid = 2;
+    assert(!luaL_dostring(L,"local a,b=arrive({t},7); assert(a==nil and b=='busy')"));
+    bolt.hashNext = nullptr;
+    assert(!luaL_dostring(L,"assert(arrive({t},7).seen==0)"));
+    fixture.failure = "not_in_game";
+    assert(!luaL_dostring(L,"local a,b=arrive({t},7); assert(a==nil and b=='not_in_game')"));
+    assert(!luaL_dostring(L,"collectgarbage(); assert(saved[1].offset==5 and saved[1].target==1)"));
+    lua_close(L);
 }
 
 static void CheckMissilePath() {
@@ -1995,6 +2605,115 @@ static void CheckMissileKinematics() {
     rejected = path; rejected.x = UINT32_MAX; rejected.points[0] = {65533,100};
     result = ProjectMissilePath(rejected,2);
     assert(result.end == End::ArithmeticLimit && result.count == 0);
+}
+
+static int MonsterMotionFixture(lua_State* L) {
+    using namespace Game;
+    lua_getglobal(L,"monster_motion_case");
+    const char* kind = lua_tostring(L,-1);
+    lua_pop(L,1);
+    return ReadAndPushMonsterMotion(L,[kind](uint32_t id, int limit, MonsterMotionSnapshot& snapshot) -> const char* {
+        Level level{}; level.id = 2;
+        Room2 room2{}; room2.level = &level;
+        Room1 room{}; room.room2 = &room2;
+        Unit unit{}; unit.type = UnitType::Monster; unit.mode = 2; unit.guid = id; unit.classId = 5; unit.act = 1;
+        DynamicPath path{}; unit.path = &path; unit.stats = &unit; path.owner = &unit; path.room = &room;
+        path.x = 100*65536+32768; path.y = 110*65536+12345;
+        path.pathType = 1; path.flags = 0x21931; path.pointIndex = 2; path.pointCount = 12;
+        path.velocity = 2304; path.directionX = 4096; path.directionY = -2896;
+        path.maxVelocity = 4096; path.accelerationCounter = 7;
+        path.targetToken = reinterpret_cast<Unit*>(uintptr_t(1)); // never dereferenced
+        path.targetX = int16_t(50000); path.targetY = 110; path.goalX = 50001; path.goalY = 111;
+        for (int i = 0; i < 78; ++i) path.points[i] = {uint16_t(100+i),uint16_t(110+i)};
+        uint64_t gameId = 9;
+        int area = 2, scale = 1024;
+        const auto is = [kind](const char* value) { return kind && !std::strcmp(kind,value); };
+        if (is("no_game")) gameId = 0;
+        if (is("no_monster")) ++unit.guid;
+        if (is("wrong_type")) unit.type = UnitType::Player;
+        if (is("run")) unit.mode = 15;
+        if (is("dead")) unit.flags |= 0x10000;
+        if (is("mode")) unit.mode = 4;
+        if (is("sequence")) unit.animationSequence = &unit;
+        if (is("transform")) unit.flagsEx |= 8;
+        if (is("no_stats")) unit.stats = nullptr;
+        if (is("no_path")) unit.path = nullptr;
+        if (is("owner")) path.owner = nullptr;
+        if (is("room")) path.room = nullptr;
+        if (is("area")) area = 3;
+        if (is("act")) unit.act = 2;
+        if (is("count")) path.pointCount = 79;
+        if (is("negative_count")) path.pointCount = -1;
+        if (is("index")) path.pointIndex = 13;
+        if (is("negative_index")) path.pointIndex = -1;
+        if (is("inactive")) path.flags &= ~0x20;
+        if (is("end")) path.pointIndex = path.pointCount;
+        if (is("velocity")) path.velocity = 0;
+        if (is("negative_velocity")) path.velocity = -1;
+        if (is("acceleration")) path.acceleration = 1;
+        if (is("long")) path.pointCount = 78;
+        if (is("single")) path.pointIndex = 11;
+        if (is("raw_scale")) scale = -17;
+        const char* reason = CaptureMonsterMotion(&unit,id,gameId,42,1,area,scale,limit,
+            [&](int&,int&,int& mode) { if (is("resolved_transform")) ++mode; },snapshot);
+        // End all source ownership before Lua allocation, including the point array.
+        unit = {}; path = {}; room = {}; room2 = {}; level = {};
+        return reason;
+    });
+}
+
+static void CheckMonsterMotion() {
+    lua_State* L = luaL_newstate();
+    luaL_openlibs(L);
+    lua_register(L,"monster_motion",Script::Bind<MonsterMotionFixture>);
+    const char* script = R"lua(
+        local saved=assert(monster_motion(0))
+        assert(saved.game_id==9 and saved.frame==42 and saved.id==0 and saved.class_id==5 and saved.area==2)
+        assert(saved.mode==2 and saved.active and saved.x16==6586368 and saved.y16==7221305)
+        assert(saved.x==100.5 and saved.y==saved.y16/65536 and saved.velocity==2304)
+        assert(saved.direction_x4096==4096 and saved.direction_y4096==-2896 and saved.step_scale==1024)
+        assert(saved.acceleration==0 and saved.max_velocity==4096 and saved.acceleration_counter==7)
+        assert(saved.path_type==1 and saved.path_flags==0x21931 and saved.path_index==2 and saved.path_count==12)
+        assert(saved.path_target_present and saved.target_x==50000 and saved.goal_x==50001)
+        assert(#saved.points==8 and not saved.points_complete and saved.points[1].x==102 and saved.points[8].y==119)
+        local all=assert(monster_motion(4294967295,78))
+        assert(all.id==4294967295 and #all.points==10 and all.points_complete and all.points[10].x==111)
+        monster_motion_case='long'
+        local long=assert(monster_motion(7,8))
+        assert(long.path_count==78 and #long.points==8 and not long.points_complete)
+        local full=assert(monster_motion(7,78))
+        assert(#full.points==76 and full.points_complete and full.points[76].x==177)
+        monster_motion_case='single'
+        local ending=assert(monster_motion(7,1))
+        assert(#ending.points==1 and ending.points_complete and ending.path_index==11)
+        monster_motion_case='run';assert(monster_motion(7).mode==15)
+        monster_motion_case='raw_scale';assert(monster_motion(7).step_scale==-17)
+        for kind,reason in pairs{
+            no_game='not_in_game', no_monster='no_monster', wrong_type='no_monster',
+            dead='ordinary_locomotion_unavailable', mode='ordinary_locomotion_unavailable',
+            sequence='ordinary_locomotion_unavailable', transform='ordinary_locomotion_unavailable',
+            resolved_transform='ordinary_locomotion_unavailable', no_stats='monster_path_or_stats_unavailable',
+            no_path='monster_path_or_stats_unavailable', owner='monster_path_owner_unavailable',
+            room='monster_area_or_class_unavailable', area='monster_area_or_class_unavailable',
+            act='monster_area_or_class_unavailable', count='invalid_path', negative_count='invalid_path',
+            index='invalid_path', negative_index='invalid_path', inactive='inactive_path',
+            ['end']='inactive_path', velocity='inactive_path', negative_velocity='inactive_path',
+            acceleration='ordinary_locomotion_unavailable',
+        } do
+            monster_motion_case=kind
+            local row,why=monster_motion(7)
+            assert(row==nil and why==reason,kind..': '..tostring(why))
+        end
+        for _,id in ipairs{-1,4294967296,.5,math.huge,0/0,'7'} do assert(not pcall(monster_motion,id)) end
+        for _,limit in ipairs{0,79,1.5,math.huge,'8'} do assert(not pcall(monster_motion,7,limit)) end
+        assert(not pcall(monster_motion) and not pcall(monster_motion,7,8,9))
+        monster_motion_case=nil;collectgarbage()
+        assert(saved.mode==2 and saved.points[1].x==102 and saved.points[8].y==119 and saved.frame==42)
+    )lua";
+    const int status = luaL_dostring(L,script);
+    if (status) std::fprintf(stderr,"monster motion: %s\n",lua_tostring(L,-1));
+    assert(status == 0);
+    lua_close(L);
 }
 
 static int PlayerPathFixture(lua_State* L) {
@@ -2843,6 +3562,59 @@ static void CheckMissileCollisionProbe() {
     lua_close(L);
 }
 
+static void CheckRepairQuote() {
+    using namespace Game;
+    Inventory inventory{};
+    InventoryGrid grid{};
+    Unit boots{}, bow{}, ring{}, full{}, gloves{};
+    Unit* cells[13]{};
+    cells[0] = &boots;
+    cells[4] = &bow;
+    cells[6] = &ring;
+    cells[9] = &full;
+    cells[12] = &gloves;
+    boots.guid = UINT32_MAX;
+    bow.guid = 79;
+    ring.guid = 19;
+    full.guid = 11;
+    gloves.guid = 14;
+    inventory.signature = 0x01020304;
+    inventory.grids = &grid;
+    inventory.gridCount = 1;
+    grid.width = 13;
+    grid.height = 1;
+    lua_State* L = luaL_newstate();
+    luaL_openlibs(L);
+    int calls = 0;
+    auto quote = [&] {
+        return ReadAndPushRepairQuote(L, &inventory,
+            [&] { ++calls; return 72; },
+            [&](Unit* item) { return item != &ring; },
+            [&](Unit* item) { assert(item != &ring); return item != &bow; },
+            [&](Unit* item) { assert(item != &bow); return item == &gloves ? 8 : 20; },
+            [&](Unit* item, int stat, uint32_t layer) {
+                assert(stat == 72 && layer == 0);
+                return item == &full ? 20 : 1;
+            });
+    };
+    assert(quote() == 2 && lua_isnil(L, -2) && calls == 0);
+    lua_pop(L, 2);
+    grid.cells = cells;
+    grid.width = 12;
+    assert(quote() == 2 && lua_isnil(L, -2) && calls == 0);
+    lua_pop(L, 2);
+    grid.width = 13;
+    assert(quote() == 2 && lua_tointeger(L, -2) == 72 && calls == 1);
+    boots.guid = 0;
+    grid.cells = nullptr;
+    lua_setglobal(L, "worn");
+    assert(!luaL_dostring(L, R"lua(
+        assert(worn[4294967295] == 20 and worn[14] == 8)
+        assert(worn[11] == nil and worn[19] == nil and worn[79] == nil)
+    )lua"));
+    lua_close(L);
+}
+
 static void CheckInventorySlots() {
     using namespace Game;
     Inventory inventory{};
@@ -2912,11 +3684,38 @@ static void CheckInventorySlots() {
 }
 
 int main() {
+    {
+        using namespace ScriptLogPipe;
+        LONG grid = 2;
+        assert(Writer().Stop(&grid) == StopState::Unavailable && grid == 0);
+        assert(ReadStop(0,0,50) == StopState::Unavailable);
+        assert(ReadStop(0,100,2100) == StopState::Running);
+        assert(ReadStop(0,100,2101) == StopState::Unavailable);
+        assert(ReadStop(0,0xfffffff0u,15) == StopState::Running);
+        assert(ReadStop(1,100,2101) == StopState::Requested);
+    }
+    {
+        uint8_t txt[0x1B4]{};
+        Game::ShrineTxtPrefix effect{15};
+        Game::ShrineDataPrefix data{txt, {}, &effect};
+        Game::Unit object{};
+        object.type = Game::UnitType::Object;
+        object.data = &data;
+        assert(Game::ShrineCode(&object) == -1);
+        txt[0x167] = 1;
+        txt[0x1B3] = 2;
+        assert(Game::ShrineCode(&object) == 15);
+        data.shrine = nullptr;
+        assert(Game::ShrineCode(&object) == -1);
+    }
     CheckInventorySlots();
+    CheckRepairQuote();
     CheckCoordinateMove();
+    CheckBoltArrivals();
     CheckMissilePath();
     CheckMissileKinematics();
     CheckPlayerPathKinematics();
+    CheckMonsterMotion();
     CheckMissileStepCollision();
     CheckMissilePlayerScan();
     CheckMissileScanTrace();
@@ -2980,7 +3779,10 @@ int main() {
     }
     CheckSafeSpotJobs();
     CheckExploreJobs();
+    CheckDetourJobs();
     CheckRetreatJobs();
+    CheckRetreatLeg();
+    CheckArrivalContactLegs();
     CheckLevelExitCapture();
     CheckMapCache();
     CheckPendingGridMerge();
@@ -3009,6 +3811,7 @@ int main() {
         lua_register(L,"level_route",Script::Bind<RouteFixtureBinding<false>>);
         lua_register(L,"point_route",Script::Bind<RouteFixtureBinding<true>>);
         lua_register(L,"async_point_options",Script::Bind<GoalReuseOptionsFixtureBinding<RouteOptionsKind::AsyncPoint>>);
+        lua_register(L,"async_level_options",Script::Bind<GoalReuseOptionsFixtureBinding<RouteOptionsKind::AsyncLevel>>);
         lua_register(L,"level_options",Script::Bind<GoalReuseOptionsFixtureBinding<RouteOptionsKind::Level>>);
         lua_register(L,"level_work",Script::Bind<LevelPathWorkFixtureBinding>);
         assert(!luaL_dostring(L,R"lua(
@@ -3026,12 +3829,41 @@ int main() {
             assert(#in_place==0 and in_place.length==1 and in_place.distance==0 and in_place.end_x==101)
             local around_point,point_detour=point_route(110,203,{avoid={{x=105.5,y=203.5,radius=1}}})
             assert(point_detour and around_point.end_x==110 and around_point.distance>9)
+            local soft, escaped=point_route(110,203,{avoid_cost=8,avoid={{x=105,y=203,radius=1}}})
+            assert(escaped and soft.end_x==110 and soft.distance>9)
+            local graded={avoid_cost=8,avoid={{x=105.5,y=203.5,radius=1,exposure=0.1}}}
+            local inside,avoided=point_route(110,203,graded)
+            assert(not avoided and inside.distance==9)
+            graded.avoid[1].exposure=3
+            local outside,clear=point_route(110,203,graded)
+            assert(clear and outside.distance>9)
+            for _,v in ipairs{false,0,-1,25.6,'3',math.huge,0/0} do
+                graded.avoid[1].exposure=v
+                assert(not pcall(async_point_options,110,203,graded))
+                assert(not pcall(level_route,2,graded))
+            end
+            graded.avoid[1].exposure,graded.avoid_cost=1,nil
+            assert(not pcall(point_route,110,203,graded))
+            for _,cost in ipairs{true,1,0,-1,2.5,'3',math.huge} do
+                assert(not pcall(async_point_options,110,203,{avoid_cost=cost}))
+                assert(not pcall(level_route,2,{avoid_cost=cost}))
+            end
             for _,opts in ipairs({{levels=false},{levels={[2]=2}},{levels={'1',2}},{levels={1,2.5}},
                 {levels={1,2,extra=3}},{avoid=false},{step=1}}) do
                 assert(not pcall(point_route,110,203,opts))
             end
             assert(not pcall(level_route,2,{levels={1,2}}))
             assert(async_point_options(110,203,{reuse_goal=true}))
+            assert(select(3,async_point_options(110,203))==0)
+            assert(select(3,async_point_options(110,203,{follow_steps=64}))==64)
+            assert(select(3,async_level_options(2,{follow_steps=12}))==12)
+            assert(not pcall(async_level_options,2,{reuse_goal=true}))
+            assert(not pcall(level_options,2,{follow_steps=1}))
+            assert(not pcall(point_route,110,203,{follow_steps=1}))
+            for _,v in ipairs({-1,65,true,0.5,'1'}) do
+                assert(not pcall(async_point_options,110,203,{follow_steps=v}))
+                assert(not pcall(async_level_options,2,{follow_steps=v}))
+            end
             assert(not async_point_options(110,203,{reuse_goal=false}) and not async_point_options(110,203))
             local reuse, zones=async_point_options(110,203,{reuse_goal=true,avoid={{x=102,y=203,radius=0}}})
             assert(reuse and zones==0)
@@ -3277,6 +4109,44 @@ int main() {
             && identity.mode == 2 && identity.source.x == 100 && identity.source.y == 200
             && identity.storedVelocity == 123 && transforms == 1);
         const auto frozen = identity;
+        unit.mode = MonsterGetHitMode;
+        assert(!CaptureOrdinaryIdentity(&unit,1,2,2,identity,same,true));
+        Game::AnimDataRecord getHit{};
+        getHit.frames = 8;
+        unit.animationData = &getHit;
+        unit.animationCycle = 2048;
+        unit.animationPhase = 1024;
+        unit.animationSpeed = 256;
+        assert(CaptureRecoveryTiming(unit,&getHit,5,false,identity) && identity.recoveryPasses == 4);
+        unit.animationPhase = 1023;
+        assert(CaptureRecoveryTiming(unit,&getHit,5,false,identity) && identity.recoveryPasses == 5);
+        unit.animationPhase = 1792;
+        assert(CaptureRecoveryTiming(unit,&getHit,5,false,identity) && identity.recoveryPasses == 1);
+        unit.animationSpeed = 2300;
+        assert(CaptureRecoveryTiming(unit,&getHit,5,false,identity) && identity.recoveryPasses == 1);
+        unit.animationSpeed = 256;
+        assert(!CaptureRecoveryTiming(unit,nullptr,5,false,identity));
+        assert(!CaptureRecoveryTiming(unit,&getHit,5,true,identity));
+        for (int base : {-1,0x193,0x194,0x1F1}) assert(!CaptureRecoveryTiming(unit,&getHit,base,false,identity));
+        unit.flagsEx = 0x2000;
+        assert(!CaptureRecoveryTiming(unit,&getHit,5,false,identity));
+        unit.flags = 0x200000;
+        assert(CaptureRecoveryTiming(unit,&getHit,5,false,identity));
+        unit.flags = unit.flagsEx = 0;
+        Game::SkillList skillList{};
+        Game::Skill skill{};
+        unit.skills = &skillList;
+        skillList.current = &skill;
+        assert(!CaptureRecoveryTiming(unit,&getHit,5,false,identity));
+        unit.skills = nullptr;
+        unit.animationSpeed = 0;
+        assert(!CaptureRecoveryTiming(unit,&getHit,5,false,identity));
+        unit.animationSpeed = 256;
+        unit.animationCycle = 4096;
+        assert(!CaptureRecoveryTiming(unit,&getHit,5,false,identity));
+        unit.mode = 4; // Player GetHit does not admit monster Attack1.
+        assert(CaptureOrdinaryIdentity(&unit,1,2,2,identity,same,true));
+        assert(!CaptureRecoveryTiming(unit,&getHit,5,false,identity));
         unit.mode = 15;
         assert(!CaptureOrdinaryIdentity(&unit,1,2,2,identity,same));
         for (uint32_t mode : {0u,1u,3u,4u,5u,8u,13u,14u,16u}) {
@@ -3469,6 +4339,8 @@ int main() {
         Game::MonStatsAttacks row = {};
         Game::MonStats2Geometry secondary = {};
         row.modeChart = 7;
+        row.aiDistance[1] = 26;
+        row.aiDistance[2] = 200;
         row.missile[0] = -1;
         row.missile[1] = 0;
         row.elementMode[0] = 4;
@@ -3480,15 +4352,18 @@ int main() {
         row.elementChance[2][0] = 100; // another mode does not count
         secondary.movingModes = 0x10;
         auto facts = Game::DecodeMonStatsAttacks(row, 0, &secondary);
+        assert(facts.targetScan == 35);
         assert(facts.modeChart == 7 && facts.missile[0] == -1 && facts.missile[1] == 0);
         assert(!facts.hasAdditions[0] && !facts.hasAdditions[1]);
         assert(facts.hasMovement && facts.moves[0] && !facts.moves[1]);
         row.missile[0] = 58;
         secondary.movingModes = 0x20;
         facts = Game::DecodeMonStatsAttacks(row, 1, &secondary);
+        assert(facts.targetScan == 26);
         assert(facts.missile[0] == 58 && facts.hasAdditions[0] && !facts.hasAdditions[1]);
         assert(!facts.moves[0] && facts.moves[1]);
         facts = Game::DecodeMonStatsAttacks(row, 2, nullptr);
+        assert(facts.targetScan == 200);
         assert(!facts.hasAdditions[0] && facts.hasAdditions[1] && !facts.hasMovement);
     }
     {
@@ -4081,6 +4956,72 @@ int main() {
         assert(!host.CallGlobal("on_game_end"));
     }
     {
+        Script::TickTiming timing;
+        assert(timing.P99UpperBin() == -1);
+        assert(timing.Record(1, 0.0) && timing.P99UpperBin() == 0 && timing.maxFrame == 1);
+        assert(timing.Record(2, 8.0) && timing.P99UpperBin() == 80 && timing.over8Ms == 0);
+        assert(timing.Record(3, 8.0001) && timing.P99UpperBin() == 81 && timing.over8Ms == 1);
+        assert(timing.Record(4, 16.0) && timing.P99UpperBin() == 160 && timing.over16Ms == 0);
+        assert(timing.Record(5, 16.0001) && timing.P99UpperBin() == 161);
+        assert(!timing.Record(6, 16.0001));
+        assert(timing.count == 6 && timing.over8Ms == 4 && timing.over16Ms == 2);
+        assert(timing.maxMs == 16.0001 && timing.maxFrame == 5);
+
+        timing = {};
+        for (uint32_t frame = 1; frame <= 99; ++frame) timing.Record(frame, 64.0);
+        timing.Record(100, 64.0001);
+        assert(timing.P99UpperBin() == Script::TickTiming::LastBin);
+        timing.Record(101, 64.0001);
+        assert(timing.P99UpperBin() == Script::TickTiming::LastBin + 1);
+    }
+    {
+        WriteFile(root + L"\\game\\timing.lua",
+            "function on_bad_event() error('event failed') end\n"
+            "function tick(frame) if frame == 98 then error('tick failed') end end\n");
+        std::vector<std::string> summaries;
+        Script::ScriptHost host("game", root + L"\\game\\timing.lua", [&](const std::string& line) {
+            if (line.find("[game] tick_timing ") == 0) summaries.push_back(line);
+        });
+        assert(host.Load());
+        host.Tick(1, 0); // a tick outside the game lifecycle
+        host.BeginGameTickTiming(9007199254740991ULL);
+        host.Tick(21, 40);
+        host.BeginGameTickTiming(9007199254740991ULL);
+        assert(host.Load()); // hot reload
+        host.Tick(22, 80);
+        host.Queue({ "bad_event", {} });
+        host.Tick(97, 120);
+        assert(host.Failed());
+        host.Unload(); // /lua stop
+        host.Tick(23, 160);
+        assert(host.Load()); // /lua reload after stop
+        host.Tick(98, 200);
+        assert(host.Failed());
+        host.Unload();
+        assert(summaries.empty());
+        host.FinishGameTickTiming();
+        host.FinishGameTickTiming();
+        assert(summaries.size() == 1);
+        assert(summaries[0].find("[game] tick_timing game_id=9007199254740991 count=4 ") == 0);
+        assert(summaries[0].find(" failed=2") != std::string::npos);
+
+        host.BeginGameTickTiming(2);
+        assert(host.Load());
+        host.Tick(31, 0);
+        host.Unload();
+        host.FinishGameTickTiming();
+        assert(summaries.size() == 2);
+        assert(summaries[1].find("[game] tick_timing game_id=2 count=1 ") == 0);
+        assert(summaries[1].find(" max_frame=31 ") != std::string::npos);
+        assert(summaries[1].find(" failed=0") != std::string::npos);
+
+        host.BeginGameTickTiming(3);
+        host.FinishGameTickTiming();
+        assert(summaries.size() == 3);
+        assert(summaries[2] == "[game] tick_timing game_id=3 count=0 max_ms=na max_frame=na "
+            "max_cpu_ms=na over_8ms=0 over_16ms=0 p99_upper_ms=na p99_saturated=0 failed=0");
+    }
+    {
         // A native job left pending across a script reload, through the host's own lifecycle
         // (m0-sol-3, "job or receipt teardown"): Load() closes the old Lua state, which collects
         // the job's handle and releases its native work and the one-job gate, and the new state
@@ -4170,10 +5111,22 @@ int main() {
     // section 5), each suite in a Lua state of its own.
     for (const char* suite : { CHARON_SOURCE_DIR "/tests/script_pilot_units.lua",
                                CHARON_SOURCE_DIR "/tests/script_pilot_p8floor.lua",
+                               CHARON_SOURCE_DIR "/tests/script_pilot_volley_yield.lua",
                                CHARON_SOURCE_DIR "/tests/script_pilot_closefirst.lua",
+                               CHARON_SOURCE_DIR "/tests/script_pilot_evasion.lua",
+                               CHARON_SOURCE_DIR "/tests/script_pilot_passage.lua",
+                               CHARON_SOURCE_DIR "/tests/script_pilot_yield_trace.lua",
+                               CHARON_SOURCE_DIR "/tests/script_pilot_flowcombat.lua",
                                CHARON_SOURCE_DIR "/tests/script_pilot_diff.lua",
+                               CHARON_SOURCE_DIR "/tests/script_autopilot_oog.lua",
+                               CHARON_SOURCE_DIR "/tests/script_pilot_andyfinish.lua",
+                               CHARON_SOURCE_DIR "/tests/script_pilot_duel.lua",
+                               CHARON_SOURCE_DIR "/tests/script_pilot_salvage.lua",
                                CHARON_SOURCE_DIR "/tests/script_pilot_circuit.lua",
                                CHARON_SOURCE_DIR "/tests/script_pilot_facehold.lua",
+                               CHARON_SOURCE_DIR "/tests/script_pilot_retreatowner.lua",
+                               CHARON_SOURCE_DIR "/tests/script_pilot_potionkite.lua",
+                               CHARON_SOURCE_DIR "/tests/script_pilot_kiterestock.lua",
                                CHARON_SOURCE_DIR "/tests/script_pilot_mercgate.lua",
                                CHARON_SOURCE_DIR "/tests/script_pilot_through.lua",
                                CHARON_SOURCE_DIR "/tests/script_pilot_portal_wait.lua" }) {
