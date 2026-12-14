@@ -369,7 +369,9 @@ void main() {fragment=vec4(pow(max(texture(image,uv).rgb,vec3(0)),vec3(1.0/gamma
             }
             using CreateContext = HGLRC(WINAPI*)(HDC,HGLRC,const int*);
             PROC create = wglGetProcAddress("wglCreateContextAttribsARB");
-            const int attributes[] = {0x2091,3,0x2092,3,0x9126,1,0};
+            // 3.3 core, forward compatible: Wine on macOS creates no 3.2+ context without the
+            // forward-compatible flag (macdrv), and core profile drops nothing more with it.
+            const int attributes[] = {0x2091,3,0x2092,3,0x2094,2,0x9126,1,0};
             if (ValidProc(create)) context = reinterpret_cast<CreateContext>(create)(dc, nullptr, attributes);
             wglMakeCurrent(nullptr, nullptr); wglDeleteContext(bootstrap);
             if (!context || !wglMakeCurrent(dc, context)) {
